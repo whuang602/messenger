@@ -1,0 +1,313 @@
+import type {
+  AuditReport,
+  AuthResponse,
+  Conversation,
+  HealthResponse,
+  Message,
+  MessagesListResponse,
+  User,
+  ValidationStats,
+} from './types'
+
+export class ApiClientError extends Error {
+  readonly status: number
+  readonly code: string
+
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.name = 'ApiClientError'
+    this.status = status
+    this.code = code
+  }
+}
+
+/** True for errors raised because a request's `AbortSignal` fired. */
+export function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'name' in err &&
+    (err as { name?: unknown }).name === 'AbortError'
+  )
+}
+
+export type BaseUrlValidation = { ok: true; url: string } | { ok: false; error: string }
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1'])
+
+/**
+ * Validates a user-supplied server base URL.
+ *
+ * - `""` (blank) means same-origin and is always allowed.
+ * - Otherwise it must be an absolute `http:`/`https:` URL with no credentials, query or fragment.
+ * - Plain `http:` is rejected from an `https:` page (mixed content) unless it targets loopback.
+ *
+ * On success returns the canonical `origin + pathname` with trailing slashes removed.
+ */
+export function validateBaseUrl(raw: string): BaseUrlValidation {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return { ok: true, url: '' }
+
+  let u: URL
+  try {
+    u = new URL(trimmed)
+  } catch {
+    return {
+      ok: false,
+      error: 'Enter a full URL including http:// or https:// (for example http://localhost:8080).',
+    }
+  }
+
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return { ok: false, error: 'Server URL must start with http:// or https://.' }
+  }
+  if (u.username || u.password) {
+    return { ok: false, error: 'Server URL must not contain a username or password.' }
+  }
+  if (u.search || u.hash) {
+    return { ok: false, error: 'Server URL must not contain a query string (?) or fragment (#).' }
+  }
+  if (
+    u.protocol === 'http:' &&
+    typeof window !== 'undefined' &&
+    window.location?.protocol === 'https:' &&
+    !LOOPBACK_HOSTS.has(u.hostname)
+  ) {
+    return {
+      ok: false,
+      error: 'This page is served over HTTPS, so the server URL must use https:// (except localhost).',
+    }
+  }
+
+  return { ok: true, url: `${u.origin}${u.pathname.replace(/\/+$/, '')}` }
+}
+
+/** Returns the canonical base URL, or `""` (same-origin) when the input is blank or invalid. */
+export function normalizeBaseUrl(raw: string): string {
+  const result = validateBaseUrl(raw)
+  return result.ok ? result.url : ''
+}
+
+/** Builds the `/ws` URL for a base URL. Throws when the base URL is invalid. */
+export function buildWsUrl(baseUrl: string, token: string): string {
+  const result = validateBaseUrl(baseUrl)
+  if (!result.ok) {
+    throw new Error(`Invalid server URL: ${result.error}`)
+  }
+  const encodedToken = encodeURIComponent(token)
+  if (!result.url) {
+    if (typeof window === 'undefined' || !window.location) {
+      throw new Error('A server URL is required outside a browser context.')
+    }
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    return `${proto}//${window.location.host}/ws?token=${encodedToken}`
+  }
+  const wsBase = result.url.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://')
+  return `${wsBase}/ws?token=${encodedToken}`
+}
+
+interface RequestOptions {
+  method?: string
+  token?: string
+  body?: unknown
+  signal?: AbortSignal
+}
+
+interface RawResponse {
+  status: number
+  ok: boolean
+  parsed: unknown
+}
+
+export class MessengerApi {
+  private readonly baseUrl: string
+
+  constructor(baseUrl: string) {
+    this.baseUrl = normalizeBaseUrl(baseUrl)
+  }
+
+  private async send(path: string, options: RequestOptions = {}): Promise<RawResponse> {
+    const headers: Record<string, string> = {}
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+    }
+    if (options.token) {
+      headers.Authorization = `Bearer ${options.token}`
+    }
+
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}${path}`, {
+        method: options.method ?? 'GET',
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: options.signal,
+      })
+    } catch (err) {
+      // Let cancellations propagate unchanged so callers can tell them apart from outages.
+      if (options.signal?.aborted || isAbortError(err)) throw err
+      throw new ApiClientError(
+        0,
+        'network_error',
+        'Could not reach the server. Verify the server URL and that messenger-server is running.',
+      )
+    }
+
+    if (response.status === 204) {
+      return { status: 204, ok: true, parsed: undefined }
+    }
+
+    const text = await response.text()
+    let parsed: unknown = null
+    if (text) {
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        parsed = null
+      }
+    }
+    return { status: response.status, ok: response.ok, parsed }
+  }
+
+  private static toError(raw: RawResponse): ApiClientError {
+    const errObj = raw.parsed as { error?: { code?: string; message?: string } } | null
+    const code = errObj?.error?.code ?? 'http_error'
+    const message = errObj?.error?.message ?? `Request failed with HTTP ${raw.status}`
+    return new ApiClientError(raw.status, code, message)
+  }
+
+  private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const raw = await this.send(path, options)
+    if (!raw.ok) throw MessengerApi.toError(raw)
+    return raw.parsed as T
+  }
+
+  /** Server health. A `503` carrying a `{ status: 'degraded' }` body is returned, not thrown. */
+  async health(signal?: AbortSignal): Promise<HealthResponse> {
+    const raw = await this.send('/health', { signal })
+    if (raw.ok) return raw.parsed as HealthResponse
+    const body = raw.parsed as Partial<HealthResponse> | null
+    if (raw.status === 503 && body && typeof body === 'object' && body.status === 'degraded') {
+      return body as HealthResponse
+    }
+    throw MessengerApi.toError(raw)
+  }
+
+  async register(username: string, signal?: AbortSignal): Promise<AuthResponse> {
+    return this.request<AuthResponse>('/api/v1/users/register', {
+      method: 'POST',
+      body: { username },
+      signal,
+    })
+  }
+
+  async login(username: string, signal?: AbortSignal): Promise<AuthResponse> {
+    return this.request<AuthResponse>('/api/v1/auth/login', {
+      method: 'POST',
+      body: { username },
+      signal,
+    })
+  }
+
+  async logout(token: string, signal?: AbortSignal): Promise<void> {
+    await this.request<void>('/api/v1/auth/logout', {
+      method: 'POST',
+      token,
+      signal,
+    })
+  }
+
+  async getMe(token: string, signal?: AbortSignal): Promise<User> {
+    return this.request<User>('/api/v1/users/me', { token, signal })
+  }
+
+  async listUsers(token: string, signal?: AbortSignal): Promise<User[]> {
+    const res = await this.request<{ users: User[] }>('/api/v1/users', { token, signal })
+    return res.users
+  }
+
+  async listConversations(token: string, signal?: AbortSignal): Promise<Conversation[]> {
+    const res = await this.request<{ conversations: Conversation[] }>(
+      '/api/v1/conversations',
+      { token, signal },
+    )
+    return res.conversations
+  }
+
+  async createDirectConversation(
+    token: string,
+    peer: { peer_user_id?: string; peer_username?: string },
+    signal?: AbortSignal,
+  ): Promise<Conversation> {
+    return this.request<Conversation>('/api/v1/conversations/direct', {
+      method: 'POST',
+      token,
+      body: peer,
+      signal,
+    })
+  }
+
+  /**
+   * Lists one page of messages. Supply at most one cursor: `beforeSeq` pages backwards
+   * (newest first window), `afterSeq` pages forwards. Supplying both throws (the server rejects it).
+   */
+  async listMessages(
+    token: string,
+    conversationId: string,
+    opts: { afterSeq?: number; beforeSeq?: number; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<MessagesListResponse> {
+    if (opts.beforeSeq !== undefined && opts.afterSeq !== undefined) {
+      throw new Error('listMessages: pass either beforeSeq or afterSeq, not both.')
+    }
+    const params = new URLSearchParams()
+    if (opts.beforeSeq !== undefined) {
+      params.set('before_seq', String(opts.beforeSeq))
+    }
+    if (opts.afterSeq !== undefined) {
+      params.set('after_seq', String(opts.afterSeq))
+    }
+    if (opts.limit !== undefined) {
+      params.set('limit', String(opts.limit))
+    }
+    const qs = params.toString()
+    return this.request<MessagesListResponse>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages${qs ? `?${qs}` : ''}`,
+      { token, signal },
+    )
+  }
+
+  async sendMessageHttp(
+    token: string,
+    payload: {
+      recipient_id?: string
+      conversation_id?: string
+      body: string
+      content_type?: string
+      client_msg_id?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<Message> {
+    return this.request<Message>('/api/v1/messages', {
+      method: 'POST',
+      token,
+      body: payload,
+      signal,
+    })
+  }
+
+  async getStorageValidation(adminToken: string, signal?: AbortSignal): Promise<ValidationStats> {
+    return this.request<ValidationStats>('/api/v1/storage/validation', {
+      token: adminToken,
+      signal,
+    })
+  }
+
+  async runStorageAudit(adminToken: string, signal?: AbortSignal): Promise<AuditReport> {
+    return this.request<AuditReport>('/api/v1/storage/audit', {
+      method: 'POST',
+      token: adminToken,
+      signal,
+    })
+  }
+}
