@@ -24,7 +24,7 @@ Responsive, PWA-ready web frontend for `messenger-server` built with React, Type
 2. Start the Vite dev server in `web/`:
    ```bash
    cd web
-   npm install
+   npm ci
    npm run dev
    ```
    Open `http://localhost:5173`. Vite proxies `/api`, `/health`, and `/ws` to `http://127.0.0.1:8080` (override with `VITE_API_TARGET`).
@@ -34,8 +34,9 @@ Responsive, PWA-ready web frontend for `messenger-server` built with React, Type
 ## Scripts
 
 ```bash
-npm run dev      # Start Vite dev server on :5173
-npm run lint     # Run oxlint
-npm run build    # Type-check (tsc -b) and produce static bundle in dist/
-npm run preview  # Preview production build
+npm run dev          # Start Vite dev server on :5173
+npm run lint         # Run oxlint
+npm run build        # Type-check (tsc -b) and produce static bundle in dist/
+npm run preview      # Preview production build
+npm run verify:deps  # Verify 0 npm advisories and cryptographic registry signatures
 ```
