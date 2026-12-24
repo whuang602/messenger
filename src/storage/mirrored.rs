@@ -1,18 +1,30 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use db_engine::Engine;
 use serde::Serialize;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::models::{Conversation, Message, Session, User, utc_now_micros};
-use crate::storage::custom_db::CustomDbStore;
+use crate::storage::custom_db::{CustomDbStore, MirrorWrite, ops};
 use crate::storage::postgres::PostgresStore;
 use crate::storage::{
-    AuditDiscrepancy, AuditReport, DiscrepancyEvent, DiscrepancyKind, NewMessage, StorageResult,
-    ValidationStats,
+    AuditDiscrepancy, AuditReport, DeliveryUpdate, DiscrepancyEvent, DiscrepancyKind, MirrorMode,
+    NewMessage, StorageError, StorageResult, ValidationStats,
 };
+
+/// Maximum serialized size of a single value snapshot kept in telemetry or audit
+/// output. Larger snapshots are replaced by a truncated preview, bounding the RAM
+/// held by `recent_discrepancies` to roughly `max_discrepancies * 2 * 2 KiB`.
+pub const MAX_SNAPSHOT_BYTES: usize = 2 * 1024;
+
+/// Maximum number of discrepancies returned by a single full audit. Anything
+/// beyond this is summarized in a final synthetic entry.
+pub const MAX_AUDIT_DISCREPANCIES: usize = 1000;
 
 #[derive(Debug)]
 struct TelemetryState {
@@ -61,29 +73,51 @@ impl TelemetryState {
     }
 }
 
-/// Dual-storage coordinator: PostgreSQL is the authoritative source of truth, and every
-/// write is synchronously mirrored 1-for-1 into `whuang602/database` (`db-engine`).
+type Telemetry = Arc<Mutex<TelemetryState>>;
+
+/// Dual-storage coordinator: PostgreSQL is the authoritative source of truth, and
+/// writes are mirrored 1-for-1 into `whuang602/database` (`db-engine`) according to
+/// the configured [`MirrorMode`].
 ///
-/// Every read queries both engines and verifies exact structural parity. Any error or
-/// divergence in `db-engine` is logged and recorded in telemetry without failing the
-/// user-facing chat request.
+/// - Every write runs as a detached task (PostgreSQL commit + mirror submission),
+///   so a client disconnect that drops the request future cannot leave PostgreSQL
+///   committed but the mirror write unsubmitted.
+/// - Mirror writes are applied by `CustomDbStore`'s single FIFO worker thread, so
+///   dependent writes (create message → mark delivered) are applied in order.
+/// - Reads (in `Sync`/`Async` mode) are shadow-verified against `db-engine`. Any
+///   error or divergence is logged and recorded in (redacted, size-bounded)
+///   telemetry without failing the user-facing request.
 #[derive(Debug, Clone)]
 pub struct MirroredStore {
     postgres: PostgresStore,
     custom_db: CustomDbStore,
-    telemetry: Arc<Mutex<TelemetryState>>,
+    mode: MirrorMode,
+    telemetry: Telemetry,
+    audit_permit: Arc<Semaphore>,
 }
 
 impl MirroredStore {
+    /// Creates a store in the default [`MirrorMode::Sync`] mode.
     pub fn new(
         postgres: PostgresStore,
         custom_db: CustomDbStore,
         max_discrepancies: usize,
     ) -> Self {
+        Self::new_with_mode(postgres, custom_db, max_discrepancies, MirrorMode::default())
+    }
+
+    pub fn new_with_mode(
+        postgres: PostgresStore,
+        custom_db: CustomDbStore,
+        max_discrepancies: usize,
+        mode: MirrorMode,
+    ) -> Self {
         Self {
             postgres,
             custom_db,
+            mode,
             telemetry: Arc::new(Mutex::new(TelemetryState::new(max_discrepancies))),
+            audit_permit: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -95,6 +129,10 @@ impl MirroredStore {
         &self.custom_db
     }
 
+    pub fn mode(&self) -> MirrorMode {
+        self.mode
+    }
+
     pub async fn migrate(&self) -> StorageResult<()> {
         self.postgres.migrate().await
     }
@@ -103,8 +141,17 @@ impl MirroredStore {
         self.postgres.ping().await
     }
 
+    /// Drains every pending mirrored `db-engine` operation, then stops the worker
+    /// thread and releases the custom DB file lock. Call once during graceful
+    /// shutdown, after the HTTP server has stopped accepting requests.
+    pub async fn shutdown(&self) {
+        let depth = self.custom_db.queue_depth();
+        tracing::info!(pending = depth, "draining custom db mirror queue");
+        self.custom_db.shutdown().await;
+        tracing::info!("custom db mirror stopped");
+    }
+
     pub fn validation_stats(&self) -> ValidationStats {
-        let state = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         let avg_ms = |total_us: u128, count: u64| -> f64 {
             if count == 0 {
                 0.0
@@ -112,7 +159,11 @@ impl MirroredStore {
                 (total_us as f64 / count as f64) / 1000.0
             }
         };
+        // Do filesystem I/O before taking the telemetry lock.
+        let custom_db_file_bytes = self.custom_db.file_size_bytes();
+        let custom_db_queue_depth = self.custom_db.queue_depth();
 
+        let state = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         ValidationStats {
             writes_attempted: state.writes_attempted,
             writes_succeeded: state.writes_succeeded,
@@ -125,7 +176,9 @@ impl MirroredStore {
             avg_custom_db_write_ms: avg_ms(state.total_custom_write_us, state.writes_attempted),
             avg_postgres_read_ms: avg_ms(state.total_pg_read_us, state.reads_checked),
             avg_custom_db_read_ms: avg_ms(state.total_custom_read_us, state.reads_checked),
-            custom_db_file_bytes: self.custom_db.file_size_bytes(),
+            custom_db_file_bytes,
+            mirror_mode: self.mode,
+            custom_db_queue_depth,
             recent_discrepancies: state.discrepancies.iter().cloned().collect(),
         }
     }
@@ -133,37 +186,27 @@ impl MirroredStore {
     // ---- Users ----
 
     pub async fn create_user(&self, user: &User) -> StorageResult<()> {
-        let t0 = Instant::now();
-        self.postgres.create_user(user).await?;
-        let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.put_user(user.clone()).await;
-        self.record_write(
-            "create_user",
-            user.id.to_string(),
-            pg_elapsed,
-            t1.elapsed(),
-            custom_res,
-        );
-        Ok(())
+        let this = self.clone();
+        let user = user.clone();
+        detached(async move {
+            let t0 = Instant::now();
+            this.postgres.create_user(&user).await?;
+            let pg_elapsed = t0.elapsed();
+            this.mirror_write("create_user", user.id.to_string(), pg_elapsed, MirrorWrite::PutUser(user))
+                .await;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn get_user_by_id(&self, id: Uuid) -> StorageResult<Option<User>> {
         let t0 = Instant::now();
         let pg_val = self.postgres.get_user_by_id(id).await?;
         let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.get_user_by_id(id).await;
-        self.verify_read(
-            "get_user_by_id",
-            id.to_string(),
-            pg_elapsed,
-            &pg_val,
-            t1.elapsed(),
-            custom_res,
-        );
+        self.shadow_read("get_user_by_id", || id.to_string(), pg_elapsed, &pg_val, move |e| {
+            ops::get_user_by_id(e, id)
+        })
+        .await;
         Ok(pg_val)
     }
 
@@ -171,20 +214,15 @@ impl MirroredStore {
         let t0 = Instant::now();
         let pg_val = self.postgres.get_user_by_username(username).await?;
         let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self
-            .custom_db
-            .get_user_by_username(username.to_string())
-            .await;
-        self.verify_read(
+        let name = username.to_string();
+        self.shadow_read(
             "get_user_by_username",
-            username.to_string(),
+            || username.to_string(),
             pg_elapsed,
             &pg_val,
-            t1.elapsed(),
-            custom_res,
-        );
+            move |e| ops::get_user_by_username(e, &name),
+        )
+        .await;
         Ok(pg_val)
     }
 
@@ -192,72 +230,57 @@ impl MirroredStore {
         let t0 = Instant::now();
         let pg_val = self.postgres.list_users().await?;
         let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.list_users().await;
-        self.verify_read(
-            "list_users",
-            "all".into(),
-            pg_elapsed,
-            &pg_val,
-            t1.elapsed(),
-            custom_res,
-        );
+        self.shadow_read("list_users", || "all".into(), pg_elapsed, &pg_val, ops::list_users)
+            .await;
         Ok(pg_val)
     }
 
     // ---- Sessions ----
 
     pub async fn create_session(&self, session: &Session) -> StorageResult<()> {
-        let t0 = Instant::now();
-        self.postgres.create_session(session).await?;
-        let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.put_session(session.clone()).await;
-        self.record_write(
-            "create_session",
-            redact_token(&session.token),
-            pg_elapsed,
-            t1.elapsed(),
-            custom_res,
-        );
-        Ok(())
+        let this = self.clone();
+        let session = session.clone();
+        detached(async move {
+            let t0 = Instant::now();
+            this.postgres.create_session(&session).await?;
+            let pg_elapsed = t0.elapsed();
+            let key = redact_token(&session.token);
+            this.mirror_write("create_session", key, pg_elapsed, MirrorWrite::PutSession(session))
+                .await;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn get_session(&self, token: &str) -> StorageResult<Option<Session>> {
         let t0 = Instant::now();
         let pg_val = self.postgres.get_session(token).await?;
         let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.get_session(token.to_string()).await;
-        self.verify_read(
+        let owned = token.to_string();
+        self.shadow_read(
             "get_session",
-            redact_token(token),
+            || redact_token(token),
             pg_elapsed,
             &pg_val,
-            t1.elapsed(),
-            custom_res,
-        );
+            move |e| ops::get_session(e, &owned),
+        )
+        .await;
         Ok(pg_val)
     }
 
     pub async fn delete_session(&self, token: &str) -> StorageResult<()> {
-        let t0 = Instant::now();
-        self.postgres.delete_session(token).await?;
-        let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.delete_session(token.to_string()).await;
-        self.record_write(
-            "delete_session",
-            redact_token(token),
-            pg_elapsed,
-            t1.elapsed(),
-            custom_res,
-        );
-        Ok(())
+        let this = self.clone();
+        let token = token.to_string();
+        detached(async move {
+            let t0 = Instant::now();
+            this.postgres.delete_session(&token).await?;
+            let pg_elapsed = t0.elapsed();
+            let key = redact_token(&token);
+            this.mirror_write("delete_session", key, pg_elapsed, MirrorWrite::DeleteSession(token))
+                .await;
+            Ok(())
+        })
+        .await
     }
 
     // ---- Conversations ----
@@ -266,40 +289,37 @@ impl MirroredStore {
         &self,
         proposed: &Conversation,
     ) -> StorageResult<Conversation> {
-        let t0 = Instant::now();
-        let canonical = self
-            .postgres
-            .get_or_create_direct_conversation(proposed)
-            .await?;
-        let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.put_conversation(canonical.clone()).await;
-        self.record_write(
-            "get_or_create_direct_conversation",
-            canonical.id.to_string(),
-            pg_elapsed,
-            t1.elapsed(),
-            custom_res,
-        );
-        Ok(canonical)
+        let this = self.clone();
+        let proposed = proposed.clone();
+        detached(async move {
+            let t0 = Instant::now();
+            let canonical = this
+                .postgres
+                .get_or_create_direct_conversation(&proposed)
+                .await?;
+            let pg_elapsed = t0.elapsed();
+            // The custom DB merges `last_seq` (never regressing it), so re-putting an
+            // existing conversation is safe even if messages raced ahead of us.
+            this.mirror_write(
+                "get_or_create_direct_conversation",
+                canonical.id.to_string(),
+                pg_elapsed,
+                MirrorWrite::PutConversation(canonical.clone()),
+            )
+            .await;
+            Ok(canonical)
+        })
+        .await
     }
 
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
         let t0 = Instant::now();
         let pg_val = self.postgres.get_conversation(id).await?;
         let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.get_conversation(id).await;
-        self.verify_read(
-            "get_conversation",
-            id.to_string(),
-            pg_elapsed,
-            &pg_val,
-            t1.elapsed(),
-            custom_res,
-        );
+        self.shadow_read("get_conversation", || id.to_string(), pg_elapsed, &pg_val, move |e| {
+            ops::get_conversation(e, id)
+        })
+        .await;
         Ok(pg_val)
     }
 
@@ -307,54 +327,46 @@ impl MirroredStore {
         let t0 = Instant::now();
         let pg_val = self.postgres.list_user_conversations(user_id).await?;
         let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.list_user_conversations(user_id).await;
-        self.verify_read(
+        self.shadow_read(
             "list_user_conversations",
-            user_id.to_string(),
+            || user_id.to_string(),
             pg_elapsed,
             &pg_val,
-            t1.elapsed(),
-            custom_res,
-        );
+            move |e| ops::list_user_conversations(e, user_id),
+        )
+        .await;
         Ok(pg_val)
     }
 
     // ---- Messages ----
 
     pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<Message> {
-        let t0 = Instant::now();
-        let canonical = self.postgres.create_message(new_msg).await?;
-        let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.put_message(canonical.clone()).await;
-        self.record_write(
-            "create_message",
-            canonical.id.to_string(),
-            pg_elapsed,
-            t1.elapsed(),
-            custom_res,
-        );
-        Ok(canonical)
+        let this = self.clone();
+        let new_msg = new_msg.clone();
+        detached(async move {
+            let t0 = Instant::now();
+            let canonical = this.postgres.create_message(&new_msg).await?;
+            let pg_elapsed = t0.elapsed();
+            this.mirror_write(
+                "create_message",
+                canonical.id.to_string(),
+                pg_elapsed,
+                MirrorWrite::PutMessage(canonical.clone()),
+            )
+            .await;
+            Ok(canonical)
+        })
+        .await
     }
 
     pub async fn get_message(&self, id: Uuid) -> StorageResult<Option<Message>> {
         let t0 = Instant::now();
         let pg_val = self.postgres.get_message(id).await?;
         let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self.custom_db.get_message(id).await;
-        self.verify_read(
-            "get_message",
-            id.to_string(),
-            pg_elapsed,
-            &pg_val,
-            t1.elapsed(),
-            custom_res,
-        );
+        self.shadow_read("get_message", || id.to_string(), pg_elapsed, &pg_val, move |e| {
+            ops::get_message(e, id)
+        })
+        .await;
         Ok(pg_val)
     }
 
@@ -370,20 +382,39 @@ impl MirroredStore {
             .list_messages(conversation_id, after_seq, limit)
             .await?;
         let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self
-            .custom_db
-            .list_messages(conversation_id, after_seq, limit)
-            .await;
-        self.verify_read(
+        self.shadow_read(
             "list_messages",
-            format!("{conversation_id}:after={after_seq}:limit={limit}"),
+            || format!("{conversation_id}:after={after_seq}:limit={limit}"),
             pg_elapsed,
             &pg_val,
-            t1.elapsed(),
-            custom_res,
-        );
+            move |e| ops::list_messages(e, conversation_id, after_seq, limit),
+        )
+        .await;
+        Ok(pg_val)
+    }
+
+    /// Returns up to `limit` of the newest messages with `seq < before_seq`,
+    /// ordered by `seq ASC`.
+    pub async fn list_messages_before(
+        &self,
+        conversation_id: Uuid,
+        before_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let t0 = Instant::now();
+        let pg_val = self
+            .postgres
+            .list_messages_before(conversation_id, before_seq, limit)
+            .await?;
+        let pg_elapsed = t0.elapsed();
+        self.shadow_read(
+            "list_messages_before",
+            || format!("{conversation_id}:before={before_seq}:limit={limit}"),
+            pg_elapsed,
+            &pg_val,
+            move |e| ops::list_messages_before(e, conversation_id, before_seq, limit),
+        )
+        .await;
         Ok(pg_val)
     }
 
@@ -391,60 +422,80 @@ impl MirroredStore {
         let t0 = Instant::now();
         let pg_val = self.postgres.list_undelivered_messages(recipient_id).await?;
         let pg_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let custom_res = self
-            .custom_db
-            .list_undelivered_messages(recipient_id)
-            .await;
-        self.verify_read(
+        self.shadow_read(
             "list_undelivered_messages",
-            recipient_id.to_string(),
+            || recipient_id.to_string(),
             pg_elapsed,
             &pg_val,
-            t1.elapsed(),
-            custom_res,
-        );
+            move |e| ops::list_undelivered_messages(e, recipient_id),
+        )
+        .await;
         Ok(pg_val)
     }
 
+    /// Marks a message delivered. `newly_delivered` is `true` only for the call that
+    /// actually transitioned `delivered_at` from `NULL`; only that transition is
+    /// mirrored into `db-engine` (repeat calls are no-ops on both sides).
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
         delivered_at: DateTime<Utc>,
-    ) -> StorageResult<Option<Message>> {
-        let t0 = Instant::now();
-        let pg_val = self
-            .postgres
-            .mark_message_delivered(message_id, delivered_at)
-            .await?;
-        let pg_elapsed = t0.elapsed();
+    ) -> StorageResult<Option<DeliveryUpdate>> {
+        let this = self.clone();
+        detached(async move {
+            let t0 = Instant::now();
+            let update = this
+                .postgres
+                .mark_message_delivered(message_id, delivered_at)
+                .await?;
+            let pg_elapsed = t0.elapsed();
 
-        if let Some(ref msg) = pg_val {
-            let canonical_ts = msg.delivered_at.unwrap_or(delivered_at);
-            let t1 = Instant::now();
-            let custom_res = self
-                .custom_db
-                .mark_message_delivered(msg.id, canonical_ts)
-                .await
-                .map(|_| ());
-            self.record_write(
-                "mark_message_delivered",
-                msg.id.to_string(),
-                pg_elapsed,
-                t1.elapsed(),
-                custom_res,
-            );
-        }
-
-        Ok(pg_val)
+            if let Some(ref update) = update
+                && update.newly_delivered
+            {
+                let msg = &update.message;
+                this.mirror_write(
+                    "mark_message_delivered",
+                    msg.id.to_string(),
+                    pg_elapsed,
+                    MirrorWrite::MarkDelivered {
+                        message_id: msg.id,
+                        delivered_at: msg.delivered_at.unwrap_or(delivered_at),
+                    },
+                )
+                .await;
+            }
+            Ok(update)
+        })
+        .await
     }
 
     // ---- Full 1-to-1 Parity Audit ----
 
-    /// Performs an exhaustive 1-to-1 comparison of every user, session, conversation,
-    /// and message between PostgreSQL and `db-engine`.
+    /// Performs an exhaustive 1-to-1 comparison of every user, session,
+    /// conversation, and message — plus the custom DB secondary indexes
+    /// (`user_by_name`, `user_convs`, `user_undelivered`) — between PostgreSQL and
+    /// `db-engine`.
+    ///
+    /// Only one audit may run at a time; a concurrent call fails fast with
+    /// `StorageError::InvalidInput("audit already in progress")`. Message bodies and
+    /// session tokens are redacted from the report.
     pub async fn run_full_audit(&self) -> StorageResult<AuditReport> {
+        let _permit = self
+            .audit_permit
+            .try_acquire()
+            .map_err(|_| StorageError::InvalidInput("audit already in progress".into()))?;
+
+        if !self.mode.mirrors_writes() {
+            return Err(StorageError::InvalidInput(
+                "custom db mirroring is disabled; nothing to audit".into(),
+            ));
+        }
+
+        // Make sure every mirrored write enqueued before the audit (e.g. in Async
+        // mode) has been applied, so we don't report in-flight writes as drift.
+        self.custom_db.flush().await?;
+
         let mut discrepancies = Vec::new();
 
         // 1. Users
@@ -454,62 +505,20 @@ impl MirroredStore {
             "user",
             pg_users.iter().map(|u| (u.id.to_string(), u)).collect(),
             custom_users.iter().map(|u| (u.id.to_string(), u)).collect(),
+            |id| id.to_string(),
             &mut discrepancies,
         );
 
-        // 2. Sessions (compare by full token, redact token in any discrepancy output)
+        // 2. Sessions (compared by full token; tokens are redacted in all output)
         let pg_sessions = self.postgres.list_sessions().await?;
         let custom_sessions = self.custom_db.list_sessions().await?;
-        let pg_session_map: HashMap<String, &Session> = pg_sessions
-            .iter()
-            .map(|s| (s.token.clone(), s))
-            .collect();
-        let custom_session_map: HashMap<String, &Session> = custom_sessions
-            .iter()
-            .map(|s| (s.token.clone(), s))
-            .collect();
-        for (token, pg_item) in &pg_session_map {
-            match custom_session_map.get(token) {
-                None => discrepancies.push(AuditDiscrepancy {
-                    entity_type: "session".into(),
-                    entity_id: redact_token(token),
-                    issue: "missing in custom db".into(),
-                    postgres_value: Some(serde_json::json!({
-                        "user_id": pg_item.user_id,
-                        "created_at": pg_item.created_at,
-                    })),
-                    custom_db_value: None,
-                }),
-                Some(custom_item) if pg_item != custom_item => discrepancies.push(AuditDiscrepancy {
-                    entity_type: "session".into(),
-                    entity_id: redact_token(token),
-                    issue: "value mismatch between postgres and custom db".into(),
-                    postgres_value: Some(serde_json::json!({
-                        "user_id": pg_item.user_id,
-                        "created_at": pg_item.created_at,
-                    })),
-                    custom_db_value: Some(serde_json::json!({
-                        "user_id": custom_item.user_id,
-                        "created_at": custom_item.created_at,
-                    })),
-                }),
-                Some(_) => {}
-            }
-        }
-        for (token, custom_item) in &custom_session_map {
-            if !pg_session_map.contains_key(token) {
-                discrepancies.push(AuditDiscrepancy {
-                    entity_type: "session".into(),
-                    entity_id: redact_token(token),
-                    issue: "extra record in custom db not present in postgres".into(),
-                    postgres_value: None,
-                    custom_db_value: Some(serde_json::json!({
-                        "user_id": custom_item.user_id,
-                        "created_at": custom_item.created_at,
-                    })),
-                });
-            }
-        }
+        compare_maps(
+            "session",
+            pg_sessions.iter().map(|s| (s.token.clone(), s)).collect(),
+            custom_sessions.iter().map(|s| (s.token.clone(), s)).collect(),
+            redact_token,
+            &mut discrepancies,
+        );
 
         // 3. Conversations
         let pg_convs = self.postgres.list_all_conversations().await?;
@@ -518,6 +527,7 @@ impl MirroredStore {
             "conversation",
             pg_convs.iter().map(|c| (c.id.to_string(), c)).collect(),
             custom_convs.iter().map(|c| (c.id.to_string(), c)).collect(),
+            |id| id.to_string(),
             &mut discrepancies,
         );
 
@@ -528,12 +538,30 @@ impl MirroredStore {
             "message",
             pg_msgs.iter().map(|m| (m.id.to_string(), m)).collect(),
             custom_msgs.iter().map(|m| (m.id.to_string(), m)).collect(),
+            |id| id.to_string(),
             &mut discrepancies,
         );
 
+        // 5. Secondary indexes
+        self.audit_secondary_indexes(&pg_users, &pg_convs, &pg_msgs, &mut discrepancies)
+            .await?;
+
+        let in_sync = discrepancies.is_empty();
+        if discrepancies.len() > MAX_AUDIT_DISCREPANCIES {
+            let omitted = discrepancies.len() - MAX_AUDIT_DISCREPANCIES;
+            discrepancies.truncate(MAX_AUDIT_DISCREPANCIES);
+            discrepancies.push(AuditDiscrepancy {
+                entity_type: "audit".into(),
+                entity_id: "truncated".into(),
+                issue: format!("{omitted} additional discrepancies omitted"),
+                postgres_value: None,
+                custom_db_value: None,
+            });
+        }
+
         Ok(AuditReport {
             checked_at: utc_now_micros(),
-            in_sync: discrepancies.is_empty(),
+            in_sync,
             users_checked: pg_users.len(),
             sessions_checked: pg_sessions.len(),
             conversations_checked: pg_convs.len(),
@@ -542,99 +570,253 @@ impl MirroredStore {
         })
     }
 
-    // ---- Internal Telemetry Helpers ----
-
-    fn record_write(
+    async fn audit_secondary_indexes(
         &self,
-        operation: &str,
-        key_or_id: String,
-        pg_elapsed: Duration,
-        custom_elapsed: Duration,
-        custom_res: StorageResult<()>,
-    ) {
-        let mut state = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        state.writes_attempted += 1;
-        state.total_pg_write_us += pg_elapsed.as_micros();
-        state.total_custom_write_us += custom_elapsed.as_micros();
+        pg_users: &[User],
+        pg_convs: &[Conversation],
+        pg_msgs: &[Message],
+        out: &mut Vec<AuditDiscrepancy>,
+    ) -> StorageResult<()> {
+        let user_ids: Vec<Uuid> = pg_users.iter().map(|u| u.id).collect();
 
-        match custom_res {
-            Ok(()) => {
-                state.writes_succeeded += 1;
-            }
-            Err(err) => {
-                state.write_errors += 1;
-                tracing::warn!(
-                    operation,
-                    key = %key_or_id,
-                    error = %err,
-                    "custom db mirrored write failed"
-                );
-                state.push_discrepancy(DiscrepancyEvent {
-                    timestamp: utc_now_micros(),
-                    operation: operation.to_string(),
-                    kind: DiscrepancyKind::WriteError,
-                    key_or_id,
-                    details: err.to_string(),
-                    postgres_value: None,
-                    custom_db_value: None,
+        // user_by_name:{username} -> user id
+        let indexed_ids = self
+            .custom_db
+            .verify_user_by_name(pg_users.iter().map(|u| u.username.clone()).collect())
+            .await?;
+        for (user, indexed) in pg_users.iter().zip(indexed_ids) {
+            if indexed != Some(user.id) {
+                out.push(AuditDiscrepancy {
+                    entity_type: "user_by_name_index".into(),
+                    entity_id: user.id.to_string(),
+                    issue: match indexed {
+                        None => "username index entry missing in custom db".into(),
+                        Some(_) => "username index points at a different user id".into(),
+                    },
+                    postgres_value: Some(serde_json::json!({
+                        "username": user.username,
+                        "user_id": user.id,
+                    })),
+                    custom_db_value: indexed.map(|id| serde_json::json!({ "user_id": id })),
                 });
             }
         }
+
+        // user_convs:{user_id} -> conversation ids
+        let mut pg_user_convs: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
+        for conv in pg_convs {
+            for &member in &conv.members {
+                pg_user_convs.entry(member).or_default().insert(conv.id);
+            }
+        }
+        let custom_user_convs = self.custom_db.list_user_convs_index(user_ids.clone()).await?;
+        for (&user_id, custom) in user_ids.iter().zip(custom_user_convs) {
+            let expected = pg_user_convs.remove(&user_id).unwrap_or_default();
+            compare_index("user_convs_index", user_id, expected, custom, out);
+        }
+
+        // user_undelivered:{user_id} -> undelivered message ids
+        let mut pg_undelivered: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
+        for msg in pg_msgs {
+            if let Some(recipient_id) = msg.recipient_id
+                && msg.delivered_at.is_none()
+            {
+                pg_undelivered.entry(recipient_id).or_default().insert(msg.id);
+            }
+        }
+        let custom_undelivered = self.custom_db.list_undelivered_index(user_ids.clone()).await?;
+        for (&user_id, custom) in user_ids.iter().zip(custom_undelivered) {
+            let expected = pg_undelivered.remove(&user_id).unwrap_or_default();
+            compare_index("user_undelivered_index", user_id, expected, custom, out);
+        }
+
+        Ok(())
     }
 
-    fn verify_read<T: PartialEq + Serialize>(
+    // ---- Internal mirroring helpers ----
+
+    /// Submits a mirrored write and records its outcome in telemetry.
+    ///
+    /// Callers run inside a detached task (see [`detached`]), and the write is
+    /// enqueued onto the FIFO worker synchronously whenever the queue has room, so
+    /// request cancellation cannot drop it. In `Async` mode we return as soon as
+    /// the write is enqueued; if the queue is saturated we fall back to waiting
+    /// (backpressure) so ordering is preserved and nothing is silently dropped.
+    async fn mirror_write(
         &self,
-        operation: &str,
+        operation: &'static str,
         key_or_id: String,
         pg_elapsed: Duration,
-        pg_val: &T,
-        custom_elapsed: Duration,
-        custom_res: StorageResult<T>,
+        write: MirrorWrite,
     ) {
-        let mut state = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        state.reads_checked += 1;
-        state.total_pg_read_us += pg_elapsed.as_micros();
-        state.total_custom_read_us += custom_elapsed.as_micros();
+        if !self.mode.mirrors_writes() {
+            return;
+        }
+        let pending = self.custom_db.submit_write(write);
+        if self.mode == MirrorMode::Async && pending.is_enqueued() {
+            let telemetry = Arc::clone(&self.telemetry);
+            tokio::spawn(async move {
+                let (res, custom_elapsed) = pending.wait().await;
+                record_write(&telemetry, operation, key_or_id, pg_elapsed, custom_elapsed, res);
+            });
+        } else {
+            let (res, custom_elapsed) = pending.wait().await;
+            record_write(&self.telemetry, operation, key_or_id, pg_elapsed, custom_elapsed, res);
+        }
+    }
 
-        match custom_res {
-            Ok(custom_val) if pg_val == &custom_val => {
-                state.reads_matched += 1;
-            }
-            Ok(custom_val) => {
-                state.read_mismatches += 1;
-                tracing::warn!(
-                    operation,
-                    key = %key_or_id,
-                    "custom db read mismatch detected against postgres"
-                );
-                state.push_discrepancy(DiscrepancyEvent {
-                    timestamp: utc_now_micros(),
-                    operation: operation.to_string(),
-                    kind: DiscrepancyKind::ReadMismatch,
-                    key_or_id,
-                    details: "custom db value differed from postgres value".into(),
-                    postgres_value: serde_json::to_value(pg_val).ok(),
-                    custom_db_value: serde_json::to_value(&custom_val).ok(),
-                });
-            }
-            Err(err) => {
-                state.read_errors += 1;
-                tracing::warn!(
-                    operation,
-                    key = %key_or_id,
-                    error = %err,
-                    "custom db mirrored read failed"
-                );
-                state.push_discrepancy(DiscrepancyEvent {
-                    timestamp: utc_now_micros(),
-                    operation: operation.to_string(),
-                    kind: DiscrepancyKind::ReadError,
-                    key_or_id,
-                    details: err.to_string(),
-                    postgres_value: serde_json::to_value(pg_val).ok(),
-                    custom_db_value: None,
-                });
-            }
+    /// Runs `f` on the custom DB worker and verifies its result against the
+    /// PostgreSQL value (only in modes that verify reads).
+    async fn shadow_read<T, K, F>(
+        &self,
+        operation: &'static str,
+        key_or_id: K,
+        pg_elapsed: Duration,
+        pg_val: &T,
+        f: F,
+    ) where
+        T: PartialEq + Serialize + Send + 'static,
+        K: FnOnce() -> String,
+        F: FnOnce(&mut Engine) -> StorageResult<T> + Send + 'static,
+    {
+        if !self.mode.verifies_reads() {
+            return;
+        }
+        let (custom_res, custom_elapsed) = self.custom_db.exec_timed(f).await;
+        verify_read(
+            &self.telemetry,
+            operation,
+            key_or_id(),
+            pg_elapsed,
+            pg_val,
+            custom_elapsed,
+            custom_res,
+        );
+    }
+}
+
+/// Runs a write future as a detached Tokio task and awaits it. If the caller's
+/// future is dropped (e.g. client disconnect), the task still runs to completion,
+/// so a committed PostgreSQL write is always followed by its mirror submission.
+async fn detached<F, T>(fut: F) -> StorageResult<T>
+where
+    F: Future<Output = StorageResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::spawn(fut)
+        .await
+        .map_err(|e| StorageError::Join(e.to_string()))?
+}
+
+fn record_write(
+    telemetry: &Mutex<TelemetryState>,
+    operation: &str,
+    key_or_id: String,
+    pg_elapsed: Duration,
+    custom_elapsed: Duration,
+    custom_res: StorageResult<()>,
+) {
+    // Build the (small) event before taking the lock.
+    let event = match custom_res {
+        Ok(()) => None,
+        Err(err) => {
+            tracing::warn!(
+                operation,
+                key = %key_or_id,
+                error = %err,
+                "custom db mirrored write failed"
+            );
+            Some(DiscrepancyEvent {
+                timestamp: utc_now_micros(),
+                operation: operation.to_string(),
+                kind: DiscrepancyKind::WriteError,
+                key_or_id,
+                details: err.to_string(),
+                postgres_value: None,
+                custom_db_value: None,
+            })
+        }
+    };
+
+    let mut state = telemetry.lock().unwrap_or_else(|e| e.into_inner());
+    state.writes_attempted += 1;
+    state.total_pg_write_us += pg_elapsed.as_micros();
+    state.total_custom_write_us += custom_elapsed.as_micros();
+    match event {
+        None => state.writes_succeeded += 1,
+        Some(event) => {
+            state.write_errors += 1;
+            state.push_discrepancy(event);
+        }
+    }
+}
+
+enum ReadOutcome {
+    Matched,
+    Mismatch(DiscrepancyEvent),
+    Error(DiscrepancyEvent),
+}
+
+fn verify_read<T: PartialEq + Serialize>(
+    telemetry: &Mutex<TelemetryState>,
+    operation: &str,
+    key_or_id: String,
+    pg_elapsed: Duration,
+    pg_val: &T,
+    custom_elapsed: Duration,
+    custom_res: StorageResult<T>,
+) {
+    // Compare and build redacted, size-bounded snapshots *outside* the lock.
+    let outcome = match custom_res {
+        Ok(custom_val) if *pg_val == custom_val => ReadOutcome::Matched,
+        Ok(custom_val) => {
+            tracing::warn!(
+                operation,
+                key = %key_or_id,
+                "custom db read mismatch detected against postgres"
+            );
+            ReadOutcome::Mismatch(DiscrepancyEvent {
+                timestamp: utc_now_micros(),
+                operation: operation.to_string(),
+                kind: DiscrepancyKind::ReadMismatch,
+                key_or_id,
+                details: "custom db value differed from postgres value".into(),
+                postgres_value: snapshot(pg_val),
+                custom_db_value: snapshot(&custom_val),
+            })
+        }
+        Err(err) => {
+            tracing::warn!(
+                operation,
+                key = %key_or_id,
+                error = %err,
+                "custom db mirrored read failed"
+            );
+            ReadOutcome::Error(DiscrepancyEvent {
+                timestamp: utc_now_micros(),
+                operation: operation.to_string(),
+                kind: DiscrepancyKind::ReadError,
+                key_or_id,
+                details: err.to_string(),
+                postgres_value: snapshot(pg_val),
+                custom_db_value: None,
+            })
+        }
+    };
+
+    let mut state = telemetry.lock().unwrap_or_else(|e| e.into_inner());
+    state.reads_checked += 1;
+    state.total_pg_read_us += pg_elapsed.as_micros();
+    state.total_custom_read_us += custom_elapsed.as_micros();
+    match outcome {
+        ReadOutcome::Matched => state.reads_matched += 1,
+        ReadOutcome::Mismatch(event) => {
+            state.read_mismatches += 1;
+            state.push_discrepancy(event);
+        }
+        ReadOutcome::Error(event) => {
+            state.read_errors += 1;
+            state.push_discrepancy(event);
         }
     }
 }
@@ -643,23 +825,24 @@ fn compare_maps<T: PartialEq + Serialize>(
     entity_type: &str,
     pg_map: HashMap<String, &T>,
     custom_map: HashMap<String, &T>,
+    display_id: impl Fn(&str) -> String,
     out: &mut Vec<AuditDiscrepancy>,
 ) {
     for (id, pg_item) in &pg_map {
         match custom_map.get(id) {
             None => out.push(AuditDiscrepancy {
                 entity_type: entity_type.to_string(),
-                entity_id: id.clone(),
+                entity_id: display_id(id),
                 issue: "missing in custom db".into(),
-                postgres_value: serde_json::to_value(pg_item).ok(),
+                postgres_value: snapshot(pg_item),
                 custom_db_value: None,
             }),
             Some(custom_item) if pg_item != custom_item => out.push(AuditDiscrepancy {
                 entity_type: entity_type.to_string(),
-                entity_id: id.clone(),
+                entity_id: display_id(id),
                 issue: "value mismatch between postgres and custom db".into(),
-                postgres_value: serde_json::to_value(pg_item).ok(),
-                custom_db_value: serde_json::to_value(custom_item).ok(),
+                postgres_value: snapshot(pg_item),
+                custom_db_value: snapshot(custom_item),
             }),
             Some(_) => {}
         }
@@ -669,19 +852,146 @@ fn compare_maps<T: PartialEq + Serialize>(
         if !pg_map.contains_key(id) {
             out.push(AuditDiscrepancy {
                 entity_type: entity_type.to_string(),
-                entity_id: id.clone(),
+                entity_id: display_id(id),
                 issue: "extra record in custom db not present in postgres".into(),
                 postgres_value: None,
-                custom_db_value: serde_json::to_value(custom_item).ok(),
+                custom_db_value: snapshot(custom_item),
             });
         }
     }
 }
 
-fn redact_token(token: &str) -> String {
-    if token.len() <= 8 {
+fn compare_index(
+    entity_type: &str,
+    user_id: Uuid,
+    expected: BTreeSet<Uuid>,
+    custom: Vec<Uuid>,
+    out: &mut Vec<AuditDiscrepancy>,
+) {
+    let custom: BTreeSet<Uuid> = custom.into_iter().collect();
+    if expected == custom {
+        return;
+    }
+    let missing: Vec<Uuid> = expected.difference(&custom).copied().collect();
+    let extra: Vec<Uuid> = custom.difference(&expected).copied().collect();
+    out.push(AuditDiscrepancy {
+        entity_type: entity_type.to_string(),
+        entity_id: user_id.to_string(),
+        issue: format!(
+            "secondary index mismatch: {} missing, {} extra in custom db",
+            missing.len(),
+            extra.len()
+        ),
+        postgres_value: snapshot(&serde_json::json!({ "ids": expected, "missing_in_custom_db": missing })),
+        custom_db_value: snapshot(&serde_json::json!({ "ids": custom, "extra_in_custom_db": extra })),
+    });
+}
+
+// ---- Redaction / sanitization ----
+
+/// Serializes `value` into a redacted, size-bounded JSON snapshot suitable for
+/// telemetry and audit output: session tokens are redacted, message bodies are
+/// replaced by their byte length, and anything larger than
+/// [`MAX_SNAPSHOT_BYTES`] is replaced by a truncated preview.
+fn snapshot<T: Serialize + ?Sized>(value: &T) -> Option<serde_json::Value> {
+    let value = serde_json::to_value(value).ok()?;
+    Some(bound_snapshot(sanitize_value(value)))
+}
+
+/// Recursively redacts sensitive fields (`token`, `body`) from a JSON value.
+pub fn sanitize_value(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let v = match (k.as_str(), v) {
+                        ("token", Value::String(token)) => Value::String(redact_token(&token)),
+                        ("body", Value::String(body)) => {
+                            Value::String(format!("<redacted:{} bytes>", body.len()))
+                        }
+                        ("token" | "body", Value::Null) => Value::Null,
+                        ("token" | "body", _) => Value::String("<redacted>".into()),
+                        (_, other) => sanitize_value(other),
+                    };
+                    (k, v)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(sanitize_value).collect()),
+        other => other,
+    }
+}
+
+fn bound_snapshot(value: serde_json::Value) -> serde_json::Value {
+    let serialized = match serde_json::to_string(&value) {
+        Ok(s) => s,
+        Err(_) => return serde_json::Value::String("<unserializable>".into()),
+    };
+    if serialized.len() <= MAX_SNAPSHOT_BYTES {
+        return value;
+    }
+    // Leave headroom for JSON escaping of the preview string plus wrapper fields.
+    let preview = truncate_at_char_boundary(&serialized, MAX_SNAPSHOT_BYTES / 2);
+    serde_json::json!({
+        "truncated": true,
+        "original_bytes": serialized.len(),
+        "preview": preview,
+    })
+}
+
+fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Redacts a session token for logs/telemetry, keeping at most the first 8
+/// characters. Safe for arbitrary (including multi-byte UTF-8) input.
+pub fn redact_token(token: &str) -> String {
+    if token.chars().count() <= 8 {
         "***".into()
     } else {
-        format!("{}...", &token[..8])
+        format!("{}...", token.chars().take(8).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_token_handles_multibyte_utf8() {
+        assert_eq!(redact_token("short"), "***");
+        assert_eq!(redact_token("abcdefghijkl"), "abcdefgh...");
+        // Would panic with byte slicing (`&token[..8]`).
+        assert_eq!(redact_token("ééééééééé"), "éééééééé...");
+    }
+
+    #[test]
+    fn sanitize_redacts_tokens_and_bodies_recursively() {
+        let v = serde_json::json!([
+            { "token": "supersecrettoken", "user_id": "u" },
+            { "body": "hello 🌍", "seq": 1, "nested": { "body": "x" } }
+        ]);
+        let s = sanitize_value(v);
+        assert_eq!(s[0]["token"], "supersec...");
+        assert_eq!(s[0]["user_id"], "u");
+        assert_eq!(s[1]["body"], format!("<redacted:{} bytes>", "hello 🌍".len()));
+        assert_eq!(s[1]["nested"]["body"], "<redacted:1 bytes>");
+        assert_eq!(s[1]["seq"], 1);
+    }
+
+    #[test]
+    fn snapshots_are_size_bounded() {
+        let big: Vec<String> = (0..2000).map(|i| format!("item-{i}")).collect();
+        let snap = snapshot(&big).unwrap();
+        assert_eq!(snap["truncated"], true);
+        assert!(serde_json::to_string(&snap).unwrap().len() <= MAX_SNAPSHOT_BYTES + 256);
     }
 }

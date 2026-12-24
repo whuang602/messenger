@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use messenger_server::config::Config;
-use messenger_server::routes::{AppState, build_router};
+use messenger_server::routes::{AppState, build_router_with_cors};
 use messenger_server::storage::custom_db::CustomDbStore;
 use messenger_server::storage::mirrored::MirroredStore;
 use messenger_server::storage::postgres::PostgresStore;
@@ -22,23 +24,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(
         bind_addr = %config.bind_addr,
         custom_db_path = %config.custom_db_path.display(),
+        mirror_mode = ?config.mirror_mode,
+        pg_max_connections = config.pg_max_connections,
+        admin_endpoints_enabled = config.admin_token.is_some(),
+        cors_restricted = config.allowed_origins.is_some(),
         "starting messenger-server"
     );
 
     let pool = PgPoolOptions::new()
-        .max_connections(16)
+        .max_connections(config.pg_max_connections)
+        .acquire_timeout(Duration::from_secs(5))
+        .idle_timeout(Some(Duration::from_secs(300)))
         .connect(&config.database_url)
         .await?;
 
-    let pg_store = PostgresStore::new(pool);
+    let pg_store = PostgresStore::new(pool.clone());
     let custom_store = CustomDbStore::open(&config.custom_db_path)?;
-    let mirrored = MirroredStore::new(pg_store, custom_store, config.max_discrepancy_log);
+    let mirrored = MirroredStore::new_with_mode(
+        pg_store,
+        custom_store,
+        config.max_discrepancy_log,
+        config.mirror_mode,
+    );
     mirrored.migrate().await?;
 
-    let app = build_router(AppState::new(mirrored));
+    let state = AppState::with_admin_token(mirrored.clone(), config.admin_token);
+    let app = build_router_with_cors(state, config.allowed_origins.as_deref());
     let listener = TcpListener::bind(config.bind_addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening for HTTP and WebSocket connections");
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    tracing::info!("shutting down mirrored storage and postgres pool");
+    mirrored.shutdown().await;
+    pool.close().await;
+    tracing::info!("shutdown complete");
+
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received SIGINT"),
+        _ = terminate => tracing::info!("received SIGTERM"),
+    }
 }

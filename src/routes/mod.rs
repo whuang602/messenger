@@ -1,13 +1,13 @@
 pub mod ws;
 
 use axum::extract::{FromRequestParts, Path, Query, State};
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -21,6 +21,8 @@ use crate::storage::mirrored::MirroredStore;
 use crate::storage::{AuditReport, NewMessage, ValidationStats};
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+const MAX_CONTENT_TYPE_LEN: usize = 64;
+const MAX_CLIENT_MSG_ID_LEN: usize = 128;
 const DEFAULT_HISTORY_LIMIT: usize = 50;
 const MAX_HISTORY_LIMIT: usize = 200;
 
@@ -28,13 +30,21 @@ const MAX_HISTORY_LIMIT: usize = 200;
 pub struct AppState {
     pub store: MirroredStore,
     pub hub: ConnectionHub,
+    pub admin_token: Option<String>,
 }
 
 impl AppState {
     pub fn new(store: MirroredStore) -> Self {
+        Self::with_admin_token(store, None)
+    }
+
+    pub fn with_admin_token(store: MirroredStore, admin_token: Option<String>) -> Self {
         Self {
             store,
             hub: ConnectionHub::new(),
+            admin_token: admin_token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
         }
     }
 
@@ -61,8 +71,15 @@ impl AppState {
         sender_id: Uuid,
         input: SendMessageInput,
     ) -> Result<Message, AppError> {
+        validate_client_msg_id(input.client_msg_id.as_deref())?;
+
         if input.body.trim().is_empty() {
             return Err(AppError::BadRequest("message body cannot be empty".into()));
+        }
+        if input.body.contains('\0') {
+            return Err(AppError::BadRequest(
+                "message body must not contain NUL bytes".into(),
+            ));
         }
         if input.body.len() > MAX_MESSAGE_BYTES {
             return Err(AppError::BadRequest(format!(
@@ -72,8 +89,16 @@ impl AppState {
 
         let content_type = input
             .content_type
-            .unwrap_or_else(|| "text/plain".to_string());
-        if content_type.trim().is_empty() || content_type.len() > 64 {
+            .as_deref()
+            .unwrap_or("text/plain")
+            .trim()
+            .to_string();
+        if content_type.is_empty()
+            || content_type.len() > MAX_CONTENT_TYPE_LEN
+            || !content_type
+                .bytes()
+                .all(|b| (0x20..=0x7E).contains(&b))
+        {
             return Err(AppError::BadRequest("invalid content_type".into()));
         }
 
@@ -145,22 +170,34 @@ impl AppState {
 
         if delivered_conns > 0 {
             let delivered_at = utc_now_micros();
-            if let Some(updated) = self
+            match self
                 .store
                 .mark_message_delivered(msg.id, delivered_at)
-                .await?
+                .await
             {
-                msg = updated;
-            }
-            if let Some(ts) = msg.delivered_at {
-                self.hub.send_to_user(
-                    sender_id,
-                    ServerWsMessage::Delivered {
-                        message_id: msg.id,
-                        conversation_id: msg.conversation_id,
-                        delivered_at: ts,
-                    },
-                );
+                Ok(Some(update)) => {
+                    msg = update.message;
+                    if update.newly_delivered
+                        && let Some(ts) = msg.delivered_at
+                    {
+                        self.hub.send_to_user(
+                            sender_id,
+                            ServerWsMessage::Delivered {
+                                message_id: msg.id,
+                                conversation_id: msg.conversation_id,
+                                delivered_at: ts,
+                            },
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::error!(
+                        message_id = %msg.id,
+                        error = %err,
+                        "failed to persist delivered_at after live push"
+                    );
+                }
             }
         }
 
@@ -199,10 +236,18 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    build_router_with_cors(state, None)
+}
+
+pub fn build_router_with_cors(state: AppState, allowed_origins: Option<&[String]>) -> Router {
+    let cors = build_cors_layer(allowed_origins);
+    let trace = TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
+        tracing::info_span!(
+            "http_request",
+            method = %request.method(),
+            path = %request.uri().path(),
+        )
+    });
 
     Router::new()
         .route("/health", get(health))
@@ -225,26 +270,80 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/storage/validation", get(get_storage_validation))
         .route("/api/v1/storage/audit", post(run_storage_audit))
         .layer(cors)
-        .layer(TraceLayer::new_for_http())
+        .layer(trace)
         .with_state(state)
 }
 
-// ---- Auth Extractor ----
+fn build_cors_layer(allowed_origins: Option<&[String]>) -> CorsLayer {
+    let base = CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE]);
+
+    match allowed_origins {
+        Some(origins) if !origins.is_empty() => {
+            let parsed: Vec<HeaderValue> = origins
+                .iter()
+                .filter_map(|o| match o.parse::<HeaderValue>() {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        tracing::error!(origin = %o, error = %err, "ignoring invalid CORS origin");
+                        None
+                    }
+                })
+                .collect();
+            base.allow_origin(AllowOrigin::list(parsed))
+        }
+        _ => base.allow_origin(Any),
+    }
+}
+
+fn validate_client_msg_id(client_msg_id: Option<&str>) -> Result<(), AppError> {
+    if let Some(id) = client_msg_id {
+        if id.len() > MAX_CLIENT_MSG_ID_LEN {
+            return Err(AppError::BadRequest(format!(
+                "client_msg_id exceeds maximum length of {MAX_CLIENT_MSG_ID_LEN} bytes"
+            )));
+        }
+        if id.chars().any(char::is_control) {
+            return Err(AppError::BadRequest(
+                "client_msg_id must not contain control characters".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ab ^ bb);
+    }
+    diff == 0
+}
+
+// ---- Auth Extractors ----
 
 pub struct AuthContext {
     pub user: User,
     pub token: String,
 }
 
+pub struct AdminAuth;
+
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
-    let token = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+    let (scheme, rest) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
     }
+    let token = rest.trim();
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(token.to_string())
 }
 
 impl FromRequestParts<AppState> for AuthContext {
@@ -261,26 +360,53 @@ impl FromRequestParts<AppState> for AuthContext {
     }
 }
 
+impl FromRequestParts<AppState> for AdminAuth {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let expected = state.admin_token.as_deref().ok_or_else(|| {
+            AppError::ServiceUnavailable(
+                "storage admin endpoints disabled; set ADMIN_TOKEN".into(),
+            )
+        })?;
+        let provided = extract_bearer_token(&parts.headers)
+            .ok_or_else(|| AppError::Unauthorized("missing Authorization: Bearer <token>".into()))?;
+        if !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+            return Err(AppError::Unauthorized("invalid admin token".into()));
+        }
+        Ok(AdminAuth)
+    }
+}
+
 // ---- Handlers ----
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     status: &'static str,
     postgres: &'static str,
-    custom_db_path: String,
     custom_db_file_bytes: Option<u64>,
     online_users: usize,
 }
 
-async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, AppError> {
+async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
     let pg_ok = state.store.ping_postgres().await.is_ok();
-    Ok(Json(HealthResponse {
-        status: if pg_ok { "ok" } else { "degraded" },
-        postgres: if pg_ok { "connected" } else { "unreachable" },
-        custom_db_path: state.store.custom_db().path().display().to_string(),
-        custom_db_file_bytes: state.store.custom_db().file_size_bytes(),
-        online_users: state.hub.online_user_count(),
-    }))
+    let status = if pg_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(HealthResponse {
+            status: if pg_ok { "ok" } else { "degraded" },
+            postgres: if pg_ok { "connected" } else { "unreachable" },
+            custom_db_file_bytes: state.store.custom_db().file_size_bytes(),
+            online_users: state.hub.online_user_count(),
+        }),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -354,6 +480,7 @@ async fn logout_user(
     auth: AuthContext,
 ) -> Result<StatusCode, AppError> {
     state.store.delete_session(&auth.token).await?;
+    state.hub.disconnect_session(auth.user.id, &auth.token);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -401,11 +528,22 @@ async fn create_direct_conversation(
     Json(req): Json<DirectConversationRequest>,
 ) -> Result<Json<Conversation>, AppError> {
     let peer = match (req.peer_user_id, req.peer_username) {
-        (Some(id), _) => state
-            .store
-            .get_user_by_id(id)
-            .await?
-            .ok_or_else(|| AppError::NotFound("peer user not found".into()))?,
+        (Some(id), maybe_raw_name) => {
+            let user = state
+                .store
+                .get_user_by_id(id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("peer user not found".into()))?;
+            if let Some(raw_name) = maybe_raw_name {
+                let name = normalize_username(&raw_name).map_err(AppError::BadRequest)?;
+                if user.username != name {
+                    return Err(AppError::BadRequest(
+                        "peer_user_id and peer_username refer to different users".into(),
+                    ));
+                }
+            }
+            user
+        }
         (None, Some(raw_name)) => {
             let name = normalize_username(&raw_name).map_err(AppError::BadRequest)?;
             state
@@ -430,7 +568,9 @@ async fn create_direct_conversation(
 #[derive(Debug, Deserialize)]
 struct MessagesQuery {
     #[serde(default)]
-    after_seq: i64,
+    after_seq: Option<i64>,
+    #[serde(default)]
+    before_seq: Option<i64>,
     #[serde(default)]
     limit: Option<usize>,
 }
@@ -438,6 +578,8 @@ struct MessagesQuery {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MessagesListResponse {
     pub messages: Vec<Message>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 async fn list_conversation_messages(
@@ -446,6 +588,29 @@ async fn list_conversation_messages(
     Path(conversation_id): Path<Uuid>,
     Query(query): Query<MessagesQuery>,
 ) -> Result<Json<MessagesListResponse>, AppError> {
+    if query.after_seq.is_some() && query.before_seq.is_some() {
+        return Err(AppError::BadRequest(
+            "cannot specify both after_seq and before_seq".into(),
+        ));
+    }
+    if let Some(after) = query.after_seq
+        && after < 0
+    {
+        return Err(AppError::BadRequest(
+            "after_seq must be non-negative".into(),
+        ));
+    }
+    if let Some(before) = query.before_seq
+        && before < 0
+    {
+        return Err(AppError::BadRequest(
+            "before_seq must be non-negative".into(),
+        ));
+    }
+    if query.limit == Some(0) {
+        return Err(AppError::BadRequest("limit must be at least 1".into()));
+    }
+
     let conv = state
         .store
         .get_conversation(conversation_id)
@@ -461,13 +626,36 @@ async fn list_conversation_messages(
     let limit = query
         .limit
         .unwrap_or(DEFAULT_HISTORY_LIMIT)
-        .clamp(1, MAX_HISTORY_LIMIT);
+        .min(MAX_HISTORY_LIMIT);
 
-    let messages = state
-        .store
-        .list_messages(conversation_id, query.after_seq, limit)
-        .await?;
-    Ok(Json(MessagesListResponse { messages }))
+    let (mut messages, has_more) = if let Some(before_seq) = query.before_seq {
+        let mut fetched = state
+            .store
+            .list_messages_before(conversation_id, before_seq, limit + 1)
+            .await?;
+        let more = fetched.len() > limit;
+        if more {
+            let excess = fetched.len() - limit;
+            fetched.drain(0..excess);
+        }
+        (fetched, more)
+    } else {
+        let after_seq = query.after_seq.unwrap_or(0);
+        let mut fetched = state
+            .store
+            .list_messages(conversation_id, after_seq, limit + 1)
+            .await?;
+        let more = fetched.len() > limit;
+        if more {
+            fetched.truncate(limit);
+        }
+        (fetched, more)
+    };
+
+    // Ensure consistent ascending sequence order in the response.
+    messages.sort_by_key(|m| m.seq);
+
+    Ok(Json(MessagesListResponse { messages, has_more }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -479,6 +667,8 @@ pub struct SendMessageInput {
     pub body: String,
     #[serde(default)]
     pub content_type: Option<String>,
+    #[serde(default)]
+    pub client_msg_id: Option<String>,
 }
 
 async fn send_message_http(
@@ -490,11 +680,17 @@ async fn send_message_http(
     Ok((StatusCode::CREATED, Json(message)))
 }
 
-async fn get_storage_validation(State(state): State<AppState>) -> Json<ValidationStats> {
+async fn get_storage_validation(
+    State(state): State<AppState>,
+    _admin: AdminAuth,
+) -> Json<ValidationStats> {
     Json(state.store.validation_stats())
 }
 
-async fn run_storage_audit(State(state): State<AppState>) -> Result<Json<AuditReport>, AppError> {
+async fn run_storage_audit(
+    State(state): State<AppState>,
+    _admin: AdminAuth,
+) -> Result<Json<AuditReport>, AppError> {
     let report = state.store.run_full_audit().await?;
     Ok(Json(report))
 }

@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::models::Message;
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("already exists: {0}")]
@@ -32,6 +34,80 @@ pub enum StorageError {
 }
 
 pub type StorageResult<T> = Result<T, StorageError>;
+
+/// Controls how (and whether) PostgreSQL traffic is mirrored into `db-engine`.
+///
+/// PostgreSQL is always the authoritative source of truth; the mode only changes
+/// how much latency and validation the custom DB mirror adds to each request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorMode {
+    /// Every write waits for the mirrored `db-engine` write to complete, and every
+    /// read is verified against `db-engine`.
+    #[default]
+    Sync,
+    /// Writes are enqueued onto the bounded `db-engine` worker queue without
+    /// waiting for completion (falling back to backpressure only when the queue
+    /// is saturated); reads are still verified.
+    Async,
+    /// Writes are mirrored (synchronously) but reads are served from PostgreSQL
+    /// only, without shadow-read verification against `db-engine`.
+    WriteOnly,
+    /// `db-engine` is never touched.
+    Disabled,
+}
+
+impl MirrorMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MirrorMode::Sync => "sync",
+            MirrorMode::Async => "async",
+            MirrorMode::WriteOnly => "write_only",
+            MirrorMode::Disabled => "disabled",
+        }
+    }
+
+    /// Whether writes are mirrored into `db-engine` at all.
+    pub fn mirrors_writes(&self) -> bool {
+        !matches!(self, MirrorMode::Disabled)
+    }
+
+    /// Whether reads are shadow-verified against `db-engine`.
+    pub fn verifies_reads(&self) -> bool {
+        matches!(self, MirrorMode::Sync | MirrorMode::Async)
+    }
+}
+
+impl std::fmt::Display for MirrorMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for MirrorMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sync" => Ok(MirrorMode::Sync),
+            "async" => Ok(MirrorMode::Async),
+            "write_only" => Ok(MirrorMode::WriteOnly),
+            "disabled" => Ok(MirrorMode::Disabled),
+            other => Err(format!(
+                "invalid mirror mode '{other}' (expected one of: sync, async, write_only, disabled)"
+            )),
+        }
+    }
+}
+
+/// Result of marking a message delivered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryUpdate {
+    /// The authoritative message row after the update.
+    pub message: Message,
+    /// `true` only when `delivered_at` transitioned from `NULL` to `Some` in this call.
+    pub newly_delivered: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +144,12 @@ pub struct ValidationStats {
     pub avg_postgres_read_ms: f64,
     pub avg_custom_db_read_ms: f64,
     pub custom_db_file_bytes: Option<u64>,
+    /// Active mirroring mode.
+    #[serde(default)]
+    pub mirror_mode: MirrorMode,
+    /// Operations currently queued for the `db-engine` worker thread.
+    #[serde(default)]
+    pub custom_db_queue_depth: usize,
     pub recent_discrepancies: Vec<DiscrepancyEvent>,
 }
 

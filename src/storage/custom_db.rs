@@ -1,10 +1,14 @@
+use std::fs::{File, OpenOptions};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use db_engine::Engine;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::models::{Conversation, Message, Session, User};
@@ -14,15 +18,170 @@ const USERS_INDEX_KEY: &str = "users:index";
 const SESSIONS_INDEX_KEY: &str = "sessions:index";
 const CONVS_INDEX_KEY: &str = "convs:index";
 
+/// Maximum number of pending operations queued for the `db-engine` worker thread.
+///
+/// Bounds memory and provides backpressure: once the queue is full, callers wait
+/// (asynchronously, without occupying a Tokio worker or blocking-pool thread) for
+/// capacity instead of piling up unbounded work.
+pub const WORKER_QUEUE_CAPACITY: usize = 1024;
+
+/// How long dropping the last `CustomDbStore` handle waits for the worker thread
+/// to drain its queue and release the file lock.
+const DROP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Job = Box<dyn FnOnce(&mut Engine) + Send + 'static>;
+
+/// Result of a job executed on the worker thread, plus the time the job itself
+/// took on the worker (excluding queueing delay).
+type Timed<R> = (StorageResult<R>, Duration);
+
+enum Command {
+    /// Run a closure against the engine. The closure sends its own reply.
+    Job(Job),
+    /// Reply once every previously enqueued command has been processed.
+    Barrier(oneshot::Sender<()>),
+    /// Process everything enqueued before this command, release the engine and
+    /// the file lock, reply, and exit the worker thread.
+    Shutdown(oneshot::Sender<()>),
+}
+
+struct Inner {
+    /// Bounded FIFO queue into the single `db-engine` worker thread.
+    tx: mpsc::Sender<Command>,
+    /// Signalled by the worker thread after it has released the engine + lock.
+    exited_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    path: PathBuf,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Close our sender so the worker drains the remaining queue and exits, then
+        // wait (bounded) for it to release the file lock. This guarantees that a
+        // subsequent `CustomDbStore::open` on the same path in this process (e.g.
+        // reopen-after-drop in tests) does not spuriously fail on the advisory lock.
+        let (dummy_tx, _dummy_rx) = mpsc::channel(1);
+        drop(std::mem::replace(&mut self.tx, dummy_tx));
+        if let Ok(rx) = self.exited_rx.get_mut() {
+            let _ = rx.recv_timeout(DROP_DRAIN_TIMEOUT);
+        }
+    }
+}
+
 /// Mirrored storage adapter built directly on `whuang602/database` (`db-engine`).
 ///
-/// `db-engine` is an append-only key-value engine with a single-writer model and
-/// blocking `sync_data` disk I/O, so all operations run inside `spawn_blocking`
-/// serialized through a shared `Mutex<Engine>`.
-#[derive(Debug, Clone)]
+/// `db-engine` is a single-writer, append-only key-value engine whose operations
+/// perform blocking `sync_data` disk I/O and full-file scans. To avoid starving
+/// Tokio's blocking pool and to guarantee FIFO ordering of mirrored operations,
+/// **all** engine access is funnelled through one dedicated OS thread that owns the
+/// `Engine` exclusively and receives commands over a bounded channel, replying via
+/// `oneshot` channels.
+///
+/// On open, the database file is created with owner-only permissions (`0600` on
+/// Unix) and an exclusive, non-blocking advisory lock is taken on it, so a second
+/// server process pointed at the same file fails fast instead of interleaving
+/// appends and corrupting the log.
+#[derive(Clone)]
 pub struct CustomDbStore {
-    engine: Arc<Mutex<Engine>>,
-    path: PathBuf,
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for CustomDbStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomDbStore")
+            .field("path", &self.inner.path)
+            .field("queue_capacity", &self.inner.tx.max_capacity())
+            .field("queue_available", &self.inner.tx.capacity())
+            .finish()
+    }
+}
+
+/// A mirrored write operation, applied atomically (with respect to other queued
+/// operations) on the `db-engine` worker thread.
+#[derive(Debug, Clone)]
+pub enum MirrorWrite {
+    PutUser(User),
+    PutSession(Session),
+    DeleteSession(String),
+    PutConversation(Conversation),
+    PutMessage(Message),
+    MarkDelivered {
+        message_id: Uuid,
+        delivered_at: DateTime<Utc>,
+    },
+}
+
+impl MirrorWrite {
+    fn apply(self, engine: &mut Engine) -> StorageResult<()> {
+        match self {
+            MirrorWrite::PutUser(user) => ops::put_user(engine, &user),
+            MirrorWrite::PutSession(session) => ops::put_session(engine, &session),
+            MirrorWrite::DeleteSession(token) => ops::delete_session(engine, &token),
+            MirrorWrite::PutConversation(conv) => ops::put_conversation(engine, conv),
+            MirrorWrite::PutMessage(msg) => ops::put_message(engine, msg),
+            MirrorWrite::MarkDelivered {
+                message_id,
+                delivered_at,
+            } => ops::mark_message_delivered(engine, message_id, delivered_at).map(|_| ()),
+        }
+    }
+}
+
+/// Handle to a mirrored write that has been submitted to the worker.
+///
+/// If the queue had capacity at submission time the write is **already enqueued**
+/// (synchronously, so it cannot be lost to future cancellation) and FIFO-ordered
+/// relative to every earlier submission. Otherwise it is enqueued when
+/// [`PendingWrite::wait`] is polled (backpressure).
+pub struct PendingWrite {
+    state: PendingState,
+}
+
+enum PendingState {
+    Enqueued(oneshot::Receiver<Timed<()>>),
+    Waiting {
+        tx: mpsc::Sender<Command>,
+        cmd: Command,
+        rx: oneshot::Receiver<Timed<()>>,
+    },
+    Failed(StorageError),
+}
+
+impl PendingWrite {
+    /// Whether the write was enqueued immediately at submission time.
+    pub fn is_enqueued(&self) -> bool {
+        matches!(self.state, PendingState::Enqueued(_))
+    }
+
+    /// Waits for the write to be applied, returning its result and the time it
+    /// took on the worker thread.
+    pub async fn wait(self) -> Timed<()> {
+        match self.state {
+            PendingState::Enqueued(rx) => await_reply(rx).await,
+            PendingState::Waiting { tx, cmd, rx } => {
+                if tx.send(cmd).await.is_err() {
+                    return (Err(worker_gone()), Duration::ZERO);
+                }
+                await_reply(rx).await
+            }
+            PendingState::Failed(err) => (Err(err), Duration::ZERO),
+        }
+    }
+}
+
+async fn await_reply<R>(rx: oneshot::Receiver<Timed<R>>) -> Timed<R> {
+    match rx.await {
+        Ok(timed) => timed,
+        Err(_) => (
+            Err(StorageError::Join(
+                "db-engine worker dropped the request (job panicked or worker exited)".into(),
+            )),
+            Duration::ZERO,
+        ),
+    }
+}
+
+fn worker_gone() -> StorageError {
+    StorageError::CustomDb("db-engine worker is shut down".into())
 }
 
 impl CustomDbStore {
@@ -34,211 +193,178 @@ impl CustomDbStore {
             std::fs::create_dir_all(parent)
                 .map_err(|e| StorageError::CustomDb(format!("create_dir_all failed: {e}")))?;
         }
+
+        // Create (or open) the file ourselves first so it gets owner-only
+        // permissions, then hold an exclusive advisory lock on it for the whole
+        // lifetime of the worker thread.
+        let lock_file = open_restricted(&path)?;
+        lock_file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => StorageError::CustomDb(format!(
+                "custom db file '{}' is locked by another process (is another server instance running?)",
+                path.display()
+            )),
+            std::fs::TryLockError::Error(err) => StorageError::CustomDb(format!(
+                "failed to lock custom db file '{}': {err}",
+                path.display()
+            )),
+        })?;
+
         let engine = Engine::open(&path).map_err(|e| StorageError::CustomDb(e.to_string()))?;
+
+        let (tx, rx) = mpsc::channel::<Command>(WORKER_QUEUE_CAPACITY);
+        let (exited_tx, exited_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("db-engine-worker".into())
+            .spawn(move || worker_loop(engine, lock_file, rx, exited_tx))
+            .map_err(|e| StorageError::CustomDb(format!("failed to spawn db-engine worker: {e}")))?;
+
         Ok(Self {
-            engine: Arc::new(Mutex::new(engine)),
-            path,
+            inner: Arc::new(Inner {
+                tx,
+                exited_rx: std::sync::Mutex::new(exited_rx),
+                path,
+            }),
         })
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
     }
 
     pub fn file_size_bytes(&self) -> Option<u64> {
-        std::fs::metadata(&self.path).ok().map(|m| m.len())
+        std::fs::metadata(&self.inner.path).ok().map(|m| m.len())
     }
 
-    async fn with_engine<F, R>(&self, f: F) -> StorageResult<R>
+    /// Number of operations currently queued for (or running on) the worker.
+    pub fn queue_depth(&self) -> usize {
+        self.inner.tx.max_capacity() - self.inner.tx.capacity()
+    }
+
+    /// Runs `f` on the worker thread, returning its result and the time spent
+    /// executing it on the worker (excluding queueing delay).
+    pub(crate) async fn exec_timed<F, R>(&self, f: F) -> Timed<R>
     where
         F: FnOnce(&mut Engine) -> StorageResult<R> + Send + 'static,
         R: Send + 'static,
     {
-        let engine = Arc::clone(&self.engine);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = engine
-                .lock()
-                .map_err(|_| StorageError::CustomDb("db-engine mutex poisoned".into()))?;
-            f(&mut guard)
-        })
-        .await
-        .map_err(|e| StorageError::Join(e.to_string()))?
+        let (cmd, rx) = make_job(f);
+        let permit = match self.inner.tx.reserve().await {
+            Ok(permit) => permit,
+            Err(_) => return (Err(worker_gone()), Duration::ZERO),
+        };
+        permit.send(cmd);
+        await_reply(rx).await
+    }
+
+    async fn exec<F, R>(&self, f: F) -> StorageResult<R>
+    where
+        F: FnOnce(&mut Engine) -> StorageResult<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.exec_timed(f).await.0
+    }
+
+    /// Submits a mirrored write without awaiting. If the queue has capacity the
+    /// write is enqueued synchronously before this function returns, so dropping
+    /// the caller's future afterwards can no longer lose it.
+    pub fn submit_write(&self, write: MirrorWrite) -> PendingWrite {
+        let (cmd, rx) = make_job(move |engine| write.apply(engine));
+        let state = match self.inner.tx.try_send(cmd) {
+            Ok(()) => PendingState::Enqueued(rx),
+            Err(mpsc::error::TrySendError::Full(cmd)) => PendingState::Waiting {
+                tx: self.inner.tx.clone(),
+                cmd,
+                rx,
+            },
+            Err(mpsc::error::TrySendError::Closed(_)) => PendingState::Failed(worker_gone()),
+        };
+        PendingWrite { state }
+    }
+
+    /// Applies a mirrored write and waits for it to complete.
+    pub async fn write(&self, write: MirrorWrite) -> StorageResult<()> {
+        self.submit_write(write).wait().await.0
+    }
+
+    /// Waits until every operation enqueued before this call has been applied.
+    pub async fn flush(&self) -> StorageResult<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner
+            .tx
+            .send(Command::Barrier(reply_tx))
+            .await
+            .map_err(|_| worker_gone())?;
+        reply_rx.await.map_err(|_| worker_gone())
+    }
+
+    /// Gracefully drains all pending operations, releases the engine and the file
+    /// lock, and stops the worker thread. Subsequent operations fail with a
+    /// `CustomDb("... shut down")` error. Calling this more than once is harmless.
+    pub async fn shutdown(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.inner.tx.send(Command::Shutdown(reply_tx)).await.is_ok() {
+            let _ = reply_rx.await;
+        }
     }
 
     pub async fn put_user(&self, user: User) -> StorageResult<()> {
-        self.with_engine(move |engine| {
-            put_json(engine, &user_key(user.id), &user)?;
-            set_bytes(
-                engine,
-                &user_by_name_key(&user.username),
-                user.id.to_string().as_bytes(),
-            )?;
-            append_unique(engine, USERS_INDEX_KEY, user.id)?;
-            Ok(())
-        })
-        .await
+        self.write(MirrorWrite::PutUser(user)).await
     }
 
     pub async fn get_user_by_id(&self, id: Uuid) -> StorageResult<Option<User>> {
-        self.with_engine(move |engine| get_json(engine, &user_key(id)))
-            .await
+        self.exec(move |engine| ops::get_user_by_id(engine, id)).await
     }
 
     pub async fn get_user_by_username(&self, username: String) -> StorageResult<Option<User>> {
-        self.with_engine(move |engine| {
-            let Some(raw_id) = get_bytes(engine, &user_by_name_key(&username))? else {
-                return Ok(None);
-            };
-            let id_str = std::str::from_utf8(&raw_id)
-                .map_err(|e| StorageError::CustomDb(format!("invalid UTF-8 user id: {e}")))?;
-            let id = Uuid::parse_str(id_str)
-                .map_err(|e| StorageError::CustomDb(format!("invalid UUID '{id_str}': {e}")))?;
-            get_json(engine, &user_key(id))
-        })
-        .await
+        self.exec(move |engine| ops::get_user_by_username(engine, &username))
+            .await
     }
 
     pub async fn list_users(&self) -> StorageResult<Vec<User>> {
-        self.with_engine(move |engine| {
-            let ids: Vec<Uuid> = get_json(engine, USERS_INDEX_KEY)?.unwrap_or_default();
-            let mut users = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Some(user) = get_json::<User>(engine, &user_key(id))? {
-                    users.push(user);
-                }
-            }
-            users.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-            Ok(users)
-        })
-        .await
+        self.exec(ops::list_users).await
     }
 
     pub async fn put_session(&self, session: Session) -> StorageResult<()> {
-        self.with_engine(move |engine| {
-            put_json(engine, &session_key(&session.token), &session)?;
-            append_unique(engine, SESSIONS_INDEX_KEY, session.token)?;
-            Ok(())
-        })
-        .await
+        self.write(MirrorWrite::PutSession(session)).await
     }
 
     pub async fn get_session(&self, token: String) -> StorageResult<Option<Session>> {
-        self.with_engine(move |engine| get_json(engine, &session_key(&token)))
-            .await
+        self.exec(move |engine| ops::get_session(engine, &token)).await
     }
 
     pub async fn delete_session(&self, token: String) -> StorageResult<()> {
-        self.with_engine(move |engine| {
-            engine
-                .delete(session_key(&token).as_bytes())
-                .map_err(|e| StorageError::CustomDb(e.to_string()))?;
-            remove_item(engine, SESSIONS_INDEX_KEY, &token)?;
-            Ok(())
-        })
-        .await
+        self.write(MirrorWrite::DeleteSession(token)).await
     }
 
     pub async fn list_sessions(&self) -> StorageResult<Vec<Session>> {
-        self.with_engine(move |engine| {
-            let tokens: Vec<String> = get_json(engine, SESSIONS_INDEX_KEY)?.unwrap_or_default();
-            let mut sessions = Vec::with_capacity(tokens.len());
-            for token in tokens {
-                if let Some(session) = get_json::<Session>(engine, &session_key(&token))? {
-                    sessions.push(session);
-                }
-            }
-            sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.token.cmp(&b.token)));
-            Ok(sessions)
-        })
-        .await
+        self.exec(ops::list_sessions).await
     }
 
-    pub async fn put_conversation(&self, mut conv: Conversation) -> StorageResult<()> {
-        conv.members.sort();
-        self.with_engine(move |engine| {
-            put_json(engine, &conv_key(conv.id), &conv)?;
-            if let Some(ref direct_key) = conv.direct_key {
-                set_bytes(
-                    engine,
-                    &conv_direct_key(direct_key),
-                    conv.id.to_string().as_bytes(),
-                )?;
-            }
-            append_unique(engine, CONVS_INDEX_KEY, conv.id)?;
-            for &member_id in &conv.members {
-                append_unique(engine, &user_convs_key(member_id), conv.id)?;
-            }
-            Ok(())
-        })
-        .await
+    /// Stores a conversation, never regressing an already-stored `last_seq`.
+    pub async fn put_conversation(&self, conv: Conversation) -> StorageResult<()> {
+        self.write(MirrorWrite::PutConversation(conv)).await
     }
 
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
-        self.with_engine(move |engine| get_json(engine, &conv_key(id)))
-            .await
+        self.exec(move |engine| ops::get_conversation(engine, id)).await
     }
 
     pub async fn list_user_conversations(&self, user_id: Uuid) -> StorageResult<Vec<Conversation>> {
-        self.with_engine(move |engine| {
-            let conv_ids: Vec<Uuid> =
-                get_json(engine, &user_convs_key(user_id))?.unwrap_or_default();
-            let mut convs = Vec::with_capacity(conv_ids.len());
-            for conv_id in conv_ids {
-                if let Some(conv) = get_json::<Conversation>(engine, &conv_key(conv_id))? {
-                    convs.push(conv);
-                }
-            }
-            convs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-            Ok(convs)
-        })
-        .await
+        self.exec(move |engine| ops::list_user_conversations(engine, user_id))
+            .await
     }
 
     pub async fn list_all_conversations(&self) -> StorageResult<Vec<Conversation>> {
-        self.with_engine(move |engine| {
-            let conv_ids: Vec<Uuid> = get_json(engine, CONVS_INDEX_KEY)?.unwrap_or_default();
-            let mut convs = Vec::with_capacity(conv_ids.len());
-            for conv_id in conv_ids {
-                if let Some(conv) = get_json::<Conversation>(engine, &conv_key(conv_id))? {
-                    convs.push(conv);
-                }
-            }
-            convs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-            Ok(convs)
-        })
-        .await
+        self.exec(ops::list_all_conversations).await
     }
 
+    /// Stores a message, preserving an already-recorded `delivered_at`.
     pub async fn put_message(&self, msg: Message) -> StorageResult<()> {
-        self.with_engine(move |engine| {
-            put_json(engine, &msg_key(msg.id), &msg)?;
-            set_bytes(
-                engine,
-                &conv_msg_key(msg.conversation_id, msg.seq),
-                msg.id.to_string().as_bytes(),
-            )?;
-
-            if let Some(mut conv) = get_json::<Conversation>(engine, &conv_key(msg.conversation_id))?
-                && msg.seq > conv.last_seq
-            {
-                conv.last_seq = msg.seq;
-                put_json(engine, &conv_key(conv.id), &conv)?;
-            }
-
-            if let Some(recipient_id) = msg.recipient_id
-                && msg.delivered_at.is_none()
-            {
-                append_unique(engine, &user_undelivered_key(recipient_id), msg.id)?;
-            }
-
-            Ok(())
-        })
-        .await
+        self.write(MirrorWrite::PutMessage(msg)).await
     }
 
     pub async fn get_message(&self, id: Uuid) -> StorageResult<Option<Message>> {
-        self.with_engine(move |engine| get_json(engine, &msg_key(id)))
-            .await
+        self.exec(move |engine| ops::get_message(engine, id)).await
     }
 
     pub async fn list_messages(
@@ -247,119 +373,477 @@ impl CustomDbStore {
         after_seq: i64,
         limit: usize,
     ) -> StorageResult<Vec<Message>> {
-        self.with_engine(move |engine| {
-            let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
-                return Ok(Vec::new());
-            };
-            let start_seq = after_seq.max(0).saturating_add(1);
-            let mut messages = Vec::new();
-            for seq in start_seq..=conv.last_seq {
-                if messages.len() >= limit {
-                    break;
-                }
-                if let Some(raw_id) = get_bytes(engine, &conv_msg_key(conversation_id, seq))? {
-                    let id_str = std::str::from_utf8(&raw_id).map_err(|e| {
-                        StorageError::CustomDb(format!("invalid UTF-8 msg id: {e}"))
-                    })?;
-                    let msg_id = Uuid::parse_str(id_str).map_err(|e| {
-                        StorageError::CustomDb(format!("invalid msg UUID '{id_str}': {e}"))
-                    })?;
-                    if let Some(msg) = get_json::<Message>(engine, &msg_key(msg_id))? {
-                        messages.push(msg);
-                    }
-                }
-            }
-            Ok(messages)
+        self.exec(move |engine| ops::list_messages(engine, conversation_id, after_seq, limit))
+            .await
+    }
+
+    /// Returns up to `limit` of the newest messages with `seq < before_seq`, ordered
+    /// by `seq ASC` (matching PostgreSQL ordering).
+    pub async fn list_messages_before(
+        &self,
+        conversation_id: Uuid,
+        before_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        self.exec(move |engine| {
+            ops::list_messages_before(engine, conversation_id, before_seq, limit)
         })
         .await
     }
 
     pub async fn list_all_messages(&self) -> StorageResult<Vec<Message>> {
-        self.with_engine(move |engine| {
-            let conv_ids: Vec<Uuid> = get_json(engine, CONVS_INDEX_KEY)?.unwrap_or_default();
-            let mut messages = Vec::new();
-            for conv_id in conv_ids {
-                let Some(conv) = get_json::<Conversation>(engine, &conv_key(conv_id))? else {
-                    continue;
-                };
-                for seq in 1..=conv.last_seq {
-                    if let Some(raw_id) = get_bytes(engine, &conv_msg_key(conv_id, seq))? {
-                        let id_str = std::str::from_utf8(&raw_id).map_err(|e| {
-                            StorageError::CustomDb(format!("invalid UTF-8 msg id: {e}"))
-                        })?;
-                        let msg_id = Uuid::parse_str(id_str).map_err(|e| {
-                            StorageError::CustomDb(format!("invalid msg UUID '{id_str}': {e}"))
-                        })?;
-                        if let Some(msg) = get_json::<Message>(engine, &msg_key(msg_id))? {
-                            messages.push(msg);
-                        }
-                    }
-                }
-            }
-            messages.sort_by(|a, b| {
-                a.conversation_id
-                    .cmp(&b.conversation_id)
-                    .then(a.seq.cmp(&b.seq))
-            });
-            Ok(messages)
-        })
-        .await
+        self.exec(ops::list_all_messages).await
     }
 
     pub async fn list_undelivered_messages(&self, recipient_id: Uuid) -> StorageResult<Vec<Message>> {
-        self.with_engine(move |engine| {
-            let msg_ids: Vec<Uuid> =
-                get_json(engine, &user_undelivered_key(recipient_id))?.unwrap_or_default();
-            let mut messages = Vec::with_capacity(msg_ids.len());
-            for msg_id in msg_ids {
-                if let Some(msg) = get_json::<Message>(engine, &msg_key(msg_id))?
-                    && msg.delivered_at.is_none()
-                {
-                    messages.push(msg);
-                }
-            }
-            messages.sort_by(|a, b| {
-                a.created_at
-                    .cmp(&b.created_at)
-                    .then(a.seq.cmp(&b.seq))
-                    .then(a.id.cmp(&b.id))
-            });
-            Ok(messages)
-        })
-        .await
+        self.exec(move |engine| ops::list_undelivered_messages(engine, recipient_id))
+            .await
     }
 
+    /// Marks a message delivered (idempotently, keeping the first timestamp).
+    ///
+    /// Returns `Err(StorageError::NotFound)` if the message is missing from the
+    /// custom DB, so mirrored callers record the drift as an error instead of
+    /// silently succeeding. On success the result is always `Some(message)`.
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
         delivered_at: DateTime<Utc>,
     ) -> StorageResult<Option<Message>> {
-        self.with_engine(move |engine| {
-            let Some(mut msg) = get_json::<Message>(engine, &msg_key(message_id))? else {
-                return Ok(None);
-            };
-            if msg.delivered_at.is_none() {
-                msg.delivered_at = Some(delivered_at);
-                put_json(engine, &msg_key(msg.id), &msg)?;
-            }
-            if let Some(recipient_id) = msg.recipient_id {
-                remove_item(engine, &user_undelivered_key(recipient_id), &msg.id)?;
-            }
-            Ok(Some(msg))
+        self.exec(move |engine| ops::mark_message_delivered(engine, message_id, delivered_at))
+            .await
+            .map(Some)
+    }
+
+    // ---- Secondary-index audit helpers (used by `MirroredStore::run_full_audit`) ----
+
+    /// Resolves each username through the raw `user_by_name:{username}` index,
+    /// returning the indexed user ID (if any) in the same order as `usernames`.
+    pub async fn verify_user_by_name(
+        &self,
+        usernames: Vec<String>,
+    ) -> StorageResult<Vec<Option<Uuid>>> {
+        self.exec(move |engine| {
+            usernames
+                .iter()
+                .map(|name| get_uuid(engine, &user_by_name_key(name)))
+                .collect()
         })
         .await
     }
 
-    /// Directly overwrite or delete a raw key — useful in tests for simulating
-    /// drift/corruption to verify the mirrored validator catches discrepancies.
-    pub async fn debug_delete_raw_key(&self, key: String) -> StorageResult<()> {
-        self.with_engine(move |engine| {
-            engine
-                .delete(key.as_bytes())
-                .map_err(|e| StorageError::CustomDb(e.to_string()))?;
-            Ok(())
+    /// Returns the raw `user_convs:{user_id}` index for each user, in order.
+    pub async fn list_user_convs_index(
+        &self,
+        user_ids: Vec<Uuid>,
+    ) -> StorageResult<Vec<Vec<Uuid>>> {
+        self.exec(move |engine| {
+            user_ids
+                .iter()
+                .map(|&id| Ok(get_json(engine, &user_convs_key(id))?.unwrap_or_default()))
+                .collect()
         })
         .await
+    }
+
+    /// Returns the raw `user_undelivered:{user_id}` index for each user, in order.
+    pub async fn list_undelivered_index(
+        &self,
+        user_ids: Vec<Uuid>,
+    ) -> StorageResult<Vec<Vec<Uuid>>> {
+        self.exec(move |engine| {
+            user_ids
+                .iter()
+                .map(|&id| Ok(get_json(engine, &user_undelivered_key(id))?.unwrap_or_default()))
+                .collect()
+        })
+        .await
+    }
+
+    /// Directly deletes a raw key — used by integration tests to simulate
+    /// drift/corruption and verify the mirrored validator catches discrepancies.
+    /// Not part of the supported API.
+    #[doc(hidden)]
+    pub async fn debug_delete_raw_key(&self, key: String) -> StorageResult<()> {
+        self.exec(move |engine| {
+            engine
+                .delete(key.as_bytes())
+                .map_err(|e| StorageError::CustomDb(e.to_string()))
+        })
+        .await
+    }
+}
+
+fn make_job<F, R>(f: F) -> (Command, oneshot::Receiver<Timed<R>>)
+where
+    F: FnOnce(&mut Engine) -> StorageResult<R> + Send + 'static,
+    R: Send + 'static,
+{
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let job: Job = Box::new(move |engine: &mut Engine| {
+        let started = Instant::now();
+        let result = f(engine);
+        let _ = reply_tx.send((result, started.elapsed()));
+    });
+    (Command::Job(job), reply_rx)
+}
+
+fn worker_loop(
+    mut engine: Engine,
+    lock_file: File,
+    mut rx: mpsc::Receiver<Command>,
+    exited_tx: std::sync::mpsc::Sender<()>,
+) {
+    let mut shutdown_reply = None;
+    while let Some(cmd) = rx.blocking_recv() {
+        match cmd {
+            Command::Job(job) => {
+                // A panicking job drops its reply sender (surfacing as a Join error
+                // to the caller) but must not take the whole mirror down.
+                if std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut engine))).is_err() {
+                    tracing::error!("db-engine job panicked; worker continues");
+                }
+            }
+            Command::Barrier(reply) => {
+                let _ = reply.send(());
+            }
+            Command::Shutdown(reply) => {
+                shutdown_reply = Some(reply);
+                break;
+            }
+        }
+    }
+
+    // Stop accepting new work; anything still queued after a Shutdown is dropped
+    // (its callers observe a "worker dropped the request" error).
+    rx.close();
+    drop(engine);
+    let _ = lock_file.unlock();
+    drop(lock_file);
+
+    if let Some(reply) = shutdown_reply {
+        let _ = reply.send(());
+    }
+    let _ = exited_tx.send(());
+}
+
+/// Opens (creating if needed) the database file with owner-only permissions.
+fn open_restricted(path: &Path) -> StorageResult<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).map_err(|e| {
+        StorageError::CustomDb(format!("failed to open custom db file '{}': {e}", path.display()))
+    })?;
+
+    // `mode` only applies on creation; tighten permissions on pre-existing files too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata().map_err(|e| {
+            StorageError::CustomDb(format!("failed to stat custom db file: {e}"))
+        })?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    StorageError::CustomDb(format!(
+                        "failed to restrict custom db file permissions: {e}"
+                    ))
+                })?;
+        }
+    }
+    Ok(file)
+}
+
+/// Synchronous domain operations executed exclusively on the worker thread.
+pub(crate) mod ops {
+    use super::*;
+
+    pub(crate) fn put_user(engine: &mut Engine, user: &User) -> StorageResult<()> {
+        put_json(engine, &user_key(user.id), user)?;
+        set_bytes(
+            engine,
+            &user_by_name_key(&user.username),
+            user.id.to_string().as_bytes(),
+        )?;
+        append_unique(engine, USERS_INDEX_KEY, user.id)
+    }
+
+    pub(crate) fn get_user_by_id(engine: &mut Engine, id: Uuid) -> StorageResult<Option<User>> {
+        get_json(engine, &user_key(id))
+    }
+
+    pub(crate) fn get_user_by_username(
+        engine: &mut Engine,
+        username: &str,
+    ) -> StorageResult<Option<User>> {
+        let Some(id) = get_uuid(engine, &user_by_name_key(username))? else {
+            return Ok(None);
+        };
+        get_json(engine, &user_key(id))
+    }
+
+    pub(crate) fn list_users(engine: &mut Engine) -> StorageResult<Vec<User>> {
+        let ids: Vec<Uuid> = get_json(engine, USERS_INDEX_KEY)?.unwrap_or_default();
+        let mut users = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(user) = get_json::<User>(engine, &user_key(id))? {
+                users.push(user);
+            }
+        }
+        users.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        Ok(users)
+    }
+
+    pub(crate) fn put_session(engine: &mut Engine, session: &Session) -> StorageResult<()> {
+        put_json(engine, &session_key(&session.token), session)?;
+        append_unique(engine, SESSIONS_INDEX_KEY, session.token.clone())
+    }
+
+    pub(crate) fn get_session(engine: &mut Engine, token: &str) -> StorageResult<Option<Session>> {
+        get_json(engine, &session_key(token))
+    }
+
+    pub(crate) fn delete_session(engine: &mut Engine, token: &str) -> StorageResult<()> {
+        engine
+            .delete(session_key(token).as_bytes())
+            .map_err(|e| StorageError::CustomDb(e.to_string()))?;
+        remove_item(engine, SESSIONS_INDEX_KEY, &token.to_string())
+    }
+
+    pub(crate) fn list_sessions(engine: &mut Engine) -> StorageResult<Vec<Session>> {
+        let tokens: Vec<String> = get_json(engine, SESSIONS_INDEX_KEY)?.unwrap_or_default();
+        let mut sessions = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            if let Some(session) = get_json::<Session>(engine, &session_key(&token))? {
+                sessions.push(session);
+            }
+        }
+        sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.token.cmp(&b.token)));
+        Ok(sessions)
+    }
+
+    pub(crate) fn put_conversation(engine: &mut Engine, mut conv: Conversation) -> StorageResult<()> {
+        conv.members.sort();
+        // Never regress `last_seq`: an idempotent re-put of a conversation (e.g.
+        // get-or-create racing with message writes) may carry a stale value.
+        if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
+            conv.last_seq = existing.last_seq.max(conv.last_seq);
+            if existing == conv {
+                // Nothing changed; skip the append (and its sync_data) entirely,
+                // but still make sure the secondary indexes are present.
+                return index_conversation(engine, &conv);
+            }
+        }
+        put_json(engine, &conv_key(conv.id), &conv)?;
+        index_conversation(engine, &conv)
+    }
+
+    fn index_conversation(engine: &mut Engine, conv: &Conversation) -> StorageResult<()> {
+        if let Some(ref direct_key) = conv.direct_key {
+            let key = conv_direct_key(direct_key);
+            if get_uuid(engine, &key)? != Some(conv.id) {
+                set_bytes(engine, &key, conv.id.to_string().as_bytes())?;
+            }
+        }
+        append_unique(engine, CONVS_INDEX_KEY, conv.id)?;
+        for &member_id in &conv.members {
+            append_unique(engine, &user_convs_key(member_id), conv.id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_conversation(
+        engine: &mut Engine,
+        id: Uuid,
+    ) -> StorageResult<Option<Conversation>> {
+        get_json(engine, &conv_key(id))
+    }
+
+    pub(crate) fn list_user_conversations(
+        engine: &mut Engine,
+        user_id: Uuid,
+    ) -> StorageResult<Vec<Conversation>> {
+        let conv_ids: Vec<Uuid> = get_json(engine, &user_convs_key(user_id))?.unwrap_or_default();
+        load_conversations(engine, conv_ids)
+    }
+
+    pub(crate) fn list_all_conversations(engine: &mut Engine) -> StorageResult<Vec<Conversation>> {
+        let conv_ids: Vec<Uuid> = get_json(engine, CONVS_INDEX_KEY)?.unwrap_or_default();
+        load_conversations(engine, conv_ids)
+    }
+
+    fn load_conversations(
+        engine: &mut Engine,
+        conv_ids: Vec<Uuid>,
+    ) -> StorageResult<Vec<Conversation>> {
+        let mut convs = Vec::with_capacity(conv_ids.len());
+        for conv_id in conv_ids {
+            if let Some(conv) = get_json::<Conversation>(engine, &conv_key(conv_id))? {
+                convs.push(conv);
+            }
+        }
+        convs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        Ok(convs)
+    }
+
+    pub(crate) fn put_message(engine: &mut Engine, mut msg: Message) -> StorageResult<()> {
+        // Preserve an already-recorded delivery: a late/retried put of the original
+        // (undelivered) message must not resurrect it in the undelivered queue.
+        if let Some(existing) = get_json::<Message>(engine, &msg_key(msg.id))?
+            && existing.delivered_at.is_some()
+        {
+            msg.delivered_at = existing.delivered_at;
+        }
+
+        put_json(engine, &msg_key(msg.id), &msg)?;
+        set_bytes(
+            engine,
+            &conv_msg_key(msg.conversation_id, msg.seq),
+            msg.id.to_string().as_bytes(),
+        )?;
+
+        if let Some(mut conv) = get_json::<Conversation>(engine, &conv_key(msg.conversation_id))?
+            && msg.seq > conv.last_seq
+        {
+            conv.last_seq = msg.seq;
+            put_json(engine, &conv_key(conv.id), &conv)?;
+        }
+
+        if let Some(recipient_id) = msg.recipient_id
+            && msg.delivered_at.is_none()
+        {
+            append_unique(engine, &user_undelivered_key(recipient_id), msg.id)?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn get_message(engine: &mut Engine, id: Uuid) -> StorageResult<Option<Message>> {
+        get_json(engine, &msg_key(id))
+    }
+
+    fn message_at_seq(
+        engine: &mut Engine,
+        conversation_id: Uuid,
+        seq: i64,
+    ) -> StorageResult<Option<Message>> {
+        let Some(msg_id) = get_uuid(engine, &conv_msg_key(conversation_id, seq))? else {
+            return Ok(None);
+        };
+        get_json::<Message>(engine, &msg_key(msg_id))
+    }
+
+    pub(crate) fn list_messages(
+        engine: &mut Engine,
+        conversation_id: Uuid,
+        after_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+            return Ok(Vec::new());
+        };
+        let start_seq = after_seq.max(0).saturating_add(1);
+        let mut messages = Vec::new();
+        for seq in start_seq..=conv.last_seq {
+            if messages.len() >= limit {
+                break;
+            }
+            if let Some(msg) = message_at_seq(engine, conversation_id, seq)? {
+                messages.push(msg);
+            }
+        }
+        Ok(messages)
+    }
+
+    pub(crate) fn list_messages_before(
+        engine: &mut Engine,
+        conversation_id: Uuid,
+        before_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+            return Ok(Vec::new());
+        };
+        let end_seq = before_seq.saturating_sub(1).min(conv.last_seq);
+        let mut messages = Vec::new();
+        let mut seq = end_seq;
+        while seq >= 1 && messages.len() < limit {
+            if let Some(msg) = message_at_seq(engine, conversation_id, seq)? {
+                messages.push(msg);
+            }
+            seq -= 1;
+        }
+        messages.reverse();
+        Ok(messages)
+    }
+
+    pub(crate) fn list_all_messages(engine: &mut Engine) -> StorageResult<Vec<Message>> {
+        let conv_ids: Vec<Uuid> = get_json(engine, CONVS_INDEX_KEY)?.unwrap_or_default();
+        let mut messages = Vec::new();
+        for conv_id in conv_ids {
+            let Some(conv) = get_json::<Conversation>(engine, &conv_key(conv_id))? else {
+                continue;
+            };
+            for seq in 1..=conv.last_seq {
+                if let Some(msg) = message_at_seq(engine, conv_id, seq)? {
+                    messages.push(msg);
+                }
+            }
+        }
+        messages.sort_by(|a, b| {
+            a.conversation_id
+                .cmp(&b.conversation_id)
+                .then(a.seq.cmp(&b.seq))
+        });
+        Ok(messages)
+    }
+
+    pub(crate) fn list_undelivered_messages(
+        engine: &mut Engine,
+        recipient_id: Uuid,
+    ) -> StorageResult<Vec<Message>> {
+        let msg_ids: Vec<Uuid> =
+            get_json(engine, &user_undelivered_key(recipient_id))?.unwrap_or_default();
+        let mut messages = Vec::with_capacity(msg_ids.len());
+        for msg_id in msg_ids {
+            if let Some(msg) = get_json::<Message>(engine, &msg_key(msg_id))?
+                && msg.delivered_at.is_none()
+            {
+                messages.push(msg);
+            }
+        }
+        messages.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then(a.seq.cmp(&b.seq))
+                .then(a.id.cmp(&b.id))
+        });
+        Ok(messages)
+    }
+
+    pub(crate) fn mark_message_delivered(
+        engine: &mut Engine,
+        message_id: Uuid,
+        delivered_at: DateTime<Utc>,
+    ) -> StorageResult<Message> {
+        let Some(mut msg) = get_json::<Message>(engine, &msg_key(message_id))? else {
+            return Err(StorageError::NotFound(format!(
+                "message '{message_id}' not found in custom db"
+            )));
+        };
+        if msg.delivered_at.is_none() {
+            msg.delivered_at = Some(delivered_at);
+            put_json(engine, &msg_key(msg.id), &msg)?;
+        }
+        if let Some(recipient_id) = msg.recipient_id {
+            remove_item(engine, &user_undelivered_key(recipient_id), &msg.id)?;
+        }
+        Ok(msg)
     }
 }
 
@@ -409,6 +893,17 @@ fn get_bytes(engine: &Engine, key: &str) -> StorageResult<Option<Vec<u8>>> {
     engine
         .get(key.as_bytes())
         .map_err(|e| StorageError::CustomDb(e.to_string()))
+}
+
+fn get_uuid(engine: &Engine, key: &str) -> StorageResult<Option<Uuid>> {
+    let Some(raw) = get_bytes(engine, key)? else {
+        return Ok(None);
+    };
+    let id_str = std::str::from_utf8(&raw)
+        .map_err(|e| StorageError::CustomDb(format!("invalid UTF-8 id at '{key}': {e}")))?;
+    let id = Uuid::parse_str(id_str)
+        .map_err(|e| StorageError::CustomDb(format!("invalid UUID at '{key}': {e}")))?;
+    Ok(Some(id))
 }
 
 fn put_json<T: Serialize>(engine: &mut Engine, key: &str, value: &T) -> StorageResult<()> {

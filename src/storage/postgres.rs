@@ -1,9 +1,14 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::models::{Conversation, ConversationKind, Message, Session, User};
-use crate::storage::{NewMessage, StorageError, StorageResult};
+use crate::storage::{DeliveryUpdate, NewMessage, StorageError, StorageResult};
+
+/// Name of the UNIQUE constraint PostgreSQL generates for `users.username`.
+const USERS_USERNAME_KEY: &str = "users_username_key";
 
 #[derive(Debug, Clone)]
 pub struct PostgresStore {
@@ -44,7 +49,13 @@ impl PostgresStore {
 
         match result {
             Ok(_) => Ok(()),
-            Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+            // Only a violation of the username UNIQUE constraint means "username taken";
+            // any other unique violation (e.g. a primary-key UUID collision) is a real
+            // internal error and must not be reported to clients as a username conflict.
+            Err(sqlx::Error::Database(db_err))
+                if db_err.code().as_deref() == Some("23505")
+                    && db_err.constraint() == Some(USERS_USERNAME_KEY) =>
+            {
                 Err(StorageError::AlreadyExists(format!(
                     "username '{}' is already taken",
                     user.username
@@ -264,23 +275,7 @@ impl PostgresStore {
         .fetch_all(&self.pool)
         .await?;
 
-        let mut conversations = Vec::with_capacity(rows.len());
-        for row in rows {
-            let id: Uuid = row.get("id");
-            let members = self.load_members(id).await?;
-            let kind_str: String = row.get("kind");
-            let kind = ConversationKind::try_from(kind_str.as_str())
-                .map_err(StorageError::InvalidInput)?;
-            conversations.push(Conversation {
-                id,
-                kind,
-                direct_key: row.get("direct_key"),
-                members,
-                last_seq: row.get("last_seq"),
-                created_at: row.get("created_at"),
-            });
-        }
-        Ok(conversations)
+        self.rows_to_conversations(rows).await
     }
 
     pub async fn list_all_conversations(&self) -> StorageResult<Vec<Conversation>> {
@@ -292,23 +287,7 @@ impl PostgresStore {
         .fetch_all(&self.pool)
         .await?;
 
-        let mut conversations = Vec::with_capacity(rows.len());
-        for row in rows {
-            let id: Uuid = row.get("id");
-            let members = self.load_members(id).await?;
-            let kind_str: String = row.get("kind");
-            let kind = ConversationKind::try_from(kind_str.as_str())
-                .map_err(StorageError::InvalidInput)?;
-            conversations.push(Conversation {
-                id,
-                kind,
-                direct_key: row.get("direct_key"),
-                members,
-                last_seq: row.get("last_seq"),
-                created_at: row.get("created_at"),
-            });
-        }
-        Ok(conversations)
+        self.rows_to_conversations(rows).await
     }
 
     pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<Message> {
@@ -392,7 +371,34 @@ impl PostgresStore {
         )
         .bind(conversation_id)
         .bind(after_seq)
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(row_to_message).collect())
+    }
+
+    /// Returns up to `limit` of the newest messages with `seq < before_seq`, ordered
+    /// by `seq ASC` (oldest first), for "load older history on scroll" pagination.
+    pub async fn list_messages_before(
+        &self,
+        conversation_id: Uuid,
+        before_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let rows = sqlx::query(
+            "SELECT * FROM (
+                SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
+                FROM messages
+                WHERE conversation_id = $1 AND seq < $2
+                ORDER BY seq DESC
+                LIMIT $3
+             ) newest
+             ORDER BY seq ASC",
+        )
+        .bind(conversation_id)
+        .bind(before_seq)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
 
@@ -425,15 +431,22 @@ impl PostgresStore {
         Ok(rows.into_iter().map(row_to_message).collect())
     }
 
+    /// Idempotently marks a message delivered.
+    ///
+    /// Returns `None` if the message does not exist. `newly_delivered` is `true` only
+    /// for the single call that actually transitions `delivered_at` from `NULL`; the
+    /// conditional `UPDATE ... WHERE delivered_at IS NULL` re-checks the predicate
+    /// after acquiring the row lock, so concurrent callers can never both observe
+    /// `newly_delivered = true`.
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
         delivered_at: DateTime<Utc>,
-    ) -> StorageResult<Option<Message>> {
-        let row = sqlx::query(
+    ) -> StorageResult<Option<DeliveryUpdate>> {
+        let updated = sqlx::query(
             "UPDATE messages
-             SET delivered_at = COALESCE(delivered_at, $2)
-             WHERE id = $1
+             SET delivered_at = $2
+             WHERE id = $1 AND delivered_at IS NULL
              RETURNING id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at",
         )
         .bind(message_id)
@@ -441,7 +454,65 @@ impl PostgresStore {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(row_to_message))
+        if let Some(row) = updated {
+            return Ok(Some(DeliveryUpdate {
+                message: row_to_message(row),
+                newly_delivered: true,
+            }));
+        }
+
+        Ok(self.get_message(message_id).await?.map(|message| DeliveryUpdate {
+            message,
+            newly_delivered: false,
+        }))
+    }
+
+    /// Converts conversation rows into `Conversation`s, loading all members with a
+    /// single batched `ANY($1)` query instead of one query per conversation (N+1).
+    async fn rows_to_conversations(
+        &self,
+        rows: Vec<sqlx::postgres::PgRow>,
+    ) -> StorageResult<Vec<Conversation>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.get("id")).collect();
+        let member_rows = sqlx::query(
+            "SELECT conversation_id, user_id FROM conversation_members
+             WHERE conversation_id = ANY($1)
+             ORDER BY conversation_id ASC, user_id ASC",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut members_by_conv: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(ids.len());
+        for r in member_rows {
+            members_by_conv
+                .entry(r.get("conversation_id"))
+                .or_default()
+                .push(r.get("user_id"));
+        }
+
+        let mut conversations = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: Uuid = row.get("id");
+            let kind_str: String = row.get("kind");
+            let kind = ConversationKind::try_from(kind_str.as_str())
+                .map_err(StorageError::InvalidInput)?;
+            let mut members = members_by_conv.remove(&id).unwrap_or_default();
+            members.sort();
+            conversations.push(Conversation {
+                id,
+                kind,
+                direct_key: row.get("direct_key"),
+                members,
+                last_seq: row.get("last_seq"),
+                created_at: row.get("created_at"),
+            });
+        }
+        Ok(conversations)
     }
 
     async fn load_members(&self, conversation_id: Uuid) -> StorageResult<Vec<Uuid>> {

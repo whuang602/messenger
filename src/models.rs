@@ -13,19 +13,25 @@ pub fn utc_now_micros() -> DateTime<Utc> {
 
 /// Validates and normalizes a username.
 pub fn normalize_username(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().to_lowercase();
-    if trimmed.len() < 2 || trimmed.len() > 32 {
+    let trimmed = raw.trim();
+    if !trimmed.is_ascii() {
+        return Err(
+            "username may only contain ASCII letters, digits, '_', '-', and '.'".into(),
+        );
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if normalized.len() < 2 || normalized.len() > 32 {
         return Err("username must be between 2 and 32 characters".into());
     }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' || c == '.')
+    if !normalized
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
     {
         return Err(
             "username may only contain ASCII letters, digits, '_', '-', and '.'".into(),
         );
     }
-    Ok(trimmed)
+    Ok(normalized)
 }
 
 /// Deterministic canonical key for a 1-1 conversation between two distinct users.
@@ -159,6 +165,8 @@ pub enum ServerWsMessage {
     },
     Pong,
     Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_msg_id: Option<String>,
         code: String,
         message: String,
     },

@@ -23,7 +23,10 @@ pub enum AppError {
     #[error("{0}")]
     Conflict(String),
 
-    #[error("internal server error: {0}")]
+    #[error("{0}")]
+    ServiceUnavailable(String),
+
+    #[error("internal server error")]
     Internal(String),
 }
 
@@ -60,6 +63,7 @@ impl AppError {
             AppError::Forbidden(_) => "forbidden",
             AppError::NotFound(_) => "not_found",
             AppError::Conflict(_) => "conflict",
+            AppError::ServiceUnavailable(_) => "service_unavailable",
             AppError::Internal(_) => "internal_error",
         }
     }
@@ -71,18 +75,30 @@ impl AppError {
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Conflict(_) => StatusCode::CONFLICT,
+            AppError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// Returns a safe, client-facing error message without leaking internal diagnostics.
+    pub fn client_message(&self) -> String {
+        match self {
+            AppError::Internal(_) => "internal server error".into(),
+            other => other.to_string(),
         }
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        if let AppError::Internal(ref detail) = self {
+            tracing::error!(detail = %detail, "returning sanitized internal server error");
+        }
         let status = self.status_code();
         let body = ErrorBody {
             error: ErrorPayload {
                 code: self.code(),
-                message: self.to_string(),
+                message: self.client_message(),
             },
         };
         (status, Json(body)).into_response()
