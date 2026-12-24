@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict'
+import { afterEach, describe, it } from 'node:test'
+import { ApiClientError, MessengerApi, buildWsUrl, normalizeBaseUrl, validateBaseUrl } from './api.ts'
+
+const realFetch = globalThis.fetch
+const g = globalThis as unknown as { window?: unknown }
+
+afterEach(() => {
+  globalThis.fetch = realFetch
+  delete g.window
+})
+
+interface Call {
+  url: string
+  init: RequestInit
+}
+
+function mockFetch(status: number, body: unknown): Call[] {
+  const calls: Call[] = []
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    calls.push({ url, init })
+    const text = body === undefined ? '' : typeof body === 'string' ? body : JSON.stringify(body)
+    return new Response(status === 204 ? null : text, { status })
+  }) as typeof fetch
+  return calls
+}
+
+describe('validateBaseUrl', () => {
+  it('allows blank for same-origin', () => {
+    assert.deepEqual(validateBaseUrl(''), { ok: true, url: '' })
+    assert.deepEqual(validateBaseUrl('   '), { ok: true, url: '' })
+  })
+
+  it('canonicalizes origin + path and strips trailing slashes', () => {
+    assert.deepEqual(validateBaseUrl(' http://Localhost:8080/ '), { ok: true, url: 'http://localhost:8080' })
+    assert.deepEqual(validateBaseUrl('https://chat.example.com/api//'), {
+      ok: true,
+      url: 'https://chat.example.com/api',
+    })
+  })
+
+  it('rejects other schemes, credentials, query and fragment', () => {
+    for (const bad of [
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'ftp://h',
+      'localhost:8080',
+      'http://user:pw@h',
+      'http://h?x=1',
+      'http://h#x',
+      'not a url',
+    ]) {
+      assert.equal(validateBaseUrl(bad).ok, false, bad)
+    }
+  })
+
+  it('rejects http from an https page unless loopback', () => {
+    g.window = { location: { protocol: 'https:', host: 'app.example.com' } }
+    assert.equal(validateBaseUrl('http://chat.example.com').ok, false)
+    assert.equal(validateBaseUrl('http://localhost:8080').ok, true)
+    assert.equal(validateBaseUrl('http://127.0.0.1:8080').ok, true)
+    assert.equal(validateBaseUrl('https://chat.example.com').ok, true)
+  })
+
+  it('normalizeBaseUrl falls back to same-origin on invalid input', () => {
+    assert.equal(normalizeBaseUrl('http://h/'), 'http://h')
+    assert.equal(normalizeBaseUrl('javascript:alert(1)'), '')
+  })
+})
+
+describe('buildWsUrl', () => {
+  it('maps http(s) to ws(s) and encodes the token', () => {
+    assert.equal(buildWsUrl('http://h:8080/', 'a b&c'), 'ws://h:8080/ws?token=a%20b%26c')
+    assert.equal(buildWsUrl('https://h/base', 't'), 'wss://h/base/ws?token=t')
+  })
+
+  it('uses the page origin for same-origin', () => {
+    g.window = { location: { protocol: 'https:', host: 'app.example.com' } }
+    assert.equal(buildWsUrl('', 't'), 'wss://app.example.com/ws?token=t')
+  })
+
+  it('throws on invalid base URLs', () => {
+    assert.throws(() => buildWsUrl('ftp://h', 't'))
+  })
+})
+
+describe('MessengerApi', () => {
+  it('sends bearer auth and JSON bodies', async () => {
+    const calls = mockFetch(200, { id: 'c1', kind: 'direct', direct_key: null, members: [], last_seq: 0, created_at: '' })
+    await new MessengerApi('http://h/').createDirectConversation('tok', { peer_user_id: 'u2' })
+    assert.equal(calls[0].url, 'http://h/api/v1/conversations/direct')
+    const headers = calls[0].init.headers as Record<string, string>
+    assert.equal(headers.Authorization, 'Bearer tok')
+    assert.equal(headers['Content-Type'], 'application/json')
+    assert.equal(calls[0].init.body, JSON.stringify({ peer_user_id: 'u2' }))
+  })
+
+  it('handles 204 responses', async () => {
+    mockFetch(204, undefined)
+    assert.equal(await new MessengerApi('').logout('tok'), undefined)
+  })
+
+  it('maps error envelopes to ApiClientError', async () => {
+    mockFetch(401, { error: { code: 'unauthorized', message: 'bad token' } })
+    await assert.rejects(new MessengerApi('').getMe('tok'), (err: unknown) => {
+      assert.ok(err instanceof ApiClientError)
+      assert.equal(err.status, 401)
+      assert.equal(err.code, 'unauthorized')
+      assert.equal(err.message, 'bad token')
+      return true
+    })
+  })
+
+  it('maps fetch failures to network_error', async () => {
+    globalThis.fetch = (async () => {
+      throw new TypeError('Failed to fetch')
+    }) as typeof fetch
+    await assert.rejects(new MessengerApi('').listUsers('t'), (err: unknown) => {
+      assert.ok(err instanceof ApiClientError)
+      assert.equal(err.code, 'network_error')
+      return true
+    })
+  })
+
+  it('propagates aborts unchanged', async () => {
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      assert.ok(init.signal)
+      throw new DOMException('aborted', 'AbortError')
+    }) as typeof fetch
+    const ctrl = new AbortController()
+    ctrl.abort()
+    await assert.rejects(new MessengerApi('').listUsers('t', ctrl.signal), { name: 'AbortError' })
+  })
+
+  it('returns a degraded health body on 503', async () => {
+    const degraded = { status: 'degraded', postgres: 'unreachable', custom_db_file_bytes: null, online_users: 0 }
+    mockFetch(503, degraded)
+    assert.deepEqual(await new MessengerApi('').health(), degraded)
+  })
+
+  it('still throws on non-degraded 503', async () => {
+    mockFetch(503, { error: { code: 'unavailable', message: 'down' } })
+    await assert.rejects(new MessengerApi('').health(), ApiClientError)
+  })
+
+  it('builds message cursors and rejects both at once', async () => {
+    const calls = mockFetch(200, { messages: [], has_more: false })
+    const api = new MessengerApi('')
+    await api.listMessages('t', 'c/1', { beforeSeq: 10, limit: 50 })
+    await api.listMessages('t', 'c/1', { afterSeq: 3 })
+    assert.equal(calls[0].url, '/api/v1/conversations/c%2F1/messages?before_seq=10&limit=50')
+    assert.equal(calls[1].url, '/api/v1/conversations/c%2F1/messages?after_seq=3')
+    await assert.rejects(api.listMessages('t', 'c1', { beforeSeq: 1, afterSeq: 1 }))
+    assert.equal(calls.length, 2)
+  })
+})

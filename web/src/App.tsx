@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ApiClientError, MessengerApi, normalizeBaseUrl } from './api'
+import { ApiClientError, MessengerApi, isAbortError, normalizeBaseUrl } from './api'
 import { AuthView } from './components/AuthView'
 import { ChatPane } from './components/ChatPane'
 import { ParityDrawer } from './components/ParityDrawer'
@@ -7,39 +7,141 @@ import { Sidebar } from './components/Sidebar'
 import type {
   AuthResponse,
   Conversation,
+  Message,
   ServerWsMessage,
   SocketStatus,
   UiMessage,
   User,
 } from './types'
-import { generateClientMsgId, mergeMessages, peerIdFor } from './utils'
+import {
+  ADMIN_TOKEN_STORAGE_KEY,
+  generateClientMsgId,
+  hasOlderMessages,
+  mergeMessages,
+  peerIdFor,
+  persistedSeqBounds,
+  safeStorageGet,
+  safeStorageRemove,
+  safeStorageSet,
+} from './utils'
 import { MessengerSocket } from './ws'
 
 const STORAGE_SERVER_URL = 'messenger.server_url'
 const STORAGE_SESSION = 'messenger.session'
 
+const PAGE_SIZE = 50
+/** Max forward pages fetched while catching up before falling back to a clean reset. */
+const MAX_CATCHUP_PAGES = 10
+const ACK_TIMEOUT_MS = 15_000
+const MAX_PENDING_DELIVERED = 500
+const MAX_SEEN_MESSAGE_IDS = 2000
+const VISIBILITY_RESYNC_MIN_INTERVAL_MS = 5_000
+/** Matches the single-pane breakpoint in index.css. */
+const MOBILE_LAYOUT_QUERY = '(max-width: 780px)'
+
 interface SavedSession {
   token: string
   user: User
+  /** Normalized server base URL this token was issued by; the token is never sent elsewhere. */
+  serverUrl: string
 }
 
-function loadSavedSession(): SavedSession | null {
+type StorageKind = 'localStorage' | 'sessionStorage'
+
+/** Resolves a Web Storage area; merely touching `window.localStorage` can throw in sandboxed contexts. */
+function storageArea(kind: StorageKind): Storage | null {
   try {
-    const raw = localStorage.getItem(STORAGE_SESSION)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as SavedSession
-    if (parsed?.token && parsed?.user?.id) return parsed
+    return window[kind]
+  } catch {
+    return null
+  }
+}
+
+function storeGet(kind: StorageKind, key: string): string | null {
+  const area = storageArea(kind)
+  return area ? safeStorageGet(area, key) : null
+}
+
+function storeSet(kind: StorageKind, key: string, value: string): void {
+  const area = storageArea(kind)
+  if (area) safeStorageSet(area, key, value)
+}
+
+function storeRemove(kind: StorageKind, key: string): void {
+  const area = storageArea(kind)
+  if (area) safeStorageRemove(area, key)
+}
+
+function readStoredServerUrl(): string {
+  return normalizeBaseUrl(storeGet('localStorage', STORAGE_SERVER_URL) ?? '')
+}
+
+function parseSession(raw: string | null): SavedSession | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<SavedSession> | null
+    if (
+      parsed &&
+      typeof parsed.token === 'string' &&
+      parsed.token &&
+      parsed.user?.id &&
+      typeof parsed.serverUrl === 'string'
+    ) {
+      return parsed as SavedSession
+    }
   } catch {
     // Ignore corrupted storage
   }
   return null
 }
 
+/** Loads the saved session only if it was issued by `serverUrl`; otherwise discards it. */
+function loadSavedSession(serverUrl: string): SavedSession | null {
+  const raw = storeGet('localStorage', STORAGE_SESSION)
+  const parsed = parseSession(raw)
+  if (parsed && parsed.serverUrl === serverUrl) return parsed
+  if (raw !== null) storeRemove('localStorage', STORAGE_SESSION)
+  return null
+}
+
+function isMobileLayout(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(MOBILE_LAYOUT_QUERY).matches
+    : false
+}
+
+function isUnauthorized(err: unknown): boolean {
+  return err instanceof ApiClientError && err.status === 401
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record
+  const next = { ...record }
+  delete next[key]
+  return next
+}
+
+function bumpLastSeq(list: Conversation[], convId: string, seq: number): Conversation[] {
+  let changed = false
+  const next = list.map((c) => {
+    if (c.id !== convId || c.last_seq >= seq) return c
+    changed = true
+    return { ...c, last_seq: seq }
+  })
+  return changed ? next : list
+}
+
 export function App() {
-  const [serverUrl, setServerUrl] = useState<string>(() =>
-    normalizeBaseUrl(localStorage.getItem(STORAGE_SERVER_URL) ?? ''),
-  )
-  const [session, setSession] = useState<SavedSession | null>(loadSavedSession)
+  const [initial] = useState(() => {
+    const url = readStoredServerUrl()
+    return { serverUrl: url, session: loadSavedSession(url) }
+  })
+  const [serverUrl, setServerUrl] = useState<string>(initial.serverUrl)
+  const [session, setSession] = useState<SavedSession | null>(initial.session)
   const [socketStatus, setSocketStatus] = useState<SocketStatus>('disconnected')
 
   const [users, setUsers] = useState<User[]>([])
@@ -48,19 +150,64 @@ export function App() {
   const [mobileChatOpen, setMobileChatOpen] = useState(false)
 
   const [messagesByConv, setMessagesByConv] = useState<Record<string, UiMessage[]>>({})
-  const [hasMoreByConv, setHasMoreByConv] = useState<Record<string, boolean>>({})
+  /** Lowest seq the server confirmed has nothing older (from a `before_seq` page with `has_more: false`). */
+  const [historyFloorByConv, setHistoryFloorByConv] = useState<Record<string, number>>({})
   const [unreadByConv, setUnreadByConv] = useState<Record<string, number>>({})
-  const [loadingHistory, setLoadingHistory] = useState(false)
-  const [loadingOlder, setLoadingOlder] = useState(false)
+  const [loadingHistoryByConv, setLoadingHistoryByConv] = useState<Record<string, boolean>>({})
+  const [loadingOlderByConv, setLoadingOlderByConv] = useState<Record<string, boolean>>({})
+  const [historyErrorByConv, setHistoryErrorByConv] = useState<Record<string, string>>({})
   const [parityOpen, setParityOpen] = useState(false)
 
   const socketRef = useRef<MessengerSocket | null>(null)
-  const selectedConvRef = useRef<string | null>(selectedConvId)
+
+  // Synchronously-maintained mirrors of state, read from async callbacks and WS handlers.
+  const sessionRef = useRef<SavedSession | null>(initial.session)
+  const serverUrlRef = useRef<string>(initial.serverUrl)
+  const selectedConvRef = useRef<string | null>(null)
+  const mobileChatOpenRef = useRef(false)
+  const conversationsRef = useRef<Conversation[]>([])
+  const messagesByConvRef = useRef<Record<string, UiMessage[]>>({})
+
+  /** Bumped on every login / logout / session switch; async results from older epochs are dropped. */
+  const sessionEpochRef = useRef(0)
+  /** Aborted on every epoch change so in-flight requests of a previous session are cancelled. */
+  const sessionAbortRef = useRef<AbortController>(new AbortController())
+
+  const hasConnectedOnceRef = useRef(false)
+  /** True when the mount-time directory fetch failed, so the first WS connect must refetch. */
+  const initialLoadFailedRef = useRef(false)
+  /** client_msg_id -> ack timeout for messages sent over WS and not yet acknowledged. */
+  const pendingAcksRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  /** message_id -> delivered_at for receipts that arrived before the message itself. */
+  const pendingDeliveredRef = useRef<Map<string, string>>(new Map())
+  /** Recently seen incoming WS message ids, for unread de-duplication before state commits. */
+  const seenMessageIdsRef = useRef<Set<string>>(new Set())
+  const newConvRefreshRequestedRef = useRef<Set<string>>(new Set())
+  const probeInFlightRef = useRef(false)
+  const lastResyncAtRef = useRef(0)
+  /** Per-conversation sync ticket so only the newest overlapping sync clears the loading flag. */
+  const historySyncTicketRef = useRef<Map<string, number>>(new Map())
+
   const sessionToken = session?.token ?? null
 
   useEffect(() => {
+    sessionRef.current = session
+  }, [session])
+  useEffect(() => {
+    serverUrlRef.current = serverUrl
+  }, [serverUrl])
+  useEffect(() => {
     selectedConvRef.current = selectedConvId
   }, [selectedConvId])
+  useEffect(() => {
+    mobileChatOpenRef.current = mobileChatOpen
+  }, [mobileChatOpen])
+  useEffect(() => {
+    conversationsRef.current = conversations
+  }, [conversations])
+  useEffect(() => {
+    messagesByConvRef.current = messagesByConv
+  }, [messagesByConv])
 
   const api = useMemo(() => new MessengerApi(serverUrl), [serverUrl])
 
@@ -75,141 +222,493 @@ export function App() {
     return map
   }, [users, session])
 
-  const handleServerUrlChange = useCallback((url: string) => {
-    const normalized = normalizeBaseUrl(url)
-    setServerUrl(normalized)
-    localStorage.setItem(STORAGE_SERVER_URL, normalized)
+  // ---------------------------------------------------------------------------
+  // Session lifecycle
+  // ---------------------------------------------------------------------------
+
+  /** Starts a new session epoch: cancels all in-flight work of the previous one. */
+  const beginEpoch = useCallback(() => {
+    sessionEpochRef.current += 1
+    sessionAbortRef.current.abort()
+    sessionAbortRef.current = new AbortController()
   }, [])
 
-  const clearSession = useCallback(() => {
-    socketRef.current?.close()
-    socketRef.current = null
-    localStorage.removeItem(STORAGE_SESSION)
-    setSession(null)
+  const clearAckTimers = useCallback(() => {
+    for (const timer of pendingAcksRef.current.values()) clearTimeout(timer)
+    pendingAcksRef.current.clear()
+  }, [])
+
+  /** Resets all per-session UI state (not storage, not `session`). */
+  const resetSessionState = useCallback(() => {
+    clearAckTimers()
+    pendingDeliveredRef.current.clear()
+    seenMessageIdsRef.current.clear()
+    newConvRefreshRequestedRef.current.clear()
+    hasConnectedOnceRef.current = false
+    selectedConvRef.current = null
+    mobileChatOpenRef.current = false
+    conversationsRef.current = []
+    messagesByConvRef.current = {}
     setUsers([])
     setConversations([])
     setSelectedConvId(null)
     setMobileChatOpen(false)
     setMessagesByConv({})
-    setHasMoreByConv({})
+    setHistoryFloorByConv({})
     setUnreadByConv({})
+    setLoadingHistoryByConv({})
+    setLoadingOlderByConv({})
+    setHistoryErrorByConv({})
+    setParityOpen(false)
     setSocketStatus('disconnected')
+  }, [clearAckTimers])
+
+  /**
+   * Signs out locally. `removeStored: false` is used when another tab already changed storage,
+   * so we never delete a session that tab just wrote.
+   */
+  const clearSession = useCallback(
+    (opts: { reason?: string; removeStored?: boolean } = {}) => {
+      beginEpoch()
+      socketRef.current?.close(opts.reason ?? 'session_cleared')
+      socketRef.current = null
+      if (opts.removeStored !== false) {
+        storeRemove('localStorage', STORAGE_SESSION)
+      }
+      storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
+      sessionRef.current = null
+      resetSessionState()
+      setSession(null)
+    },
+    [beginEpoch, resetSessionState],
+  )
+
+  /** Switches to a (different) authenticated session, discarding all previous-session state. */
+  const adoptSession = useCallback(
+    (next: SavedSession) => {
+      beginEpoch()
+      socketRef.current?.close('session_changed')
+      socketRef.current = null
+      sessionRef.current = next
+      resetSessionState()
+      setSession(next)
+    },
+    [beginEpoch, resetSessionState],
+  )
+
+  /**
+   * Common error handling for authenticated calls made in `epoch`.
+   * Returns true when the error was fully handled (stale epoch, abort, or 401 -> signed out).
+   */
+  const handleAuthError = useCallback(
+    (err: unknown, epoch: number): boolean => {
+      if (epoch !== sessionEpochRef.current) return true
+      if (isAbortError(err)) return true
+      if (isUnauthorized(err)) {
+        clearSession({ reason: 'session_invalid' })
+        return true
+      }
+      return false
+    },
+    [clearSession],
+  )
+
+  const handleServerUrlChange = useCallback(
+    (url: string) => {
+      const normalized = normalizeBaseUrl(url)
+      serverUrlRef.current = normalized
+      setServerUrl(normalized)
+      storeSet('localStorage', STORAGE_SERVER_URL, normalized)
+      // Never let an admin token (or session) issued by one server follow us to another.
+      storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
+      const current = sessionRef.current
+      if (current && current.serverUrl !== normalized) {
+        clearSession({ reason: 'server_changed' })
+      }
+    },
+    [clearSession],
+  )
+
+  const handleAuthenticated = useCallback(
+    (auth: AuthResponse) => {
+      const saved: SavedSession = {
+        token: auth.token,
+        user: auth.user,
+        serverUrl: serverUrlRef.current,
+      }
+      storeSet('localStorage', STORAGE_SESSION, JSON.stringify(saved))
+      adoptSession(saved)
+    },
+    [adoptSession],
+  )
+
+  // Cross-tab sync: logout, login-as-someone-else and server URL changes in other tabs.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.storageArea !== null && e.storageArea !== storageArea('localStorage')) return
+
+      if (e.key === null) {
+        // localStorage.clear() in another tab.
+        if (sessionRef.current) clearSession({ reason: 'storage_cleared', removeStored: false })
+        return
+      }
+
+      if (e.key === STORAGE_SERVER_URL) {
+        const nextUrl = normalizeBaseUrl(e.newValue ?? '')
+        if (nextUrl === serverUrlRef.current) return
+        serverUrlRef.current = nextUrl
+        setServerUrl(nextUrl)
+        storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
+        const current = sessionRef.current
+        if (current && current.serverUrl !== nextUrl) {
+          clearSession({ reason: 'server_changed', removeStored: false })
+        }
+        return
+      }
+
+      if (e.key === STORAGE_SESSION) {
+        const next = parseSession(e.newValue)
+        const current = sessionRef.current
+        if (!next || next.serverUrl !== serverUrlRef.current) {
+          if (current) clearSession({ reason: 'remote_logout', removeStored: false })
+          return
+        }
+        if (current?.token === next.token) return
+        adoptSession(next)
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [adoptSession, clearSession])
+
+  // ---------------------------------------------------------------------------
+  // Message bookkeeping helpers
+  // ---------------------------------------------------------------------------
+
+  /** Applies (and consumes) buffered `delivered` receipts to incoming messages. Call outside updaters. */
+  const applyPendingDelivered = useCallback((incoming: UiMessage[]): UiMessage[] => {
+    const pending = pendingDeliveredRef.current
+    if (pending.size === 0) return incoming
+    return incoming.map((m) => {
+      const deliveredAt = pending.get(m.id)
+      if (deliveredAt === undefined) return m
+      pending.delete(m.id)
+      return m.delivered_at ? m : { ...m, delivered_at: deliveredAt }
+    })
   }, [])
 
-  const refreshDirectoryAndConversations = useCallback(
-    async (token: string) => {
-      try {
-        const [me, allUsers, convs] = await Promise.all([
-          api.getMe(token),
-          api.listUsers(token),
-          api.listConversations(token),
-        ])
-        setSession((prev) => (prev ? { ...prev, user: me } : prev))
-        setUsers(allUsers)
-        setConversations(convs)
-      } catch (err) {
-        if (err instanceof ApiClientError && err.status === 401) {
-          clearSession()
-        }
-      }
+  const mergeIntoConversation = useCallback(
+    (convId: string, incoming: UiMessage[]) => {
+      if (incoming.length === 0) return
+      const ready = applyPendingDelivered(incoming)
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [convId]: mergeMessages(prev[convId] ?? [], ready),
+      }))
     },
-    [api, clearSession],
+    [applyPendingDelivered],
   )
 
-  const loadLatestMessages = useCallback(
-    async (convId: string, token: string) => {
-      setLoadingHistory(true)
-      try {
-        const res = await api.listMessages(token, convId, {
-          beforeSeq: Number.MAX_SAFE_INTEGER,
-          limit: 50,
+  const setLoadingHistory = useCallback((convId: string, loading: boolean) => {
+    setLoadingHistoryByConv((prev) =>
+      loading ? { ...prev, [convId]: true } : omitKey(prev, convId),
+    )
+  }, [])
+
+  const setHistoryError = useCallback((convId: string, error: string | null) => {
+    setHistoryErrorByConv((prev) =>
+      error ? { ...prev, [convId]: error } : omitKey(prev, convId),
+    )
+  }, [])
+
+  /** Records that nothing exists before `seq` when a backwards page reports `has_more: false`. */
+  const recordBackwardPage = useCallback(
+    (convId: string, page: Message[], hasMore: boolean, beforeSeq: number) => {
+      if (hasMore) return
+      const bounds = persistedSeqBounds(page)
+      const floor = bounds ? bounds.oldest : beforeSeq
+      setHistoryFloorByConv((prev) =>
+        prev[convId] !== undefined && prev[convId] <= floor ? prev : { ...prev, [convId]: floor },
+      )
+    },
+    [],
+  )
+
+  const markFailed = useCallback((clientMsgIds: Set<string>, error: string) => {
+    if (clientMsgIds.size === 0) return
+    setMessagesByConv((prev) => {
+      let changed = false
+      const next: Record<string, UiMessage[]> = {}
+      for (const [cid, list] of Object.entries(prev)) {
+        next[cid] = list.map((m) => {
+          if (
+            m.local_status === 'sending' &&
+            m.client_msg_id !== undefined &&
+            clientMsgIds.has(m.client_msg_id)
+          ) {
+            changed = true
+            return { ...m, local_status: 'failed', local_error: error }
+          }
+          return m
         })
-        setMessagesByConv((prev) => ({
-          ...prev,
-          [convId]: mergeMessages(prev[convId] ?? [], res.messages),
-        }))
-        setHasMoreByConv((prev) => ({ ...prev, [convId]: res.has_more }))
+      }
+      return changed ? next : prev
+    })
+  }, [])
+
+  const clearAckTimer = useCallback((clientMsgId: string | undefined) => {
+    if (!clientMsgId) return
+    const timer = pendingAcksRef.current.get(clientMsgId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      pendingAcksRef.current.delete(clientMsgId)
+    }
+  }, [])
+
+  // ---------------------------------------------------------------------------
+  // Data loading
+  // ---------------------------------------------------------------------------
+
+  const refreshDirectoryAndConversations = useCallback(
+    async (token: string, signal?: AbortSignal): Promise<boolean> => {
+      const epoch = sessionEpochRef.current
+      try {
+        const sig = signal ?? sessionAbortRef.current.signal
+        const [me, allUsers, convs] = await Promise.all([
+          api.getMe(token, sig),
+          api.listUsers(token, sig),
+          api.listConversations(token, sig),
+        ])
+        if (epoch !== sessionEpochRef.current || signal?.aborted) return false
+        setSession((prev) => (prev && prev.token === token ? { ...prev, user: me } : prev))
+        setUsers(allUsers)
+        conversationsRef.current = convs
+        setConversations(convs)
+        return true
       } catch (err) {
-        if (err instanceof ApiClientError && err.status === 401) {
-          clearSession()
-        }
-      } finally {
-        setLoadingHistory(false)
+        handleAuthError(err, epoch)
+        return false
       }
     },
-    [api, clearSession],
+    [api, handleAuthError],
   )
+
+  /** Replaces the persisted part of a conversation with its newest page (keeps optimistic rows). */
+  const loadLatestPage = useCallback(
+    async (convId: string, token: string, epoch: number, signal: AbortSignal, reset: boolean) => {
+      const res = await api.listMessages(
+        token,
+        convId,
+        { beforeSeq: Number.MAX_SAFE_INTEGER, limit: PAGE_SIZE },
+        signal,
+      )
+      if (epoch !== sessionEpochRef.current || signal.aborted) return
+      const ready = applyPendingDelivered(res.messages)
+      setMessagesByConv((prev) => {
+        const base = reset ? (prev[convId] ?? []).filter((m) => m.seq <= 0) : (prev[convId] ?? [])
+        return { ...prev, [convId]: mergeMessages(base, ready) }
+      })
+      if (reset) {
+        setHistoryFloorByConv((prev) => omitKey(prev, convId))
+      }
+      recordBackwardPage(convId, res.messages, res.has_more, Number.MAX_SAFE_INTEGER)
+    },
+    [api, applyPendingDelivered, recordBackwardPage],
+  )
+
+  /**
+   * Brings a conversation up to date without ever leaving a hole:
+   * - nothing loaded yet -> newest page;
+   * - otherwise page forward with `after_seq` from the newest loaded seq (re-reading the window of
+   *   recent undelivered outgoing messages so their receipts refresh), up to MAX_CATCHUP_PAGES;
+   *   if still behind, reset cleanly to the newest page.
+   */
+  const syncConversation = useCallback(
+    async (
+      convId: string,
+      token: string,
+      opts: { signal?: AbortSignal; markLoading?: boolean } = {},
+    ) => {
+      const epoch = sessionEpochRef.current
+      const sig = opts.signal ?? sessionAbortRef.current.signal
+      const ticket = (historySyncTicketRef.current.get(convId) ?? 0) + 1
+      historySyncTicketRef.current.set(convId, ticket)
+      // Callers inside effects pre-set the flag from the triggering event handler instead.
+      if (opts.markLoading !== false) setLoadingHistory(convId, true)
+      try {
+        const existing = messagesByConvRef.current[convId] ?? []
+        const bounds = persistedSeqBounds(existing)
+        if (!bounds) {
+          await loadLatestPage(convId, token, epoch, sig, false)
+        } else {
+          const meId = sessionRef.current?.user.id
+          let afterSeq = bounds.newest
+          const windowStart = Math.max(0, bounds.newest - PAGE_SIZE)
+          for (const m of existing) {
+            if (
+              m.seq > windowStart &&
+              m.seq <= afterSeq &&
+              m.sender_id === meId &&
+              !m.delivered_at
+            ) {
+              afterSeq = m.seq - 1
+            }
+          }
+
+          const collected: Message[] = []
+          let hasMore = true
+          let pages = 0
+          while (hasMore && pages < MAX_CATCHUP_PAGES) {
+            const res = await api.listMessages(token, convId, { afterSeq, limit: PAGE_SIZE }, sig)
+            if (epoch !== sessionEpochRef.current || sig.aborted) return
+            pages += 1
+            collected.push(...res.messages)
+            hasMore = res.has_more
+            const pageBounds = persistedSeqBounds(res.messages)
+            if (!pageBounds) break
+            afterSeq = pageBounds.newest
+          }
+
+          if (hasMore) {
+            await loadLatestPage(convId, token, epoch, sig, true)
+          } else {
+            mergeIntoConversation(convId, collected)
+          }
+        }
+        if (epoch !== sessionEpochRef.current || sig.aborted) return
+        setHistoryError(convId, null)
+      } catch (err) {
+        if (handleAuthError(err, epoch) || sig.aborted) return
+        setHistoryError(convId, errorMessage(err, 'Could not load messages.'))
+      } finally {
+        if (
+          epoch === sessionEpochRef.current &&
+          historySyncTicketRef.current.get(convId) === ticket
+        ) {
+          setLoadingHistory(convId, false)
+        }
+      }
+    },
+    [api, handleAuthError, loadLatestPage, mergeIntoConversation, setHistoryError, setLoadingHistory],
+  )
+
+  /** Reconnect / foreground catch-up: directory, conversation list and the open conversation. */
+  const resync = useCallback(() => {
+    const current = sessionRef.current
+    if (!current) return
+    lastResyncAtRef.current = Date.now()
+    void refreshDirectoryAndConversations(current.token)
+    const convId = selectedConvRef.current
+    if (convId) void syncConversation(convId, current.token)
+  }, [refreshDirectoryAndConversations, syncConversation])
+
+  const requestNewConversationRefresh = useCallback(
+    (convId: string) => {
+      const current = sessionRef.current
+      if (!current) return
+      if (conversationsRef.current.some((c) => c.id === convId)) return
+      if (newConvRefreshRequestedRef.current.has(convId)) return
+      newConvRefreshRequestedRef.current.add(convId)
+      void refreshDirectoryAndConversations(current.token).finally(() => {
+        newConvRefreshRequestedRef.current.delete(convId)
+      })
+    },
+    [refreshDirectoryAndConversations],
+  )
+
+  // ---------------------------------------------------------------------------
+  // WebSocket
+  // ---------------------------------------------------------------------------
 
   const handleWsFrame = useCallback(
     (frame: ServerWsMessage) => {
-      if (!sessionToken) return
+      const current = sessionRef.current
+      if (!current) return
 
       switch (frame.type) {
         case 'connected': {
-          void refreshDirectoryAndConversations(sessionToken)
+          if (!hasConnectedOnceRef.current) {
+            // The mount effect already fetched everything for the first connection (unless it failed).
+            hasConnectedOnceRef.current = true
+            if (initialLoadFailedRef.current) {
+              initialLoadFailedRef.current = false
+              void refreshDirectoryAndConversations(current.token)
+            }
+          } else {
+            resync()
+          }
           break
         }
         case 'message': {
           const msg = frame.message
-          setMessagesByConv((prev) => ({
-            ...prev,
-            [msg.conversation_id]: mergeMessages(
-              prev[msg.conversation_id] ?? [],
-              [msg],
-            ),
-          }))
-          setConversations((prev) => {
-            const exists = prev.some((c) => c.id === msg.conversation_id)
-            if (exists) {
-              return prev.map((c) =>
-                c.id === msg.conversation_id
-                  ? { ...c, last_seq: Math.max(c.last_seq, msg.seq) }
-                  : c,
-              )
+          const convId = msg.conversation_id
+          const alreadyKnown =
+            seenMessageIdsRef.current.has(msg.id) ||
+            (messagesByConvRef.current[convId] ?? []).some((m) => m.id === msg.id)
+          if (!alreadyKnown) {
+            const seen = seenMessageIdsRef.current
+            seen.add(msg.id)
+            if (seen.size > MAX_SEEN_MESSAGE_IDS) {
+              const oldest = seen.values().next().value
+              if (oldest !== undefined) seen.delete(oldest)
             }
-            // Newly created conversation from peer — refresh list + users.
-            void refreshDirectoryAndConversations(sessionToken)
-            return prev
-          })
-          if (selectedConvRef.current !== msg.conversation_id) {
+          }
+
+          mergeIntoConversation(convId, [msg])
+
+          if (conversationsRef.current.some((c) => c.id === convId)) {
+            setConversations((prev) => bumpLastSeq(prev, convId, msg.seq))
+          } else {
+            // Newly created conversation from a peer — refresh list + users (outside any updater).
+            requestNewConversationRefresh(convId)
+          }
+
+          const isOwn = msg.sender_id === current.user.id
+          const isVisible =
+            selectedConvRef.current === convId && (!isMobileLayout() || mobileChatOpenRef.current)
+          if (!alreadyKnown && !isOwn && !isVisible) {
             setUnreadByConv((prev) => ({
               ...prev,
-              [msg.conversation_id]: (prev[msg.conversation_id] ?? 0) + 1,
+              [convId]: (prev[convId] ?? 0) + 1,
             }))
           }
           break
         }
         case 'message_ack': {
+          clearAckTimer(frame.client_msg_id)
           const msg: UiMessage = {
             ...frame.message,
             client_msg_id: frame.client_msg_id,
           }
-          setMessagesByConv((prev) => ({
-            ...prev,
-            [msg.conversation_id]: mergeMessages(
-              prev[msg.conversation_id] ?? [],
-              [msg],
-            ),
-          }))
-          setConversations((prev) =>
-            prev.map((c) =>
-              c.id === msg.conversation_id
-                ? { ...c, last_seq: Math.max(c.last_seq, msg.seq) }
-                : c,
-            ),
-          )
+          mergeIntoConversation(msg.conversation_id, [msg])
+          if (conversationsRef.current.some((c) => c.id === msg.conversation_id)) {
+            setConversations((prev) => bumpLastSeq(prev, msg.conversation_id, msg.seq))
+          } else {
+            requestNewConversationRefresh(msg.conversation_id)
+          }
           break
         }
         case 'delivered': {
+          const list = messagesByConvRef.current[frame.conversation_id] ?? []
+          if (!list.some((m) => m.id === frame.message_id)) {
+            // Receipt raced ahead of message_ack / REST: buffer it (bounded, oldest evicted).
+            const pending = pendingDeliveredRef.current
+            pending.delete(frame.message_id)
+            pending.set(frame.message_id, frame.delivered_at)
+            while (pending.size > MAX_PENDING_DELIVERED) {
+              const oldest = pending.keys().next().value
+              if (oldest === undefined) break
+              pending.delete(oldest)
+            }
+          }
+          // Also apply directly, in case the message is in state but not yet mirrored to the ref.
           setMessagesByConv((prev) => {
-            const list = prev[frame.conversation_id]
-            if (!list) return prev
+            const convList = prev[frame.conversation_id]
+            if (!convList || !convList.some((m) => m.id === frame.message_id)) return prev
             return {
               ...prev,
-              [frame.conversation_id]: list.map((m) =>
-                m.id === frame.message_id
-                  ? { ...m, delivered_at: frame.delivered_at }
-                  : m,
+              [frame.conversation_id]: convList.map((m) =>
+                m.id === frame.message_id ? { ...m, delivered_at: frame.delivered_at } : m,
               ),
             }
           })
@@ -217,17 +716,8 @@ export function App() {
         }
         case 'error': {
           if (frame.client_msg_id) {
-            setMessagesByConv((prev) => {
-              const next: Record<string, UiMessage[]> = {}
-              for (const [cid, list] of Object.entries(prev)) {
-                next[cid] = list.map((m) =>
-                  m.client_msg_id === frame.client_msg_id
-                    ? { ...m, local_status: 'failed', local_error: frame.message }
-                    : m,
-                )
-              }
-              return next
-            })
+            clearAckTimer(frame.client_msg_id)
+            markFailed(new Set([frame.client_msg_id]), frame.message)
           }
           break
         }
@@ -235,7 +725,14 @@ export function App() {
           break
       }
     },
-    [sessionToken, refreshDirectoryAndConversations],
+    [
+      clearAckTimer,
+      markFailed,
+      mergeIntoConversation,
+      refreshDirectoryAndConversations,
+      requestNewConversationRefresh,
+      resync,
+    ],
   )
 
   const handleWsFrameRef = useRef(handleWsFrame)
@@ -243,147 +740,210 @@ export function App() {
     handleWsFrameRef.current = handleWsFrame
   }, [handleWsFrame])
 
-  // Establish WebSocket & load initial data whenever authenticated session or serverUrl changes.
+  const handleSocketDisconnect = useCallback(
+    (wasManual: boolean, epoch: number, token: string) => {
+      if (wasManual || epoch !== sessionEpochRef.current) return
+
+      // Anything still awaiting an ack will never get one on this connection.
+      const pending = new Set(pendingAcksRef.current.keys())
+      clearAckTimers()
+      markFailed(pending, 'Connection lost before the server confirmed this message.')
+
+      // A rejected upgrade (revoked token) only surfaces as a close: probe the session.
+      if (probeInFlightRef.current) return
+      probeInFlightRef.current = true
+      void api
+        .getMe(token, sessionAbortRef.current.signal)
+        .catch((err: unknown) => {
+          handleAuthError(err, epoch)
+        })
+        .finally(() => {
+          probeInFlightRef.current = false
+        })
+    },
+    [api, clearAckTimers, handleAuthError, markFailed],
+  )
+
+  const handleSocketDisconnectRef = useRef(handleSocketDisconnect)
+  useEffect(() => {
+    handleSocketDisconnectRef.current = handleSocketDisconnect
+  }, [handleSocketDisconnect])
+
+  // Establish WebSocket & load initial data whenever the authenticated session or serverUrl changes.
   useEffect(() => {
     if (!sessionToken) return
 
-    let active = true
-    void Promise.all([
-      api.getMe(sessionToken),
-      api.listUsers(sessionToken),
-      api.listConversations(sessionToken),
-    ])
-      .then(([me, allUsers, convs]) => {
-        if (!active) return
-        setSession((prev) => (prev ? { ...prev, user: me } : prev))
-        setUsers(allUsers)
-        setConversations(convs)
-      })
-      .catch((err: unknown) => {
-        if (!active) return
-        if (err instanceof ApiClientError && err.status === 401) {
-          clearSession()
-        }
-      })
+    const epoch = sessionEpochRef.current
+    const controller = new AbortController()
+    hasConnectedOnceRef.current = false
+    initialLoadFailedRef.current = false
+    void refreshDirectoryAndConversations(sessionToken, controller.signal).then((ok) => {
+      if (!ok && !controller.signal.aborted && epoch === sessionEpochRef.current) {
+        initialLoadFailedRef.current = true
+      }
+    })
 
     const sock = new MessengerSocket(serverUrl, sessionToken, {
-      onStatus: setSocketStatus,
-      onFrame: (frame) => handleWsFrameRef.current(frame),
+      onStatus: (status) => {
+        if (epoch === sessionEpochRef.current && socketRef.current === sock) {
+          setSocketStatus(status)
+        }
+      },
+      onFrame: (frame) => {
+        if (epoch === sessionEpochRef.current && socketRef.current === sock) {
+          handleWsFrameRef.current(frame)
+        }
+      },
+      onDisconnect: (wasManual) => {
+        if (socketRef.current === sock) {
+          handleSocketDisconnectRef.current(wasManual, epoch, sessionToken)
+        }
+      },
     })
     socketRef.current = sock
     sock.connect()
 
     return () => {
-      active = false
-      sock.close()
+      controller.abort()
       if (socketRef.current === sock) {
         socketRef.current = null
       }
+      sock.close('effect_cleanup')
     }
-  }, [sessionToken, serverUrl, api, clearSession])
+  }, [sessionToken, serverUrl, refreshDirectoryAndConversations])
 
-  // Load latest message page whenever switching to a conversation.
+  // Load / catch up the conversation whenever switching to it.
   useEffect(() => {
     if (!sessionToken || !selectedConvId) return
-    let active = true
-    void api
-      .listMessages(sessionToken, selectedConvId, {
-        beforeSeq: Number.MAX_SAFE_INTEGER,
-        limit: 50,
+    const controller = new AbortController()
+    // Loading flag is set by selectConversation() (the event that caused this effect); the
+    // fetch itself only updates state asynchronously, after its first network round-trip.
+    void Promise.resolve().then(() => {
+      if (controller.signal.aborted) return
+      return syncConversation(selectedConvId, sessionToken, {
+        signal: controller.signal,
+        markLoading: false,
       })
-      .then((res) => {
-        if (!active) return
-        setMessagesByConv((prev) => ({
-          ...prev,
-          [selectedConvId]: mergeMessages(prev[selectedConvId] ?? [], res.messages),
-        }))
-        setHasMoreByConv((prev) => ({ ...prev, [selectedConvId]: res.has_more }))
-      })
-      .catch((err: unknown) => {
-        if (!active) return
-        if (err instanceof ApiClientError && err.status === 401) {
-          clearSession()
-        }
-      })
-    return () => {
-      active = false
+    })
+    return () => controller.abort()
+  }, [selectedConvId, sessionToken, syncConversation])
+
+  // Returning to the foreground (mobile background, sleeping laptop): kick the socket and catch up.
+  useEffect(() => {
+    if (!sessionToken) return
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') return
+      socketRef.current?.connect()
+      if (!hasConnectedOnceRef.current) return
+      if (Date.now() - lastResyncAtRef.current < VISIBILITY_RESYNC_MIN_INTERVAL_MS) return
+      resync()
     }
-  }, [selectedConvId, sessionToken, api, clearSession])
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [sessionToken, resync])
 
-  function handleAuthenticated(auth: AuthResponse) {
-    const saved: SavedSession = { token: auth.token, user: auth.user }
-    localStorage.setItem(STORAGE_SESSION, JSON.stringify(saved))
-    setSession(saved)
-  }
+  // Clear all pending ack timers on unmount.
+  useEffect(() => clearAckTimers, [clearAckTimers])
 
-  async function handleStartDirectChat(peer: User) {
-    if (!session) return
-    const conv = await api.createDirectConversation(session.token, {
-      peer_user_id: peer.id,
-    })
-    setConversations((prev) =>
-      prev.some((c) => c.id === conv.id) ? prev : [conv, ...prev],
-    )
-    setUnreadByConv((prev) => {
-      if (!prev[conv.id]) return prev
-      const next = { ...prev }
-      delete next[conv.id]
-      return next
-    })
-    setSelectedConvId(conv.id)
-    setMobileChatOpen(true)
-  }
+  // ---------------------------------------------------------------------------
+  // UI handlers
+  // ---------------------------------------------------------------------------
 
-  function handleSelectConversation(convId: string) {
-    setUnreadByConv((prev) => {
-      if (!prev[convId]) return prev
-      const next = { ...prev }
-      delete next[convId]
-      return next
-    })
+  function selectConversation(convId: string) {
+    // The selection effect only re-runs (and later clears the flag) when the id actually changes.
+    const changed = selectedConvRef.current !== convId
+    selectedConvRef.current = convId
+    mobileChatOpenRef.current = true
+    if (changed) setLoadingHistory(convId, true)
+    setUnreadByConv((prev) => omitKey(prev, convId))
     setSelectedConvId(convId)
     setMobileChatOpen(true)
   }
 
-  async function handleLoadOlder() {
-    if (!session || !selectedConvId) return
-    const existing = messagesByConv[selectedConvId] ?? []
-    const oldestSeq = existing.find((m) => m.seq > 0)?.seq
-    if (!oldestSeq || oldestSeq <= 1) {
-      setHasMoreByConv((prev) => ({ ...prev, [selectedConvId]: false }))
-      return
-    }
-    setLoadingOlder(true)
+  async function handleStartDirectChat(peer: User) {
+    const current = sessionRef.current
+    if (!current) return
+    const epoch = sessionEpochRef.current
     try {
-      const res = await api.listMessages(session.token, selectedConvId, {
-        beforeSeq: oldestSeq,
-        limit: 50,
-      })
-      setMessagesByConv((prev) => ({
-        ...prev,
-        [selectedConvId]: mergeMessages(prev[selectedConvId] ?? [], res.messages),
-      }))
-      setHasMoreByConv((prev) => ({ ...prev, [selectedConvId]: res.has_more }))
-    } finally {
-      setLoadingOlder(false)
+      const conv = await api.createDirectConversation(
+        current.token,
+        { peer_user_id: peer.id },
+        sessionAbortRef.current.signal,
+      )
+      if (epoch !== sessionEpochRef.current) return
+      if (!conversationsRef.current.some((c) => c.id === conv.id)) {
+        conversationsRef.current = [conv, ...conversationsRef.current]
+      }
+      setConversations((prev) => (prev.some((c) => c.id === conv.id) ? prev : [conv, ...prev]))
+      selectConversation(conv.id)
+    } catch (err) {
+      if (handleAuthError(err, epoch)) return
+      throw err
     }
   }
 
-  async function handleSendMessage(body: string) {
-    if (!session || !selectedConvId) return
-    const conv = conversations.find((c) => c.id === selectedConvId)
-    if (!conv) return
+  function handleSelectConversation(convId: string) {
+    selectConversation(convId)
+  }
 
+  function handleBackMobile() {
+    mobileChatOpenRef.current = false
+    setMobileChatOpen(false)
+  }
+
+  async function handleLoadOlder() {
+    const current = sessionRef.current
+    const convId = selectedConvRef.current
+    if (!current || !convId) return
+    const epoch = sessionEpochRef.current
+    const bounds = persistedSeqBounds(messagesByConvRef.current[convId] ?? [])
+    if (!bounds || bounds.oldest <= 1) {
+      if (bounds) recordBackwardPage(convId, [], false, bounds.oldest)
+      return
+    }
+    setLoadingOlderByConv((prev) => ({ ...prev, [convId]: true }))
+    try {
+      const res = await api.listMessages(
+        current.token,
+        convId,
+        { beforeSeq: bounds.oldest, limit: PAGE_SIZE },
+        sessionAbortRef.current.signal,
+      )
+      if (epoch !== sessionEpochRef.current) return
+      mergeIntoConversation(convId, res.messages)
+      recordBackwardPage(convId, res.messages, res.has_more, bounds.oldest)
+    } catch (err) {
+      if (handleAuthError(err, epoch)) return
+      throw err
+    } finally {
+      if (epoch === sessionEpochRef.current) {
+        setLoadingOlderByConv((prev) => omitKey(prev, convId))
+      }
+    }
+  }
+
+  /**
+   * Sends `body` into `convId` with an optimistic row (replacing `replaceMsgId` when retrying).
+   * Prefers the live WebSocket (15s ack timeout); falls back to HTTP POST when the socket is down.
+   * Failures are surfaced on the row itself (Retry / Discard), so this never rejects for send errors.
+   */
+  async function sendInConversation(convId: string, body: string, replaceMsgId?: string) {
+    const current = sessionRef.current
+    if (!current) return
+    const conv = conversationsRef.current.find((c) => c.id === convId)
+    if (!conv) return
+    const epoch = sessionEpochRef.current
+
+    // New client_msg_id per attempt: the server does not dedupe on it, and reusing one could
+    // make a late ack of the original attempt collapse two persisted rows.
     const clientMsgId = generateClientMsgId()
     const tempId = `optimistic:${clientMsgId}`
-    const peerId = peerIdFor(conv, session.user.id)
-
     const optimistic: UiMessage = {
       id: tempId,
       conversation_id: conv.id,
       seq: 0,
-      sender_id: session.user.id,
-      recipient_id: peerId,
+      sender_id: current.user.id,
+      recipient_id: peerIdFor(conv, current.user.id),
       content_type: 'text/plain',
       body,
       created_at: new Date().toISOString(),
@@ -392,62 +952,87 @@ export function App() {
       local_status: 'sending',
     }
 
-    setMessagesByConv((prev) => ({
-      ...prev,
-      [conv.id]: mergeMessages(prev[conv.id] ?? [], [optimistic]),
-    }))
-
-    // Prefer live WebSocket; fall back to HTTP POST if WS is reconnecting.
-    const sentViaWs = socketRef.current?.sendMessage({
-      client_msg_id: clientMsgId,
-      conversation_id: conv.id,
-      body,
+    setMessagesByConv((prev) => {
+      const base = (prev[conv.id] ?? []).filter((m) => m.id !== replaceMsgId)
+      return { ...prev, [conv.id]: mergeMessages(base, [optimistic]) }
     })
 
-    if (!sentViaWs) {
-      try {
-        const persisted = await api.sendMessageHttp(session.token, {
-          conversation_id: conv.id,
-          body,
-          client_msg_id: clientMsgId,
-        })
-        setMessagesByConv((prev) => ({
-          ...prev,
-          [conv.id]: mergeMessages(prev[conv.id] ?? [], [
-            { ...persisted, client_msg_id: clientMsgId },
-          ]),
-        }))
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id === conv.id
-              ? { ...c, last_seq: Math.max(c.last_seq, persisted.seq) }
-              : c,
-          ),
-        )
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Send failed'
-        setMessagesByConv((prev) => ({
-          ...prev,
-          [conv.id]: (prev[conv.id] ?? []).map((m) =>
-            m.id === tempId
-              ? { ...m, local_status: 'failed', local_error: msg }
-              : m,
-          ),
-        }))
-        throw err
-      }
+    const sentViaWs =
+      socketRef.current?.sendMessage({
+        client_msg_id: clientMsgId,
+        conversation_id: conv.id,
+        body,
+      }) ?? false
+
+    if (sentViaWs) {
+      pendingAcksRef.current.set(
+        clientMsgId,
+        setTimeout(() => {
+          pendingAcksRef.current.delete(clientMsgId)
+          if (epoch !== sessionEpochRef.current) return
+          markFailed(
+            new Set([clientMsgId]),
+            'No confirmation from the server. It may not have been sent.',
+          )
+        }, ACK_TIMEOUT_MS),
+      )
+      return
+    }
+
+    try {
+      const persisted = await api.sendMessageHttp(
+        current.token,
+        { conversation_id: conv.id, body, client_msg_id: clientMsgId },
+        sessionAbortRef.current.signal,
+      )
+      if (epoch !== sessionEpochRef.current) return
+      mergeIntoConversation(conv.id, [{ ...persisted, client_msg_id: clientMsgId }])
+      setConversations((prev) => bumpLastSeq(prev, conv.id, persisted.seq))
+    } catch (err) {
+      if (handleAuthError(err, epoch)) return
+      markFailed(new Set([clientMsgId]), errorMessage(err, 'Send failed'))
     }
   }
 
+  async function handleSendMessage(body: string) {
+    const convId = selectedConvRef.current
+    if (!convId) return
+    await sendInConversation(convId, body)
+  }
+
+  async function handleRetryMessage(msg: UiMessage) {
+    if (msg.local_status !== 'failed') return
+    clearAckTimer(msg.client_msg_id)
+    await sendInConversation(msg.conversation_id, msg.body, msg.id)
+  }
+
+  function handleDiscardMessage(msgId: string) {
+    for (const list of Object.values(messagesByConvRef.current)) {
+      const target = list.find((m) => m.id === msgId)
+      if (target) clearAckTimer(target.client_msg_id)
+    }
+    setMessagesByConv((prev) => {
+      for (const [cid, list] of Object.entries(prev)) {
+        const target = list.find((m) => m.id === msgId)
+        if (!target) continue
+        // Only local (unpersisted) rows can be discarded.
+        if (target.seq > 0) return prev
+        return { ...prev, [cid]: list.filter((m) => m.id !== msgId) }
+      }
+      return prev
+    })
+  }
+
   async function handleLogout() {
-    if (session) {
+    const current = sessionRef.current
+    if (current) {
       try {
-        await api.logout(session.token)
+        await api.logout(current.token)
       } catch {
         // Always clear local session even if server already revoked it
       }
     }
-    clearSession()
+    clearSession({ reason: 'client_logout' })
   }
 
   if (!session) {
@@ -460,8 +1045,8 @@ export function App() {
     )
   }
 
-  const selectedConv =
-    conversations.find((c) => c.id === selectedConvId) ?? null
+  const selectedConv = conversations.find((c) => c.id === selectedConvId) ?? null
+  const selectedMessages = selectedConv ? (messagesByConv[selectedConv.id] ?? []) : []
 
   return (
     <div className={`workspace ${mobileChatOpen ? 'mobile-chat-open' : ''}`}>
@@ -476,7 +1061,9 @@ export function App() {
         unreadByConv={unreadByConv}
         onSelectConversation={handleSelectConversation}
         onStartDirectChat={handleStartDirectChat}
-        onRefreshDirectory={() => refreshDirectoryAndConversations(session.token)}
+        onRefreshDirectory={async () => {
+          await refreshDirectoryAndConversations(session.token)
+        }}
         onOpenParity={() => setParityOpen(true)}
         onLogout={handleLogout}
       />
@@ -486,18 +1073,25 @@ export function App() {
         me={session.user}
         conversation={selectedConv}
         usersById={usersById}
-        messages={selectedConv ? (messagesByConv[selectedConv.id] ?? []) : []}
-        hasMore={selectedConv ? Boolean(hasMoreByConv[selectedConv.id]) : false}
-        loadingHistory={loadingHistory}
-        loadingOlder={loadingOlder}
-        onBackMobile={() => setMobileChatOpen(false)}
+        messages={selectedMessages}
+        hasMore={
+          selectedConv
+            ? hasOlderMessages(selectedMessages, historyFloorByConv[selectedConv.id])
+            : false
+        }
+        loadingHistory={selectedConv ? Boolean(loadingHistoryByConv[selectedConv.id]) : false}
+        loadingOlder={selectedConv ? Boolean(loadingOlderByConv[selectedConv.id]) : false}
+        historyError={selectedConv ? (historyErrorByConv[selectedConv.id] ?? null) : null}
+        onBackMobile={handleBackMobile}
         onLoadOlder={handleLoadOlder}
         onRefresh={async () => {
           if (selectedConv) {
-            await loadLatestMessages(selectedConv.id, session.token)
+            await syncConversation(selectedConv.id, session.token)
           }
         }}
         onSendMessage={handleSendMessage}
+        onRetryMessage={handleRetryMessage}
+        onDiscardMessage={handleDiscardMessage}
       />
 
       <ParityDrawer

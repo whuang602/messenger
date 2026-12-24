@@ -1,9 +1,53 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ApiClientError, MessengerApi } from '../api'
 import type { AuditReport, ValidationStats } from '../types'
-import { formatBytes } from '../utils'
+import {
+  ADMIN_TOKEN_STORAGE_KEY,
+  formatBytes,
+  safeStorageGet,
+  safeStorageRemove,
+  safeStorageSet,
+} from '../utils'
 
-const ADMIN_TOKEN_STORAGE_KEY = 'messenger.admin_token'
+/**
+ * The admin token is stored together with the server origin it was entered for,
+ * so a token typed for one server is never replayed to a different one.
+ */
+function tokenStorage(): Storage | null {
+  try {
+    return window.sessionStorage
+  } catch {
+    return null
+  }
+}
+
+function readStoredToken(serverUrl: string): string {
+  const storage = tokenStorage()
+  if (!storage) return ''
+  const raw = safeStorageGet(storage, ADMIN_TOKEN_STORAGE_KEY)
+  if (!raw) return ''
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'origin' in parsed &&
+      'token' in parsed &&
+      typeof parsed.origin === 'string' &&
+      typeof parsed.token === 'string' &&
+      parsed.origin === serverUrl
+    ) {
+      return parsed.token
+    }
+  } catch {
+    // fall through: legacy/corrupt value is discarded below
+  }
+  safeStorageRemove(storage, ADMIN_TOKEN_STORAGE_KEY)
+  return ''
+}
+
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 interface ParityDrawerProps {
   open: boolean
@@ -12,9 +56,7 @@ interface ParityDrawerProps {
 }
 
 export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
-  const [adminToken, setAdminToken] = useState<string>(
-    () => sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) ?? '',
-  )
+  const [adminToken, setAdminToken] = useState<string>(() => readStoredToken(serverUrl))
   const [tokenDraft, setTokenDraft] = useState(adminToken)
   const [stats, setStats] = useState<ValidationStats | null>(null)
   const [audit, setAudit] = useState<AuditReport | null>(null)
@@ -45,30 +87,71 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
     [serverUrl],
   )
 
+  const drawerRef = useRef<HTMLDivElement | null>(null)
+  const titleRef = useRef<HTMLHeadingElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  const prevServerUrlRef = useRef(serverUrl)
+
   useEffect(() => {
-    if (!open || !adminToken.trim()) return
-    let active = true
-    const api = new MessengerApi(serverUrl)
-    void api
-      .getStorageValidation(adminToken.trim())
-      .then((res) => {
-        if (!active) return
-        setStats(res)
-        setError(null)
-      })
-      .catch((err: unknown) => {
-        if (!active) return
-        setStats(null)
-        if (err instanceof ApiClientError) {
-          setError(err.message)
-        } else {
-          setError('Failed to fetch storage validation metrics.')
-        }
-      })
-    return () => {
-      active = false
+    onCloseRef.current = onClose
+  }, [onClose])
+
+  // Switching servers must never carry a token, stats or audit across origins.
+  useEffect(() => {
+    if (prevServerUrlRef.current === serverUrl) return
+    prevServerUrlRef.current = serverUrl
+    const stored = readStoredToken(serverUrl)
+    setAdminToken(stored)
+    setTokenDraft(stored)
+    setStats(null)
+    setAudit(null)
+    setError(null)
+  }, [serverUrl])
+
+  // Modal behaviour: focus the title on open, trap Tab, close on Escape and
+  // restore focus to whatever opened the drawer.
+  useEffect(() => {
+    if (!open) return
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    titleRef.current?.focus()
+
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onCloseRef.current()
+        return
+      }
+      if (e.key !== 'Tab') return
+      const root = drawerRef.current
+      if (!root) return
+      const items = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE))
+      if (items.length === 0) {
+        e.preventDefault()
+        titleRef.current?.focus()
+        return
+      }
+      const first = items[0]
+      const last = items[items.length - 1]
+      if (!first || !last) return
+      const active = document.activeElement
+      if (e.shiftKey && (active === first || active === titleRef.current)) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault()
+        first.focus()
+      } else if (!root.contains(active)) {
+        e.preventDefault()
+        first.focus()
+      }
     }
-  }, [open, adminToken, serverUrl])
+
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      if (opener && opener.isConnected) opener.focus()
+    }
+  }, [open])
 
   if (!open) return null
 
@@ -77,12 +160,21 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
     const trimmed = tokenDraft.trim()
     setAdminToken(trimmed)
     if (trimmed) {
-      sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, trimmed)
+      const storage = tokenStorage()
+      if (storage) {
+        safeStorageSet(
+          storage,
+          ADMIN_TOKEN_STORAGE_KEY,
+          JSON.stringify({ origin: serverUrl, token: trimmed }),
+        )
+      }
       void fetchStats(trimmed)
     } else {
-      sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY)
+      const storage = tokenStorage()
+      if (storage) safeStorageRemove(storage, ADMIN_TOKEN_STORAGE_KEY)
       setStats(null)
       setAudit(null)
+      setError(null)
     }
   }
 
@@ -109,17 +201,22 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
   return (
     <div
       className="drawer-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Postgres and db-engine Parity Inspector"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
     >
-      <div className="drawer">
+      <div
+        className="drawer"
+        ref={drawerRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="parity-drawer-title"
+      >
         <header className="drawer-header">
           <div>
-            <h2>Storage Parity Inspector</h2>
+            <h2 id="parity-drawer-title" ref={titleRef} tabIndex={-1}>
+              Storage Parity Inspector
+            </h2>
             <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
               PostgreSQL ↔ whuang602/database (db-engine)
             </div>
@@ -146,6 +243,11 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
                 id="admin-token-input"
                 className="input mono"
                 type="password"
+                name="admin-token"
+                autoComplete="off"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 placeholder="Matches server ADMIN_TOKEN"
                 value={tokenDraft}
                 onChange={(e) => setTokenDraft(e.target.value)}
@@ -159,7 +261,7 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
               </button>
             </div>
             <span className="field-hint">
-              Stored in <code>sessionStorage</code> only. Start the server with{' '}
+              Kept in <code>sessionStorage</code> for this server only and sent only to it. Start the server with{' '}
               <code>ADMIN_TOKEN=...</code> to enable inspection endpoints.
             </span>
           </form>
@@ -170,7 +272,7 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
             </div>
           )}
 
-          {stats && (
+          {adminToken.trim() && (
             <>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
@@ -194,7 +296,11 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
                   {runningAudit ? 'Auditing…' : 'Run 1-to-1 Audit'}
                 </button>
               </div>
+            </>
+          )}
 
+          {stats && (
+            <>
               <div className="metric-grid">
                 <div className="metric-tile">
                   <div className="metric-label">Mirrored Writes</div>
@@ -245,6 +351,7 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
             <div className="audit-box">
               <div
                 className={`alert ${audit.in_sync ? 'alert-ok' : 'alert-error'}`}
+                role="status"
               >
                 <strong>
                   {audit.in_sync
@@ -274,9 +381,9 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
 
           {stats && stats.recent_discrepancies.length > 0 && (
             <div className="field">
-              <label>
+              <h3 className="drawer-subhead">
                 Recent Discrepancies ({stats.recent_discrepancies.length})
-              </label>
+              </h3>
               <div className="discrepancy-list">
                 {stats.recent_discrepancies.map((ev, i) => (
                   <div key={`${ev.timestamp}-${i}`} className="discrepancy-item">

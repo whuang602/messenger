@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
+import type { SocketStatus } from './types.ts'
+import { MessengerSocket, reconnectDelay } from './ws.ts'
+
+class MockWebSocket {
+  static instances: MockWebSocket[] = []
+  readyState = 0
+  sent: string[] = []
+  closedWith: { code?: number; reason?: string } | null = null
+  throwOnSend = false
+  onopen: (() => void) | null = null
+  onmessage: ((e: { data: unknown }) => void) | null = null
+  onerror: (() => void) | null = null
+  onclose: (() => void) | null = null
+  readonly url: string
+
+  constructor(url: string) {
+    this.url = url
+    MockWebSocket.instances.push(this)
+  }
+  send(data: string): void {
+    if (this.throwOnSend) throw new Error('InvalidStateError')
+    this.sent.push(data)
+  }
+  close(code?: number, reason?: string): void {
+    this.closedWith = { code, reason }
+    this.readyState = 3
+  }
+  // Test helpers
+  open(): void {
+    this.readyState = 1
+    this.onopen?.()
+  }
+  receive(frame: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(frame) })
+  }
+  drop(): void {
+    this.readyState = 3
+    this.onclose?.()
+  }
+}
+
+const g = globalThis as unknown as { WebSocket?: unknown }
+let realWebSocket: unknown
+
+function makeSocket(opts: { random?: () => number } = {}) {
+  const statuses: SocketStatus[] = []
+  const frames: unknown[] = []
+  const disconnects: Array<[boolean, number]> = []
+  const sock = new MessengerSocket(
+    'http://h:8080',
+    'tok',
+    {
+      onStatus: (s) => statuses.push(s),
+      onFrame: (f) => frames.push(f),
+      onDisconnect: (manual, attempt) => disconnects.push([manual, attempt]),
+    },
+    { random: opts.random ?? (() => 0.5) },
+  )
+  return { sock, statuses, frames, disconnects }
+}
+
+beforeEach(() => {
+  realWebSocket = g.WebSocket
+  g.WebSocket = MockWebSocket
+  MockWebSocket.instances = []
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+})
+
+afterEach(() => {
+  mock.timers.reset()
+  g.WebSocket = realWebSocket
+})
+
+describe('reconnectDelay', () => {
+  it('grows exponentially from 1s and caps at 15s', () => {
+    const mid = () => 0.5 // zero jitter
+    assert.equal(reconnectDelay(1, 1000, 15_000, 0.2, mid), 1000)
+    assert.equal(reconnectDelay(2, 1000, 15_000, 0.2, mid), 2000)
+    assert.equal(reconnectDelay(4, 1000, 15_000, 0.2, mid), 8000)
+    assert.equal(reconnectDelay(10, 1000, 15_000, 0.2, mid), 15_000)
+  })
+
+  it('applies ±20% jitter', () => {
+    assert.equal(reconnectDelay(2, 1000, 15_000, 0.2, () => 0), 1600)
+    assert.equal(reconnectDelay(2, 1000, 15_000, 0.2, () => 0.999999), 2400)
+  })
+})
+
+describe('MessengerSocket', () => {
+  it('connects once, ignoring duplicate connect() calls', () => {
+    const { sock, statuses } = makeSocket()
+    sock.connect()
+    sock.connect()
+    assert.equal(MockWebSocket.instances.length, 1)
+    assert.equal(MockWebSocket.instances[0].url, 'ws://h:8080/ws?token=tok')
+    MockWebSocket.instances[0].open()
+    sock.connect()
+    assert.equal(MockWebSocket.instances.length, 1)
+    assert.deepEqual(statuses, ['connecting', 'connected'])
+  })
+
+  it('delivers parsed frames and ignores malformed ones', () => {
+    const { sock, frames } = makeSocket()
+    sock.connect()
+    const ws = MockWebSocket.instances[0]
+    ws.open()
+    ws.receive({ type: 'pong' })
+    ws.onmessage?.({ data: '{not json' })
+    assert.deepEqual(frames, [{ type: 'pong' }])
+  })
+
+  it('returns false from sendMessage when closed or when send throws', () => {
+    const { sock } = makeSocket()
+    assert.equal(sock.sendMessage({ client_msg_id: 'x', body: 'hi' }), false)
+    sock.connect()
+    const ws = MockWebSocket.instances[0]
+    ws.open()
+    assert.equal(sock.sendMessage({ client_msg_id: 'x', body: 'hi' }), true)
+    assert.equal(JSON.parse(ws.sent[0]).type, 'send_message')
+    ws.throwOnSend = true
+    assert.equal(sock.sendMessage({ client_msg_id: 'y', body: 'hi' }), false)
+  })
+
+  it('reconnects with backoff and reports attempts via onDisconnect', () => {
+    const { sock, statuses, disconnects } = makeSocket()
+    sock.connect()
+    MockWebSocket.instances[0].open()
+    MockWebSocket.instances[0].drop()
+    assert.deepEqual(disconnects, [[false, 1]])
+    assert.equal(statuses.at(-1), 'reconnecting')
+
+    mock.timers.tick(999)
+    assert.equal(MockWebSocket.instances.length, 1)
+    mock.timers.tick(1)
+    assert.equal(MockWebSocket.instances.length, 2)
+
+    MockWebSocket.instances[1].drop()
+    assert.deepEqual(disconnects.at(-1), [false, 2])
+    mock.timers.tick(2000)
+    assert.equal(MockWebSocket.instances.length, 3)
+
+    // A successful open resets the attempt counter.
+    MockWebSocket.instances[2].open()
+    MockWebSocket.instances[2].drop()
+    assert.deepEqual(disconnects.at(-1), [false, 1])
+  })
+
+  it('stops reconnecting when onDisconnect closes the socket', () => {
+    const statuses: SocketStatus[] = []
+    const sock: MessengerSocket = new MessengerSocket(
+      'http://h',
+      'tok',
+      {
+        onStatus: (s) => statuses.push(s),
+        onFrame: () => {},
+        onDisconnect: (manual) => {
+          if (!manual) sock.close('session_invalid')
+        },
+      },
+      { random: () => 0.5 },
+    )
+    sock.connect()
+    MockWebSocket.instances[0].drop()
+    mock.timers.tick(60_000)
+    assert.equal(MockWebSocket.instances.length, 1)
+    assert.equal(statuses.at(-1), 'disconnected')
+  })
+
+  it('close(reason) sends the reason and prevents reconnects', () => {
+    const { sock, disconnects, statuses } = makeSocket()
+    sock.connect()
+    const ws = MockWebSocket.instances[0]
+    ws.open()
+    sock.close('client_logout')
+    assert.deepEqual(ws.closedWith, { code: 1000, reason: 'client_logout' })
+    assert.deepEqual(disconnects, [[true, 0]])
+    assert.equal(statuses.at(-1), 'disconnected')
+    mock.timers.tick(60_000)
+    assert.equal(MockWebSocket.instances.length, 1)
+  })
+
+  it('defaults the close reason to client_close', () => {
+    const { sock } = makeSocket()
+    sock.connect()
+    const ws = MockWebSocket.instances[0]
+    sock.close()
+    assert.deepEqual(ws.closedWith, { code: 1000, reason: 'client_close' })
+  })
+
+  it('pings every 25s and drops a silent socket after 60s', () => {
+    const { sock, disconnects } = makeSocket()
+    sock.connect()
+    const ws = MockWebSocket.instances[0]
+    ws.open()
+    mock.timers.tick(25_000)
+    assert.deepEqual(ws.sent.map((s) => JSON.parse(s).type), ['ping'])
+    ws.receive({ type: 'pong' }) // activity at t=25s
+    mock.timers.tick(59_999)
+    assert.equal(ws.closedWith, null)
+    mock.timers.tick(1)
+    assert.deepEqual(ws.closedWith, { code: 4000, reason: 'activity_timeout' })
+    assert.deepEqual(disconnects, [[false, 1]])
+    mock.timers.tick(1000)
+    assert.equal(MockWebSocket.instances.length, 2)
+  })
+
+  it('survives a throwing WebSocket constructor by scheduling a retry', () => {
+    g.WebSocket = class {
+      constructor() {
+        throw new Error('SecurityError')
+      }
+    }
+    const { sock, disconnects } = makeSocket()
+    assert.doesNotThrow(() => sock.connect())
+    assert.deepEqual(disconnects, [[false, 1]])
+    sock.close()
+  })
+})

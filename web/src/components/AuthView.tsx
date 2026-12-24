@@ -1,6 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react'
-import { ApiClientError, MessengerApi, normalizeBaseUrl } from '../api'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { ApiClientError, MessengerApi, validateBaseUrl } from '../api'
 import type { AuthResponse, HealthResponse } from '../types'
+
+const USERNAME_RE = /^[a-zA-Z0-9_.-]{2,32}$/
 
 interface AuthViewProps {
   serverUrl: string
@@ -17,6 +19,17 @@ export function AuthView({
   const [username, setUsername] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [usernameError, setUsernameError] = useState<string | null>(null)
+  const [serverError, setServerError] = useState<string | null>(null)
+  const usernameRef = useRef<HTMLInputElement | null>(null)
+
+  // Only auto-focus on devices with a precise pointer; avoids popping the
+  // on-screen keyboard (and layout jump) on touch devices.
+  useEffect(() => {
+    if (window.matchMedia('(pointer: fine)').matches) {
+      usernameRef.current?.focus()
+    }
+  }, [])
 
   const [editingServer, setEditingServer] = useState(false)
   const [serverDraft, setServerDraft] = useState(serverUrl)
@@ -48,10 +61,17 @@ export function AuthView({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
     const trimmed = username.trim()
-    if (!trimmed) {
-      setError('Enter a username to continue.')
+    if (!USERNAME_RE.test(trimmed)) {
+      setUsernameError(
+        trimmed
+          ? 'Username must be 2–32 characters: letters, digits, "_", "-" or ".".'
+          : 'Enter a username to continue.',
+      )
+      setError(null)
+      document.getElementById('auth-username')?.focus()
       return
     }
+    setUsernameError(null)
     setSubmitting(true)
     setError(null)
     try {
@@ -80,8 +100,13 @@ export function AuthView({
 
   function handleApplyServer(e: FormEvent) {
     e.preventDefault()
-    const normalized = normalizeBaseUrl(serverDraft)
-    onServerUrlChange(normalized)
+    const result = validateBaseUrl(serverDraft)
+    if (!result.ok) {
+      setServerError(result.error)
+      return
+    }
+    setServerError(null)
+    onServerUrlChange(result.url)
     setEditingServer(false)
   }
 
@@ -89,23 +114,23 @@ export function AuthView({
     <main className="auth-page">
       <section className="auth-card" aria-label="Sign in to Messenger">
         <div className="auth-brand">
-          <img src="/icon.svg" alt="Messenger logo" />
+          <img src="./icon.svg" alt="" width={38} height={38} />
           <div>
             <h1>Messenger</h1>
             <p>Real-time 1-1 chat · Rust + mirrored DB</p>
           </div>
         </div>
 
-        <div className="segmented" role="tablist" aria-label="Authentication mode">
+        <div className="segmented" role="group" aria-label="Authentication mode">
           <button
             id="auth-tab-register"
             type="button"
-            role="tab"
-            aria-selected={mode === 'register'}
+            aria-pressed={mode === 'register'}
             className={mode === 'register' ? 'active' : ''}
             onClick={() => {
               setMode('register')
               setError(null)
+              setUsernameError(null)
             }}
           >
             Create account
@@ -113,12 +138,12 @@ export function AuthView({
           <button
             id="auth-tab-login"
             type="button"
-            role="tab"
-            aria-selected={mode === 'login'}
+            aria-pressed={mode === 'login'}
             className={mode === 'login' ? 'active' : ''}
             onClick={() => {
               setMode('login')
               setError(null)
+              setUsernameError(null)
             }}
           >
             Sign in
@@ -130,6 +155,7 @@ export function AuthView({
             <label htmlFor="auth-username">Username</label>
             <input
               id="auth-username"
+              ref={usernameRef}
               className="input"
               type="text"
               autoComplete="username"
@@ -138,11 +164,22 @@ export function AuthView({
               spellCheck={false}
               placeholder="e.g. alice"
               value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              onChange={(e) => {
+                setUsername(e.target.value)
+                if (usernameError) setUsernameError(null)
+              }}
               disabled={submitting}
-              autoFocus
+              aria-invalid={usernameError ? true : undefined}
+              aria-describedby={
+                usernameError ? 'auth-username-hint auth-username-error' : 'auth-username-hint'
+              }
             />
-            <span className="field-hint">
+            {usernameError && (
+              <span id="auth-username-error" className="field-error" role="alert">
+                {usernameError}
+              </span>
+            )}
+            <span id="auth-username-hint" className="field-hint">
               2–32 ASCII letters, digits, <code>_</code>, <code>-</code>, or <code>.</code>
             </span>
           </div>
@@ -169,8 +206,9 @@ export function AuthView({
 
         <div className="server-bar">
           <div className="server-bar-head">
-            <span className="server-status">
+            <span className="server-status" role="status">
               <span
+                aria-hidden="true"
                 className={`status-dot ${
                   health?.status === 'ok'
                     ? 'ok'
@@ -182,7 +220,7 @@ export function AuthView({
               {health?.status === 'ok' ? (
                 <span>
                   Server ready · {health.online_users}{' '}
-                  {health.online_users === 1 ? 'online' : 'online'}
+                  online
                 </span>
               ) : health ? (
                 <span>Server degraded (Postgres {health.postgres})</span>
@@ -195,8 +233,11 @@ export function AuthView({
               id="toggle-server-url-btn"
               type="button"
               className="btn btn-ghost"
+              aria-expanded={editingServer}
+              aria-controls="server-config-form"
               onClick={() => {
                 setServerDraft(serverUrl)
+                setServerError(null)
                 setEditingServer((v) => !v)
               }}
             >
@@ -205,14 +246,29 @@ export function AuthView({
           </div>
 
           {editingServer && (
-            <form className="server-config-form" onSubmit={handleApplyServer}>
+            <form
+              id="server-config-form"
+              className="server-config-form"
+              onSubmit={handleApplyServer}
+              noValidate
+            >
               <input
                 id="server-url-input"
                 className="input mono"
-                type="url"
+                type="text"
+                inputMode="url"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                aria-label="Server URL"
+                aria-invalid={serverError ? true : undefined}
+                aria-describedby={serverError ? 'server-url-error' : undefined}
                 placeholder="Same origin (leave empty) or http://localhost:8080"
                 value={serverDraft}
-                onChange={(e) => setServerDraft(e.target.value)}
+                onChange={(e) => {
+                  setServerDraft(e.target.value)
+                  if (serverError) setServerError(null)
+                }}
               />
               <button
                 id="server-url-apply-btn"
@@ -221,6 +277,11 @@ export function AuthView({
               >
                 Apply
               </button>
+              {serverError && (
+                <div id="server-url-error" className="field-error server-url-error" role="alert">
+                  {serverError}
+                </div>
+              )}
             </form>
           )}
         </div>

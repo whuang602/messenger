@@ -74,7 +74,7 @@ export interface ValidationStats {
   avg_postgres_read_ms: number
   avg_custom_db_read_ms: number
   custom_db_file_bytes: number | null
-  mirror_mode?: string
+  mirror_mode?: 'sync' | 'async' | 'write_only' | 'disabled'
   custom_db_queue_depth?: number
   recent_discrepancies: DiscrepancyEvent[]
 }

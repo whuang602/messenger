@@ -1,5 +1,35 @@
 import type { Conversation, UiMessage, User } from './types'
 
+/** sessionStorage key for the DB-parity admin token, stored as `{ origin, token }` JSON. */
+export const ADMIN_TOKEN_STORAGE_KEY = 'messenger.admin_token'
+
+/** Reads from Web Storage, returning `null` when storage is unavailable or throws (privacy modes, sandboxed frames). */
+export function safeStorageGet(storage: Storage, key: string): string | null {
+  try {
+    return storage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+/** Writes to Web Storage, ignoring quota-exceeded / restricted-storage errors. */
+export function safeStorageSet(storage: Storage, key: string, value: string): void {
+  try {
+    storage.setItem(key, value)
+  } catch {
+    // Storage full or unavailable; state stays in memory only.
+  }
+}
+
+/** Removes a Web Storage key, ignoring restricted-storage errors. */
+export function safeStorageRemove(storage: Storage, key: string): void {
+  try {
+    storage.removeItem(key)
+  } catch {
+    // Storage unavailable; nothing to remove.
+  }
+}
+
 const AVATAR_PALETTE = [
   { bg: 'hsl(166, 36%, 90%)', fg: 'hsl(168, 72%, 22%)' },
   { bg: 'hsl(204, 42%, 91%)', fg: 'hsl(206, 68%, 26%)' },
@@ -115,8 +145,43 @@ export function mergeMessages(existing: UiMessage[], incoming: UiMessage[]): UiM
     const bPending = b.seq <= 0
     if (aPending !== bPending) return aPending ? 1 : -1
     if (a.seq !== b.seq) return a.seq - b.seq
-    return a.created_at.localeCompare(b.created_at)
+    return timestampOf(a.created_at) - timestampOf(b.created_at)
   })
+}
+
+function timestampOf(iso: string): number {
+  const ms = Date.parse(iso)
+  return Number.isNaN(ms) ? 0 : ms
+}
+
+/** Returns the lowest and highest server-assigned seq in a list (ignoring optimistic `seq <= 0` entries). */
+export function persistedSeqBounds(
+  messages: readonly UiMessage[],
+): { oldest: number; newest: number } | null {
+  let oldest = Number.POSITIVE_INFINITY
+  let newest = 0
+  for (const m of messages) {
+    if (m.seq <= 0) continue
+    if (m.seq < oldest) oldest = m.seq
+    if (m.seq > newest) newest = m.seq
+  }
+  return newest > 0 ? { oldest, newest } : null
+}
+
+/**
+ * Whether older history may exist before the oldest loaded message.
+ * `floorSeq` is the lowest seq the server has confirmed has nothing older before it
+ * (from a `before_seq` page that returned `has_more: false`).
+ */
+export function hasOlderMessages(
+  messages: readonly UiMessage[],
+  floorSeq: number | undefined,
+): boolean {
+  const bounds = persistedSeqBounds(messages)
+  if (!bounds) return false
+  if (bounds.oldest <= 1) return false
+  if (floorSeq !== undefined && bounds.oldest <= floorSeq) return false
+  return true
 }
 
 export function generateClientMsgId(): string {

@@ -11,6 +11,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
+    "test": "node --test --experimental-strip-types 'src/**/*.test.ts'",
     "verify:deps": "npm audit --audit-level=low && npm audit signatures"
   },
   "dependencies": {

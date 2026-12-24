@@ -42,6 +42,7 @@ export function Sidebar({
   const [search, setSearch] = useState('')
   const [startingPeerId, setStartingPeerId] = useState<string | null>(null)
   const [loggingOut, setLoggingOut] = useState(false)
+  const [directoryError, setDirectoryError] = useState<string | null>(null)
 
   const otherUsers = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -54,8 +55,8 @@ export function Sidebar({
     return [...conversations].sort((a, b) => {
       const aMsgs = messagesByConv[a.id]
       const bMsgs = messagesByConv[b.id]
-      const aTs = aMsgs?.length ? aMsgs[aMsgs.length - 1].created_at : a.created_at
-      const bTs = bMsgs?.length ? bMsgs[bMsgs.length - 1].created_at : b.created_at
+      const aTs = aMsgs?.at(-1)?.created_at ?? a.created_at
+      const bTs = bMsgs?.at(-1)?.created_at ?? b.created_at
       return bTs.localeCompare(aTs)
     })
   }, [conversations, messagesByConv])
@@ -80,10 +81,17 @@ export function Sidebar({
 
   async function handlePickUser(peer: User) {
     setStartingPeerId(peer.id)
+    setDirectoryError(null)
     try {
       await onStartDirectChat(peer)
       setShowDirectory(false)
       setSearch('')
+    } catch (err) {
+      setDirectoryError(
+        err instanceof Error && err.message
+          ? err.message
+          : `Could not open a chat with @${peer.username}.`,
+      )
     } finally {
       setStartingPeerId(null)
     }
@@ -111,8 +119,8 @@ export function Sidebar({
           </div>
           <div className="sidebar-me-info">
             <div className="sidebar-me-name">@{me.username}</div>
-            <div className="sidebar-me-conn">
-              <span className={`status-dot ${statusClass}`} />
+            <div className="sidebar-me-conn" role="status">
+              <span className={`status-dot ${statusClass}`} aria-hidden="true" />
               <span>{statusLabel}</span>
             </div>
           </div>
@@ -124,8 +132,11 @@ export function Sidebar({
             type="button"
             className="btn btn-primary"
             style={{ padding: '7px 11px', fontSize: '13px' }}
+            aria-expanded={showDirectory}
+            aria-controls="directory-panel"
             onClick={() => {
               const next = !showDirectory
+              setDirectoryError(null)
               setShowDirectory(next)
               if (next) void onRefreshDirectory()
             }}
@@ -136,7 +147,7 @@ export function Sidebar({
       </header>
 
       {showDirectory && (
-        <section className="directory-panel" aria-label="Start a direct chat">
+        <section id="directory-panel" className="directory-panel" aria-label="Start a direct chat">
           <div className="directory-head">
             <span>People ({otherUsers.length})</span>
             <button
@@ -153,11 +164,17 @@ export function Sidebar({
             id="directory-search-input"
             className="input"
             type="search"
+            aria-label="Filter users by username"
             placeholder="Filter by username…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             autoFocus
           />
+          {directoryError && (
+            <div className="alert alert-error" role="alert">
+              {directoryError}
+            </div>
+          )}
           <div className="directory-list">
             {otherUsers.length === 0 ? (
               <div
@@ -200,7 +217,7 @@ export function Sidebar({
         </section>
       )}
 
-      <div className="conv-section-label">Direct Messages</div>
+      <h2 className="conv-section-label">Direct Messages</h2>
 
       <nav className="conv-list" aria-label="Direct message threads">
         {sortedConversations.length === 0 ? (
@@ -237,6 +254,7 @@ export function Sidebar({
                 key={conv.id}
                 type="button"
                 className={`conv-item ${active ? 'active' : ''}`}
+                aria-current={active ? 'true' : undefined}
                 onClick={() => onSelectConversation(conv.id)}
               >
                 <span
@@ -255,7 +273,12 @@ export function Sidebar({
                   </span>
                   <span className="conv-bottom">
                     <span className="conv-preview">{preview}</span>
-                    {unread > 0 && <span className="unread-badge">{unread}</span>}
+                    {unread > 0 && (
+                      <span className="unread-badge">
+                        {unread}
+                        <span className="sr-only"> unread</span>
+                      </span>
+                    )}
                   </span>
                 </span>
               </button>
