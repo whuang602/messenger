@@ -1775,3 +1775,159 @@ async fn restart_reopens_postgres_and_custom_db_and_audit_stays_in_sync() {
     restarted.abort();
     reopened.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Single-service static hosting & ephemeral Cloud Run startup backfill
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn static_frontend_serving_and_api_404_guard() {
+    let server = TestServer::start().await;
+    let static_dir = tempfile::tempdir().expect("tempdir for static assets");
+    std::fs::write(
+        static_dir.path().join("index.html"),
+        "<!doctype html><html><body><div id=\"root\">SPA</div></body></html>",
+    )
+    .unwrap();
+    std::fs::write(
+        static_dir.path().join("app.js"),
+        "console.log('messenger');",
+    )
+    .unwrap();
+
+    let state = AppState::with_admin_token(server.store.clone(), Some(ADMIN_TOKEN.into()));
+    let app = messenger_server::routes::build_router_with_options(
+        state,
+        None,
+        Some(static_dir.path()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Root serves index.html with security headers.
+    let root = server.client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(root.status(), StatusCode::OK);
+    assert_eq!(
+        root.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        root.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("strict-origin")
+    );
+    assert_eq!(
+        root.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert!(root.text().await.unwrap().contains("SPA"));
+
+    // Static asset is served directly.
+    let asset = server
+        .client
+        .get(format!("{base}/app.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset.status(), StatusCode::OK);
+    assert!(asset.text().await.unwrap().contains("messenger"));
+
+    // Client-side SPA route falls back to index.html.
+    let spa = server
+        .client
+        .get(format!("{base}/chat/some-thread"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa.status(), StatusCode::OK);
+    assert!(spa.text().await.unwrap().contains("SPA"));
+
+    // Unknown /api/* route MUST return 404 JSON, never index.html.
+    let missing_api = server
+        .client
+        .get(format!("{base}/api/v1/does-not-exist"))
+        .send()
+        .await
+        .unwrap();
+    assert_error(missing_api, StatusCode::NOT_FOUND, "not_found").await;
+
+    // Known health endpoint still responds JSON 200.
+    let health = server
+        .client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn startup_backfill_rebuilds_empty_custom_db_from_postgres() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+
+    let mut bob_ws = server.connect_ws(&bob.token).await;
+    let live = server
+        .send_message(
+            &alice.token,
+            json!({ "recipient_id": bob.user.id, "body": "delivered before restart" }),
+        )
+        .await;
+    assert!(matches!(
+        next_ws_frame(&mut bob_ws).await,
+        ServerWsMessage::Message { .. }
+    ));
+    let _ = bob_ws.close(None).await;
+    drop(bob_ws);
+    wait_until_offline(&server, 0).await;
+
+    server
+        .send_message(
+            &alice.token,
+            json!({ "conversation_id": live.conversation_id, "body": "pending offline" }),
+        )
+        .await;
+
+    // Simulate an ephemeral container restart: same Postgres DB, brand-new empty db-engine file.
+    server.server_task.abort();
+    server.store.shutdown().await;
+    server.store.postgres().pool().close().await;
+
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let fresh_custom_db = fresh_dir.path().join("ephemeral_custom.db");
+    let reopened = open_store(&server.db_url, &fresh_custom_db).await;
+
+    let summary = reopened
+        .backfill_custom_db_if_empty()
+        .await
+        .expect("backfill into empty custom db");
+    assert!(!summary.skipped);
+    assert_eq!(summary.users, 2);
+    assert_eq!(summary.sessions, 2);
+    assert_eq!(summary.conversations, 1);
+    assert_eq!(summary.messages, 2);
+
+    // Calling backfill again when non-empty must be a no-op.
+    let second = reopened
+        .backfill_custom_db_if_empty()
+        .await
+        .expect("second backfill call");
+    assert!(second.skipped);
+
+    // Full 1-to-1 audit must now be 100% in sync, including delivered vs undelivered indexes.
+    let audit = reopened.run_full_audit().await.unwrap();
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+    assert_eq!(audit.users_checked, 2);
+    assert_eq!(audit.sessions_checked, 2);
+    assert_eq!(audit.conversations_checked, 1);
+    assert_eq!(audit.messages_checked, 2);
+
+    reopened.shutdown().await;
+}
+

@@ -60,13 +60,18 @@ All configuration is read from environment variables. Invalid values fail fast a
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://messenger:messenger_dev_password@localhost:5432/messenger` | PostgreSQL connection string (the source of truth). Migrations are applied on startup. |
 | `CUSTOM_DB_PATH` | `./messenger_custom.db` | File used by the mirrored `db-engine` store. Created with `0600` permissions (Unix) and exclusively locked; only one server process may use a given path. |
-| `MESSENGER_BIND_ADDR` | `0.0.0.0:8080` | Socket address for the HTTP + WebSocket listener. |
+| `MESSENGER_BIND_ADDR` | `0.0.0.0:8080` | Socket address for the HTTP + WebSocket listener. Takes precedence over `PORT`. |
+| `PORT` | `8080` | Cloud Run-compatible listen port (`0.0.0.0:$PORT`) used when `MESSENGER_BIND_ADDR` is unset. |
+| `STATIC_DIR` | *(unset)* | Optional path to a built web frontend (e.g. `./web/dist` or `/app/static`). When set, serves the SPA and API from one origin while keeping unknown `/api/*` routes returning JSON `404`. |
+| `MIRROR_BACKFILL_ON_START` | `true` | When `true` and `db-engine` starts empty (e.g. ephemeral Cloud Run container), replays existing PostgreSQL rows into `db-engine` before serving traffic. |
 | `ADMIN_TOKEN` | *(unset)* | Bearer token required by `/api/v1/storage/*`. **When unset (or blank) those endpoints are disabled and return `503`.** Surrounding whitespace is trimmed. |
 | `ALLOWED_ORIGINS` | *(unset)* | Comma-separated CORS origin allowlist (e.g. `https://chat.example.com,http://localhost:5173`). When unset, any origin is allowed (local development only — set this in production). Only `GET`, `POST`, `OPTIONS` and the `Authorization`/`Content-Type` headers are permitted. |
 | `MIRROR_MODE` | `sync` | How PostgreSQL traffic is mirrored into `db-engine`: `sync` (writes wait for the mirror write, reads are verified), `async` (writes are queued without waiting, reads verified), `write_only` (writes mirrored, reads not verified), `disabled` (`db-engine` never touched; the audit endpoint returns `400`). |
 | `PG_MAX_CONNECTIONS` | `16` | Maximum PostgreSQL pool size (must be `>= 1`). |
 | `MAX_DISCREPANCY_LOG` | `200` | Maximum number of recent discrepancy events kept in memory for `/api/v1/storage/validation`. |
 | `TEST_DATABASE_URL` | *(unset)* | **Tests only.** Preferred over `DATABASE_URL` by `integration_tests`. The role needs the `CREATEDB` privilege (or superuser). |
+
+See [`docs/cloud-run.md`](docs/cloud-run.md) for deploying the bundled single-service, single-instance container to Google Cloud Run with Direct IAP.
 
 ## REST API
 

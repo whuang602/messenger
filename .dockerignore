@@ -1,0 +1,12 @@
+.git
+.gitignore
+/target
+*.db
+.env
+.env.*
+docker-compose.yml
+docs
+tests
+web/node_modules
+web/dist
+web/src/*.test.ts
