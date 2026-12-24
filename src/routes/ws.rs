@@ -1,0 +1,374 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, MissedTickBehavior};
+use uuid::Uuid;
+
+use crate::error::AppError;
+use crate::hub::{ConnId, ConnectionHub};
+use crate::models::{ClientWsMessage, ServerWsMessage, User, utc_now_micros};
+use crate::routes::{AppState, SendMessageInput, extract_bearer_token};
+
+const MAX_WS_MESSAGE_BYTES: usize = 32 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 32 * 1024;
+const INBOUND_SEND_QUEUE_CAPACITY: usize = 32;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Deserialize)]
+pub struct WsQuery {
+    pub token: Option<String>,
+}
+
+struct UnregisterGuard {
+    hub: ConnectionHub,
+    user_id: Uuid,
+    conn_id: ConnId,
+}
+
+impl Drop for UnregisterGuard {
+    fn drop(&mut self) {
+        self.hub.unregister(self.user_id, self.conn_id);
+    }
+}
+
+struct PendingSend {
+    client_msg_id: Option<String>,
+    input: SendMessageInput,
+}
+
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Query(query): Query<WsQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, AppError> {
+    let token = query
+        .token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .or_else(|| extract_bearer_token(&headers))
+        .ok_or_else(|| AppError::Unauthorized("missing auth token".into()))?;
+
+    let user = state.authenticate_token(&token).await?;
+
+    Ok(ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, user, token)))
+}
+
+async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_token: String) {
+    let user_id = user.id;
+    let (conn_id, mut rx, hub_shutdown_rx) =
+        state.hub.register_with_session(user_id, session_token);
+    let _unregister_guard = UnregisterGuard {
+        hub: state.hub.clone(),
+        user_id,
+        conn_id,
+    };
+
+    tracing::info!(user_id = %user_id, username = %user.username, conn_id, "websocket connected");
+
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+
+    // 1. Send initial Connected frame.
+    if send_frame(&mut ws_sender, &ServerWsMessage::Connected { user: user.clone() })
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    // 2. Deliver any pending undelivered messages stored while the user was offline.
+    // Only mark delivered AFTER the frame has been successfully written to the socket.
+    let mut already_delivered = HashSet::<Uuid>::new();
+    match state.store.list_undelivered_messages(user_id).await {
+        Ok(pending) => {
+            for msg in pending {
+                if send_frame(&mut ws_sender, &ServerWsMessage::Message { message: msg.clone() })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                already_delivered.insert(msg.id);
+
+                let delivered_at = utc_now_micros();
+                match state
+                    .store
+                    .mark_message_delivered(msg.id, delivered_at)
+                    .await
+                {
+                    Ok(Some(update)) => {
+                        if update.newly_delivered
+                            && let Some(ts) = update.message.delivered_at
+                        {
+                            state.hub.send_to_user(
+                                update.message.sender_id,
+                                ServerWsMessage::Delivered {
+                                    message_id: update.message.id,
+                                    conversation_id: update.message.conversation_id,
+                                    delivered_at: ts,
+                                },
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::error!(
+                            user_id = %user_id,
+                            message_id = %msg.id,
+                            error = %err,
+                            "failed to persist delivered_at after offline catch-up send"
+                        );
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            tracing::error!(user_id = %user_id, error = %err, "failed to load undelivered messages");
+        }
+    }
+
+    let start = Instant::now();
+    let last_seen_ms = Arc::new(AtomicU64::new(0));
+    let (local_shutdown_tx, local_shutdown_rx) = watch::channel(false);
+
+    // 3. Sequential per-connection send worker so disconnecting mid-send never aborts
+    // an in-flight Postgres + db-engine write, while keeping message ordering intact
+    // and keeping the reader responsive to Ping/Pong/Close frames.
+    let (send_tx, mut send_rx) = mpsc::channel::<PendingSend>(INBOUND_SEND_QUEUE_CAPACITY);
+    let worker_state = state.clone();
+    tokio::spawn(async move {
+        while let Some(pending) = send_rx.recv().await {
+            let client_msg_id = pending.client_msg_id;
+            match worker_state.send_direct_message(user_id, pending.input).await {
+                Ok(message) => {
+                    worker_state.hub.send_to_conn(
+                        user_id,
+                        conn_id,
+                        ServerWsMessage::MessageAck {
+                            client_msg_id,
+                            message,
+                        },
+                    );
+                }
+                Err(err) => {
+                    if let AppError::Internal(ref detail) = err {
+                        tracing::error!(
+                            user_id = %user_id,
+                            conn_id,
+                            detail = %detail,
+                            "websocket send_message internal error"
+                        );
+                    }
+                    worker_state.hub.send_to_conn(
+                        user_id,
+                        conn_id,
+                        ServerWsMessage::Error {
+                            client_msg_id,
+                            code: err.code().to_string(),
+                            message: err.client_message(),
+                        },
+                    );
+                }
+            }
+        }
+    });
+
+    // 4. Dedicated outbound writer task forwarding hub messages and sending heartbeats.
+    let mut writer_local_shutdown = local_shutdown_rx.clone();
+    let mut writer_hub_shutdown = hub_shutdown_rx.clone();
+    let writer_last_seen = Arc::clone(&last_seen_ms);
+    let writer_shutdown_tx = local_shutdown_tx.clone();
+    let writer_task = tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        heartbeat.tick().await; // consume immediate first tick
+        let mut cleared_dedup = false;
+
+        loop {
+            tokio::select! {
+                maybe_frame = rx.recv() => {
+                    match maybe_frame {
+                        Some(frame) => {
+                            if let ServerWsMessage::Message { ref message } = frame
+                                && already_delivered.remove(&message.id)
+                            {
+                                continue;
+                            }
+                            if send_frame(&mut ws_sender, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if !cleared_dedup {
+                        already_delivered.clear();
+                        cleared_dedup = true;
+                    }
+                    let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let last_ms = writer_last_seen.load(Ordering::Relaxed);
+                    if elapsed_ms.saturating_sub(last_ms) > u64::try_from(HEARTBEAT_TIMEOUT.as_millis()).unwrap_or(u64::MAX) {
+                        tracing::warn!(user_id = %user_id, conn_id, "websocket heartbeat timeout");
+                        break;
+                    }
+                    if ws_sender.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = wait_shutdown(&mut writer_local_shutdown) => {
+                    // Drain any already-queued frames (e.g. acks/errors) before closing.
+                    while let Ok(frame) = rx.try_recv() {
+                        if let ServerWsMessage::Message { ref message } = frame
+                            && already_delivered.remove(&message.id)
+                        {
+                            continue;
+                        }
+                        if send_frame(&mut ws_sender, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                _ = wait_shutdown(&mut writer_hub_shutdown) => {
+                    break;
+                }
+            }
+        }
+
+        let _ = ws_sender.send(WsMessage::Close(None)).await;
+        let _ = ws_sender.close().await;
+        let _ = writer_shutdown_tx.send(true);
+    });
+
+    // 5. Inbound reader loop handling client frames (send_message, ping, pong, close).
+    let reader_state = state.clone();
+    let mut reader_local_shutdown = local_shutdown_rx;
+    let mut reader_hub_shutdown = hub_shutdown_rx;
+    let reader_last_seen = Arc::clone(&last_seen_ms);
+    let reader_shutdown_tx = local_shutdown_tx;
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let next_msg = tokio::select! {
+                msg = ws_receiver.next() => match msg {
+                    Some(m) => m,
+                    None => break,
+                },
+                _ = wait_shutdown(&mut reader_local_shutdown) => break,
+                _ = wait_shutdown(&mut reader_hub_shutdown) => break,
+            };
+
+            let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            reader_last_seen.store(elapsed_ms, Ordering::Relaxed);
+
+            match next_msg {
+                Ok(WsMessage::Text(text)) => {
+                    let parsed = serde_json::from_str::<ClientWsMessage>(&text);
+                    match parsed {
+                        Ok(ClientWsMessage::Ping) => {
+                            reader_state
+                                .hub
+                                .send_to_conn(user_id, conn_id, ServerWsMessage::Pong);
+                        }
+                        Ok(ClientWsMessage::SendMessage {
+                            client_msg_id,
+                            recipient_id,
+                            conversation_id,
+                            body,
+                            content_type,
+                        }) => {
+                            let input = SendMessageInput {
+                                recipient_id,
+                                conversation_id,
+                                body,
+                                content_type,
+                                client_msg_id: client_msg_id.clone(),
+                            };
+                            if let Err(err) = send_tx.try_send(PendingSend {
+                                client_msg_id: client_msg_id.clone(),
+                                input,
+                            }) {
+                                let (code, message) = match err {
+                                    mpsc::error::TrySendError::Full(_) => {
+                                        ("rate_limited", "too many pending messages")
+                                    }
+                                    mpsc::error::TrySendError::Closed(_) => {
+                                        ("connection_closing", "connection is closing")
+                                    }
+                                };
+                                reader_state.hub.send_to_conn(
+                                    user_id,
+                                    conn_id,
+                                    ServerWsMessage::Error {
+                                        client_msg_id,
+                                        code: code.into(),
+                                        message: message.into(),
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            reader_state.hub.send_to_conn(
+                                user_id,
+                                conn_id,
+                                ServerWsMessage::Error {
+                                    client_msg_id: None,
+                                    code: "invalid_frame".into(),
+                                    message: format!("invalid JSON frame: {err}"),
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok(WsMessage::Ping(_)) | Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => {}
+                Ok(WsMessage::Close(_)) | Err(_) => break,
+            }
+        }
+
+        drop(send_tx);
+        let _ = reader_shutdown_tx.send(true);
+    });
+
+    let _ = tokio::join!(reader_task, writer_task);
+    tracing::info!(user_id = %user_id, conn_id, "websocket disconnected");
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn send_frame(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,
+    frame: &ServerWsMessage,
+) -> Result<(), ()> {
+    let json = serde_json::to_string(frame).map_err(|err| {
+        tracing::error!(error = %err, "failed to serialize websocket frame");
+    })?;
+    sender
+        .send(WsMessage::Text(json.into()))
+        .await
+        .map_err(|err| {
+            tracing::debug!(error = %err, "failed to write websocket frame");
+        })
+}

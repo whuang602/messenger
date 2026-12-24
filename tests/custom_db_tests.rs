@@ -1,0 +1,580 @@
+use tempfile::tempdir;
+use uuid::Uuid;
+
+use messenger_server::hub::{ConnectionHub, HUB_CHANNEL_CAPACITY};
+use messenger_server::models::{
+    Conversation, ConversationKind, Message, ServerWsMessage, Session, User,
+    direct_conversation_key, normalize_username, utc_now_micros,
+};
+use messenger_server::storage::StorageError;
+use messenger_server::storage::custom_db::CustomDbStore;
+
+#[tokio::test]
+async fn custom_db_roundtrip_and_persistence() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("custom.db");
+
+    let alice = User {
+        id: Uuid::new_v4(),
+        username: "alice".into(),
+        created_at: utc_now_micros(),
+    };
+    let bob = User {
+        id: Uuid::new_v4(),
+        username: "bob".into(),
+        created_at: utc_now_micros(),
+    };
+
+    let session = Session {
+        token: Uuid::new_v4().to_string(),
+        user_id: alice.id,
+        created_at: utc_now_micros(),
+    };
+
+    let mut members = vec![alice.id, bob.id];
+    members.sort();
+    let conv = Conversation {
+        id: Uuid::new_v4(),
+        kind: ConversationKind::Direct,
+        direct_key: Some(direct_conversation_key(alice.id, bob.id)),
+        members,
+        last_seq: 0,
+        created_at: utc_now_micros(),
+    };
+
+    let msg1 = Message {
+        id: Uuid::new_v4(),
+        conversation_id: conv.id,
+        seq: 1,
+        sender_id: alice.id,
+        recipient_id: Some(bob.id),
+        content_type: "text/plain".into(),
+        body: "Hello Bob!".into(),
+        created_at: utc_now_micros(),
+        delivered_at: None,
+    };
+    let msg2 = Message {
+        id: Uuid::new_v4(),
+        conversation_id: conv.id,
+        seq: 2,
+        sender_id: alice.id,
+        recipient_id: Some(bob.id),
+        content_type: "text/plain".into(),
+        body: "Second message".into(),
+        created_at: utc_now_micros(),
+        delivered_at: None,
+    };
+
+    {
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+        store.put_user(alice.clone()).await.unwrap();
+        store.put_user(bob.clone()).await.unwrap();
+        store.put_session(session.clone()).await.unwrap();
+        store.put_conversation(conv.clone()).await.unwrap();
+        store.put_message(msg1.clone()).await.unwrap();
+        store.put_message(msg2.clone()).await.unwrap();
+
+        assert_eq!(
+            store.get_user_by_id(alice.id).await.unwrap(),
+            Some(alice.clone())
+        );
+        assert_eq!(
+            store.get_user_by_username("bob".into()).await.unwrap(),
+            Some(bob.clone())
+        );
+        assert_eq!(store.list_users().await.unwrap().len(), 2);
+
+        assert_eq!(
+            store.get_session(session.token.clone()).await.unwrap(),
+            Some(session.clone())
+        );
+
+        let undelivered = store.list_undelivered_messages(bob.id).await.unwrap();
+        assert_eq!(undelivered, vec![msg1.clone(), msg2.clone()]);
+
+        // Mark msg1 delivered and verify undelivered queue updates.
+        let delivered_at = utc_now_micros();
+        let updated = store
+            .mark_message_delivered(msg1.id, delivered_at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.delivered_at, Some(delivered_at));
+        assert_eq!(
+            store.list_undelivered_messages(bob.id).await.unwrap(),
+            vec![msg2.clone()]
+        );
+
+        // Delete session (exercises db-engine delete tombstones).
+        store.delete_session(session.token.clone()).await.unwrap();
+        assert_eq!(
+            store.get_session(session.token.clone()).await.unwrap(),
+            None
+        );
+        assert!(store.list_sessions().await.unwrap().is_empty());
+    }
+
+    // Re-open the exact same db-engine file from disk and verify everything persisted.
+    let reopened = CustomDbStore::open(&db_path).expect("reopen custom db");
+    assert_eq!(
+        reopened.get_user_by_id(alice.id).await.unwrap(),
+        Some(alice)
+    );
+    assert_eq!(reopened.get_session(session.token).await.unwrap(), None);
+
+    let history = reopened.list_messages(conv.id, 0, 10).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].seq, 1);
+    assert!(history[0].delivered_at.is_some());
+    assert_eq!(history[1].seq, 2);
+    assert!(history[1].delivered_at.is_none());
+
+    let paged = reopened.list_messages(conv.id, 1, 10).await.unwrap();
+    assert_eq!(paged.len(), 1);
+    assert_eq!(paged[0].id, msg2.id);
+}
+
+#[test]
+fn username_and_direct_key_helpers() {
+    assert_eq!(normalize_username("  Alice_01 ").unwrap(), "alice_01");
+    assert!(normalize_username("a").is_err());
+    assert!(normalize_username("bad name!").is_err());
+
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    assert_eq!(direct_conversation_key(a, b), direct_conversation_key(b, a));
+}
+
+#[test]
+fn connection_hub_tracks_multiple_sessions_and_cleans_stale() {
+    let hub = ConnectionHub::new();
+    let user_id = Uuid::new_v4();
+
+    let (c1, mut rx1) = hub.register(user_id);
+    let (c2, rx2) = hub.register(user_id);
+    assert!(hub.is_online(user_id));
+    assert_eq!(hub.online_user_count(), 1);
+
+    // Drop rx2 to simulate a disconnected socket; hub should deliver to c1 and prune c2.
+    drop(rx2);
+    let sent = hub.send_to_user(user_id, ServerWsMessage::Pong);
+    assert_eq!(sent, 1);
+    assert!(matches!(rx1.try_recv(), Ok(ServerWsMessage::Pong)));
+
+    hub.unregister(user_id, c1);
+    hub.unregister(user_id, c2);
+    assert!(!hub.is_online(user_id));
+    assert_eq!(hub.online_user_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn make_user(name: &str) -> User {
+    User {
+        id: Uuid::new_v4(),
+        username: name.into(),
+        created_at: utc_now_micros(),
+    }
+}
+
+fn make_conversation(a: Uuid, b: Uuid) -> Conversation {
+    let mut members = vec![a, b];
+    members.sort();
+    Conversation {
+        id: Uuid::new_v4(),
+        kind: ConversationKind::Direct,
+        direct_key: Some(direct_conversation_key(a, b)),
+        members,
+        last_seq: 0,
+        created_at: utc_now_micros(),
+    }
+}
+
+fn make_message(conv: &Conversation, sender: Uuid, recipient: Uuid, seq: i64) -> Message {
+    Message {
+        id: Uuid::new_v4(),
+        conversation_id: conv.id,
+        seq,
+        sender_id: sender,
+        recipient_id: Some(recipient),
+        content_type: "text/plain".into(),
+        body: format!("message #{seq}"),
+        created_at: utc_now_micros(),
+        delivered_at: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File lock & permissions
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn second_open_on_same_path_fails_fast_until_shutdown() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("locked.db");
+
+    let first = CustomDbStore::open(&db_path).expect("first open");
+
+    let started = std::time::Instant::now();
+    let second = CustomDbStore::open(&db_path);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "lock contention must fail fast, not block"
+    );
+    let err = second.expect_err("second open must fail while locked");
+    assert!(
+        err.to_string().contains("locked"),
+        "unexpected lock error: {err}"
+    );
+
+    // Data written by the first handle is unaffected by the failed open.
+    let alice = make_user("alice");
+    first.put_user(alice.clone()).await.unwrap();
+
+    first.shutdown().await;
+    // Shutdown is idempotent.
+    first.shutdown().await;
+
+    // Operations after shutdown fail cleanly rather than hanging or panicking.
+    assert!(first.get_user_by_id(alice.id).await.is_err());
+
+    let reopened = CustomDbStore::open(&db_path).expect("open after shutdown releases lock");
+    assert_eq!(
+        reopened.get_user_by_id(alice.id).await.unwrap(),
+        Some(alice)
+    );
+}
+
+#[tokio::test]
+async fn lock_is_released_when_last_handle_is_dropped() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("dropped.db");
+
+    {
+        let store = CustomDbStore::open(&db_path).expect("first open");
+        let clone = store.clone();
+        store.put_user(make_user("alice")).await.unwrap();
+        drop(store);
+        // A remaining clone keeps the lock held.
+        assert!(CustomDbStore::open(&db_path).is_err());
+        drop(clone);
+    }
+
+    let reopened = CustomDbStore::open(&db_path).expect("open after drop releases lock");
+    assert_eq!(reopened.list_users().await.unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_db_file_is_created_with_owner_only_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("perms.db");
+    let store = CustomDbStore::open(&db_path).expect("open");
+    store.put_user(make_user("alice")).await.unwrap();
+
+    let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "custom db file must be 0600, got {mode:o}");
+    store.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Write semantics
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn put_conversation_never_regresses_last_seq() {
+    let dir = tempdir().expect("tempdir");
+    let store = CustomDbStore::open(dir.path().join("seq.db")).expect("open");
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    store.put_user(alice.clone()).await.unwrap();
+    store.put_user(bob.clone()).await.unwrap();
+
+    let conv = make_conversation(alice.id, bob.id);
+    store.put_conversation(conv.clone()).await.unwrap();
+
+    for seq in 1..=3 {
+        store
+            .put_message(make_message(&conv, alice.id, bob.id, seq))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .get_conversation(conv.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        3
+    );
+
+    // A stale snapshot (last_seq = 0) must not roll the counter back.
+    store.put_conversation(conv.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .get_conversation(conv.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        3
+    );
+
+    // A stale-but-nonzero snapshot is also ignored for last_seq...
+    let mut stale = conv.clone();
+    stale.last_seq = 1;
+    store.put_conversation(stale).await.unwrap();
+    assert_eq!(
+        store
+            .get_conversation(conv.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        3
+    );
+
+    // ...while a newer one advances it.
+    let mut newer = conv.clone();
+    newer.last_seq = 7;
+    store.put_conversation(newer).await.unwrap();
+    assert_eq!(
+        store
+            .get_conversation(conv.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        7
+    );
+
+    // Existing history is still intact and readable.
+    assert_eq!(store.list_messages(conv.id, 0, 10).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn mark_delivered_reports_not_found_and_put_message_preserves_delivered_at() {
+    let dir = tempdir().expect("tempdir");
+    let store = CustomDbStore::open(dir.path().join("delivered.db")).expect("open");
+
+    // Missing message -> NotFound (so mirrored callers record drift).
+    let missing = store
+        .mark_message_delivered(Uuid::new_v4(), utc_now_micros())
+        .await;
+    assert!(
+        matches!(missing, Err(StorageError::NotFound(_))),
+        "expected NotFound, got {missing:?}"
+    );
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    store.put_user(alice.clone()).await.unwrap();
+    store.put_user(bob.clone()).await.unwrap();
+    let conv = make_conversation(alice.id, bob.id);
+    store.put_conversation(conv.clone()).await.unwrap();
+
+    let msg = make_message(&conv, alice.id, bob.id, 1);
+    store.put_message(msg.clone()).await.unwrap();
+
+    let first_ts = utc_now_micros();
+    let updated = store
+        .mark_message_delivered(msg.id, first_ts)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.delivered_at, Some(first_ts));
+    assert!(
+        store
+            .list_undelivered_messages(bob.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Re-putting the original (undelivered) snapshot must not erase delivered_at
+    // nor resurrect the message in the undelivered queue.
+    store.put_message(msg.clone()).await.unwrap();
+    let stored = store.get_message(msg.id).await.unwrap().unwrap();
+    assert_eq!(stored.delivered_at, Some(first_ts));
+    assert!(
+        store
+            .list_undelivered_messages(bob.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A repeated mark keeps the first timestamp (idempotent).
+    let later = first_ts + chrono::Duration::seconds(60);
+    let again = store
+        .mark_message_delivered(msg.id, later)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.delivered_at, Some(first_ts));
+}
+
+#[tokio::test]
+async fn list_messages_before_paginates_newest_page_in_ascending_order() {
+    let dir = tempdir().expect("tempdir");
+    let store = CustomDbStore::open(dir.path().join("before.db")).expect("open");
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    store.put_user(alice.clone()).await.unwrap();
+    store.put_user(bob.clone()).await.unwrap();
+    let conv = make_conversation(alice.id, bob.id);
+    store.put_conversation(conv.clone()).await.unwrap();
+    for seq in 1..=5 {
+        store
+            .put_message(make_message(&conv, alice.id, bob.id, seq))
+            .await
+            .unwrap();
+    }
+
+    let seqs = |msgs: &[Message]| msgs.iter().map(|m| m.seq).collect::<Vec<_>>();
+
+    // Newest `limit` messages strictly below the cursor, ordered seq ASC.
+    let page1 = store.list_messages_before(conv.id, 6, 2).await.unwrap();
+    assert_eq!(seqs(&page1), vec![4, 5]);
+
+    let page2 = store.list_messages_before(conv.id, 4, 2).await.unwrap();
+    assert_eq!(seqs(&page2), vec![2, 3]);
+
+    let page3 = store.list_messages_before(conv.id, 2, 2).await.unwrap();
+    assert_eq!(seqs(&page3), vec![1]);
+
+    assert!(
+        store
+            .list_messages_before(conv.id, 1, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        seqs(&store.list_messages_before(conv.id, 100, 10).await.unwrap()),
+        vec![1, 2, 3, 4, 5]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ConnectionHub
+// ---------------------------------------------------------------------------
+
+#[test]
+fn send_to_conn_targets_only_the_requested_connection() {
+    let hub = ConnectionHub::new();
+    let user_id = Uuid::new_v4();
+
+    let (tab_a, mut rx_a) = hub.register(user_id);
+    let (tab_b, mut rx_b) = hub.register(user_id);
+
+    assert!(hub.send_to_conn(user_id, tab_a, ServerWsMessage::Pong));
+    assert!(matches!(rx_a.try_recv(), Ok(ServerWsMessage::Pong)));
+    assert!(
+        rx_b.try_recv().is_err(),
+        "tab B must not receive tab A's frame"
+    );
+
+    // Unknown connection / unknown user -> false, nothing delivered.
+    assert!(!hub.send_to_conn(user_id, tab_b + 1000, ServerWsMessage::Pong));
+    assert!(!hub.send_to_conn(Uuid::new_v4(), tab_a, ServerWsMessage::Pong));
+
+    // Broadcast still reaches both tabs.
+    assert_eq!(hub.send_to_user(user_id, ServerWsMessage::Pong), 2);
+    assert!(rx_a.try_recv().is_ok());
+    assert!(rx_b.try_recv().is_ok());
+}
+
+#[test]
+fn disconnect_session_only_signals_matching_session_connections() {
+    let hub = ConnectionHub::new();
+    let user_id = Uuid::new_v4();
+
+    let (conn_1, _rx_1, shutdown_1) = hub.register_with_session(user_id, "token-one");
+    let (_conn_2, _rx_2, shutdown_2) = hub.register_with_session(user_id, "token-one");
+    let (conn_3, _rx_3, shutdown_3) = hub.register_with_session(user_id, "token-two");
+
+    assert_eq!(hub.disconnect_session(user_id, "token-one"), 2);
+    assert!(*shutdown_1.borrow());
+    assert!(*shutdown_2.borrow());
+    assert!(!*shutdown_3.borrow());
+
+    // Revoked connections are no longer routable; the other session survives.
+    assert!(!hub.send_to_conn(user_id, conn_1, ServerWsMessage::Pong));
+    assert!(hub.send_to_conn(user_id, conn_3, ServerWsMessage::Pong));
+    assert!(hub.is_online(user_id));
+
+    // Empty tokens never match anything, and repeats are no-ops.
+    assert_eq!(hub.disconnect_session(user_id, ""), 0);
+    assert_eq!(hub.disconnect_session(user_id, "token-one"), 0);
+
+    assert_eq!(hub.disconnect_session(user_id, "token-two"), 1);
+    assert!(!hub.is_online(user_id));
+    assert_eq!(hub.online_user_count(), 0);
+}
+
+#[test]
+fn full_outbound_queue_evicts_slow_consumer_without_affecting_others() {
+    let hub = ConnectionHub::new();
+    let user_id = Uuid::new_v4();
+
+    let (slow, mut slow_rx, slow_shutdown) = hub.register_with_session(user_id, "slow");
+    let (fast, mut fast_rx, fast_shutdown) = hub.register_with_session(user_id, "fast");
+
+    // Fill the slow consumer's bounded queue via targeted sends (never drained).
+    for _ in 0..HUB_CHANNEL_CAPACITY {
+        assert!(hub.send_to_conn(user_id, slow, ServerWsMessage::Pong));
+    }
+    assert!(!*slow_shutdown.borrow());
+
+    // One more frame overflows the queue -> the connection is evicted + signalled.
+    assert!(!hub.send_to_conn(user_id, slow, ServerWsMessage::Pong));
+    assert!(
+        *slow_shutdown.borrow(),
+        "evicted consumer must be signalled to close"
+    );
+    assert!(!hub.send_to_conn(user_id, slow, ServerWsMessage::Pong));
+
+    // The healthy tab is untouched and remains online.
+    assert!(!*fast_shutdown.borrow());
+    assert!(hub.is_online(user_id));
+    assert!(hub.send_to_conn(user_id, fast, ServerWsMessage::Pong));
+    assert!(fast_rx.try_recv().is_ok());
+
+    // Already-queued frames remain readable so the writer can flush them.
+    let mut drained = 0;
+    while slow_rx.try_recv().is_ok() {
+        drained += 1;
+    }
+    assert_eq!(drained, HUB_CHANNEL_CAPACITY);
+}
+
+#[test]
+fn full_outbound_queue_evicts_slow_consumer_on_broadcast() {
+    let hub = ConnectionHub::new();
+    let user_id = Uuid::new_v4();
+
+    let (_slow, _slow_rx, slow_shutdown) = hub.register_with_session(user_id, "slow");
+    let (_fast, mut fast_rx, _fast_shutdown) = hub.register_with_session(user_id, "fast");
+
+    let mut last_delivered = 0;
+    for _ in 0..=HUB_CHANNEL_CAPACITY {
+        last_delivered = hub.send_to_user(user_id, ServerWsMessage::Pong);
+        // Keep the fast consumer drained.
+        while fast_rx.try_recv().is_ok() {}
+    }
+
+    assert_eq!(
+        last_delivered, 1,
+        "only the healthy connection accepts the overflow frame"
+    );
+    assert!(*slow_shutdown.borrow());
+    assert!(hub.is_online(user_id));
+}
