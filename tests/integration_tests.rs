@@ -1783,23 +1783,40 @@ async fn restart_reopens_postgres_and_custom_db_and_audit_stays_in_sync() {
 #[tokio::test]
 async fn static_frontend_serving_and_api_404_guard() {
     let server = TestServer::start().await;
-    let static_dir = tempfile::tempdir().expect("tempdir for static assets");
+    let outer_dir = tempfile::tempdir().expect("tempdir for static root and outside secret");
+    let static_dir = outer_dir.path().join("dist");
+    std::fs::create_dir(&static_dir).unwrap();
     std::fs::write(
-        static_dir.path().join("index.html"),
+        static_dir.join("index.html"),
         "<!doctype html><html><body><div id=\"root\">SPA</div></body></html>",
     )
     .unwrap();
     std::fs::write(
-        static_dir.path().join("app.js"),
+        static_dir.join("app.js"),
         "console.log('messenger');",
     )
     .unwrap();
+    std::fs::write(static_dir.join(".env"), "SECRET_KEY=do-not-serve").unwrap();
+    std::fs::create_dir(static_dir.join(".git")).unwrap();
+    std::fs::write(static_dir.join(".git").join("config"), "[core]").unwrap();
+
+    let outside_secret = outer_dir.path().join("outside_secret.txt");
+    std::fs::write(&outside_secret, "OUTSIDE-SECRET-DATA").unwrap();
+    let outside_dir = outer_dir.path().join("outside_dir");
+    std::fs::create_dir(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("leak.txt"), "OUTSIDE-DIR-LEAK").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_secret, static_dir.join("escape.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, static_dir.join("escape_dir")).unwrap();
+    }
 
     let state = AppState::with_admin_token(server.store.clone(), Some(ADMIN_TOKEN.into()));
     let app = messenger_server::routes::build_router_with_options(
         state,
         None,
-        Some(static_dir.path()),
+        Some(&static_dir),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1808,7 +1825,7 @@ async fn static_frontend_serving_and_api_404_guard() {
         let _ = axum::serve(listener, app).await;
     });
 
-    // Root serves index.html with security headers.
+    // Root serves index.html with security headers including CSP.
     let root = server.client.get(format!("{base}/")).send().await.unwrap();
     assert_eq!(root.status(), StatusCode::OK);
     assert_eq!(
@@ -1823,6 +1840,13 @@ async fn static_frontend_serving_and_api_404_guard() {
         root.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
         Some("DENY")
     );
+    let csp = root
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("content-security-policy header");
+    assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
     assert!(root.text().await.unwrap().contains("SPA"));
 
     // Static asset is served directly.
@@ -1845,14 +1869,39 @@ async fn static_frontend_serving_and_api_404_guard() {
     assert_eq!(spa.status(), StatusCode::OK);
     assert!(spa.text().await.unwrap().contains("SPA"));
 
-    // Unknown /api/* route MUST return 404 JSON, never index.html.
-    let missing_api = server
-        .client
-        .get(format!("{base}/api/v1/does-not-exist"))
-        .send()
-        .await
-        .unwrap();
-    assert_error(missing_api, StatusCode::NOT_FOUND, "not_found").await;
+    // Dotfiles (raw and percent-encoded) MUST return 404, never file contents or SPA index.html.
+    for path in ["/.env", "/%2eenv", "/.git/config", "/%2egit/config"] {
+        let resp = server.client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path {path} must be 404");
+        let body = resp.text().await.unwrap();
+        assert!(!body.contains("SECRET_KEY"));
+        assert!(!body.contains("[core]"));
+    }
+
+    // Symlink escapes MUST return 404 and never leak outside files or directory presence.
+    #[cfg(unix)]
+    for path in ["/escape.txt", "/escape_dir/leak.txt", "/escape_dir/nonexistent.txt"] {
+        let resp = server.client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "symlink {path} must be 404");
+        let body = resp.text().await.unwrap();
+        assert!(!body.contains("OUTSIDE-"));
+    }
+
+    // /api, /api/, and unknown /api/* routes MUST return 404 JSON with Cache-Control: no-store.
+    for path in ["/api", "/api/", "/api/v1/does-not-exist"] {
+        let missing_api = server
+            .client
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_api.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "{path} must set Cache-Control: no-store"
+        );
+        assert_error(missing_api, StatusCode::NOT_FOUND, "not_found").await;
+    }
 
     // Known health endpoint still responds JSON 200.
     let health = server
@@ -1913,7 +1962,7 @@ async fn startup_backfill_rebuilds_empty_custom_db_from_postgres() {
     assert_eq!(summary.conversations, 1);
     assert_eq!(summary.messages, 2);
 
-    // Calling backfill again when non-empty must be a no-op.
+    // Calling backfill again when complete must be a no-op.
     let second = reopened
         .backfill_custom_db_if_empty()
         .await
@@ -1927,7 +1976,29 @@ async fn startup_backfill_rebuilds_empty_custom_db_from_postgres() {
     assert_eq!(audit.sessions_checked, 2);
     assert_eq!(audit.conversations_checked, 1);
     assert_eq!(audit.messages_checked, 2);
-
     reopened.shutdown().await;
+
+    // Simulate a mid-backfill crash: partial user written + meta:backfill_state = "in_progress".
+    let crashed_custom_db = fresh_dir.path().join("crashed_custom.db");
+    let partial = open_store(&server.db_url, &crashed_custom_db).await;
+    partial.custom_db().set_backfill_state("in_progress").await.unwrap();
+    partial.custom_db().put_user(alice.user.clone()).await.unwrap();
+    partial.custom_db().flush().await.unwrap();
+
+    let recovered = partial
+        .backfill_custom_db_if_empty()
+        .await
+        .expect("resume interrupted backfill");
+    assert!(!recovered.skipped);
+    assert_eq!(recovered.users, 2);
+    assert_eq!(recovered.messages, 2);
+    let audit_after_crash = partial.run_full_audit().await.unwrap();
+    assert!(
+        audit_after_crash.in_sync,
+        "discrepancies after crash recovery: {:?}",
+        audit_after_crash.discrepancies
+    );
+
+    partial.shutdown().await;
 }
 

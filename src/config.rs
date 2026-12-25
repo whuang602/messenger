@@ -1,6 +1,6 @@
 use std::env;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::http::HeaderValue;
 
@@ -115,14 +115,7 @@ impl Config {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    let path = PathBuf::from(trimmed);
-                    if !path.is_dir() {
-                        return Err(format!(
-                            "STATIC_DIR '{}' does not exist or is not a directory",
-                            path.display()
-                        ));
-                    }
-                    Some(path)
+                    Some(validate_static_dir(trimmed, &custom_db_path)?)
                 }
             }
             Err(_) => None,
@@ -184,6 +177,86 @@ fn parse_bool_env(name: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
+/// Validates and canonicalizes `STATIC_DIR`.
+///
+/// Requires that the directory exists, contains a regular `index.html` strictly
+/// inside the canonical directory, and does not enclose `custom_db_path`.
+pub fn validate_static_dir(raw: &str, custom_db_path: &Path) -> Result<PathBuf, String> {
+    let raw_path = Path::new(raw);
+    let canonical_dir = std::fs::canonicalize(raw_path).map_err(|e| {
+        format!(
+            "STATIC_DIR '{}' does not exist or cannot be resolved: {e}",
+            raw_path.display()
+        )
+    })?;
+    if !canonical_dir.is_dir() {
+        return Err(format!(
+            "STATIC_DIR '{}' is not a directory",
+            canonical_dir.display()
+        ));
+    }
+
+    let index_candidate = canonical_dir.join("index.html");
+    let canonical_index = std::fs::canonicalize(&index_candidate).map_err(|e| {
+        format!(
+            "STATIC_DIR '{}' must contain index.html: {e}",
+            canonical_dir.display()
+        )
+    })?;
+    if !canonical_index.starts_with(&canonical_dir) {
+        return Err(format!(
+            "STATIC_DIR '{}' index.html must reside inside STATIC_DIR",
+            canonical_dir.display()
+        ));
+    }
+    if !canonical_index.is_file() {
+        return Err(format!(
+            "STATIC_DIR '{}' index.html must be a regular file",
+            canonical_dir.display()
+        ));
+    }
+
+    if let Ok(resolved_db) = resolve_path_for_containment(custom_db_path)
+        && resolved_db.starts_with(&canonical_dir)
+    {
+        return Err(format!(
+            "CUSTOM_DB_PATH '{}' must not reside inside STATIC_DIR '{}'",
+            custom_db_path.display(),
+            canonical_dir.display()
+        ));
+    }
+
+    Ok(canonical_dir)
+}
+
+fn resolve_path_for_containment(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(existing)?;
+    for comp in tail.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +286,43 @@ mod tests {
         assert!(!parse_bool_env("FLAG", "false").unwrap());
         assert!(!parse_bool_env("FLAG", "0").unwrap());
         assert!(parse_bool_env("FLAG", "maybe").is_err());
+    }
+
+    #[test]
+    fn validate_static_dir_requires_index_and_blocks_custom_db_overlap() {
+        let base = tempfile::tempdir().unwrap();
+        let static_dir = base.path().join("dist");
+        std::fs::create_dir(&static_dir).unwrap();
+        let outside_db = base.path().join("messenger_custom.db");
+
+        // Missing index.html -> rejected.
+        assert!(validate_static_dir(static_dir.to_str().unwrap(), &outside_db).is_err());
+
+        std::fs::write(static_dir.join("index.html"), "<html></html>").unwrap();
+
+        // Valid static dir with DB outside -> accepted and canonicalized.
+        let canonical = validate_static_dir(static_dir.to_str().unwrap(), &outside_db).unwrap();
+        assert_eq!(canonical, std::fs::canonicalize(&static_dir).unwrap());
+
+        // DB inside STATIC_DIR (even before file creation) -> rejected.
+        let inside_db = static_dir.join("messenger_custom.db");
+        assert!(validate_static_dir(static_dir.to_str().unwrap(), &inside_db).is_err());
+
+        let nested_db = static_dir.join("sub").join("messenger_custom.db");
+        assert!(validate_static_dir(static_dir.to_str().unwrap(), &nested_db).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_static_dir_rejects_escaped_index_symlink() {
+        let base = tempfile::tempdir().unwrap();
+        let static_dir = base.path().join("dist");
+        std::fs::create_dir(&static_dir).unwrap();
+        let outside_secret = base.path().join("secret.html");
+        std::fs::write(&outside_secret, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside_secret, static_dir.join("index.html")).unwrap();
+
+        let outside_db = base.path().join("messenger_custom.db");
+        assert!(validate_static_dir(static_dir.to_str().unwrap(), &outside_db).is_err());
     }
 }

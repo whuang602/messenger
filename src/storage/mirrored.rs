@@ -162,32 +162,47 @@ impl MirroredStore {
         self.postgres.ping().await
     }
 
-    /// Populates an empty `db-engine` file from PostgreSQL on startup.
+    /// Populates an empty (or interrupted-backfill) `db-engine` file from PostgreSQL
+    /// on startup using a single `REPEATABLE READ READ ONLY` snapshot.
     ///
     /// Useful after replacing or rebuilding a local `db-engine` file (for example,
     /// during on-disk format upgrades or on ephemeral storage) while keeping
     /// PostgreSQL as the source of truth.
     pub async fn backfill_custom_db_if_empty(&self) -> StorageResult<BackfillSummary> {
+        const MESSAGE_BATCH_SIZE: usize = 1000;
+
         if self.mode == MirrorMode::Disabled {
             return Ok(BackfillSummary::skipped());
         }
 
-        let existing_users = self.custom_db.list_users().await?;
-        let existing_convs = self.custom_db.list_all_conversations().await?;
-        if !existing_users.is_empty() || !existing_convs.is_empty() {
-            return Ok(BackfillSummary::skipped());
+        let backfill_state = self.custom_db.get_backfill_state().await?;
+        match backfill_state.as_deref() {
+            Some("complete") => return Ok(BackfillSummary::skipped()),
+            Some("in_progress") => {
+                tracing::warn!("resuming interrupted startup backfill from postgres");
+            }
+            _ => {
+                let existing_users = self.custom_db.list_users().await?;
+                let existing_convs = self.custom_db.list_all_conversations().await?;
+                if !existing_users.is_empty() || !existing_convs.is_empty() {
+                    return Ok(BackfillSummary::skipped());
+                }
+            }
         }
 
-        let users = self.postgres.list_users().await?;
-        let sessions = self.postgres.list_sessions().await?;
-        let conversations = self.postgres.list_all_conversations().await?;
-        let messages = self.postgres.list_all_messages().await?;
+        let mut tx = self.postgres.begin_repeatable_read_tx().await?;
+        let users = PostgresStore::list_users_in_tx(&mut tx).await?;
+        let sessions = PostgresStore::list_sessions_in_tx(&mut tx).await?;
+        let conversations = PostgresStore::list_all_conversations_in_tx(&mut tx).await?;
+        let first_msg_batch =
+            PostgresStore::list_messages_batch_in_tx(&mut tx, None, MESSAGE_BATCH_SIZE).await?;
 
         if users.is_empty()
             && sessions.is_empty()
             && conversations.is_empty()
-            && messages.is_empty()
+            && first_msg_batch.is_empty()
         {
+            tx.commit().await?;
             return Ok(BackfillSummary {
                 skipped: false,
                 users: 0,
@@ -196,6 +211,9 @@ impl MirroredStore {
                 messages: 0,
             });
         }
+
+        self.custom_db.set_backfill_state("in_progress").await?;
+        self.custom_db.flush().await?;
 
         for user in &users {
             self.custom_db.put_user(user.clone()).await?;
@@ -206,9 +224,30 @@ impl MirroredStore {
         for conv in &conversations {
             self.custom_db.put_conversation(conv.clone()).await?;
         }
-        for msg in &messages {
-            self.custom_db.put_message(msg.clone()).await?;
+
+        let mut messages_count = 0usize;
+        let mut batch = first_msg_batch;
+        while !batch.is_empty() {
+            let last_cursor = batch.last().map(|m| (m.conversation_id, m.seq));
+            let batch_len = batch.len();
+            for msg in batch {
+                self.custom_db.put_message(msg).await?;
+                messages_count += 1;
+            }
+            if batch_len < MESSAGE_BATCH_SIZE {
+                break;
+            }
+            batch = PostgresStore::list_messages_batch_in_tx(
+                &mut tx,
+                last_cursor,
+                MESSAGE_BATCH_SIZE,
+            )
+            .await?;
         }
+
+        tx.commit().await?;
+        self.custom_db.flush().await?;
+        self.custom_db.set_backfill_state("complete").await?;
         self.custom_db.flush().await?;
 
         Ok(BackfillSummary {
@@ -216,7 +255,7 @@ impl MirroredStore {
             users: users.len(),
             sessions: sessions.len(),
             conversations: conversations.len(),
-            messages: messages.len(),
+            messages: messages_count,
         })
     }
 

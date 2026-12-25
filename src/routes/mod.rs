@@ -1,21 +1,23 @@
 pub mod ws;
 
-use std::path::Path as FsPath;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::header::{
-    AUTHORIZATION, CONTENT_TYPE, HeaderName, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
-    X_FRAME_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName,
+    REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
-use axum::middleware;
-use axum::response::Response;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::services::ServeFile;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -287,18 +289,20 @@ pub fn build_router_with_options(
         .route("/api/v1/storage/audit", post(run_storage_audit));
 
     if let Some(dir) = static_dir {
-        let index_file = dir.join("index.html");
-        let static_service = ServeDir::new(dir)
-            .append_index_html_on_directories(true)
-            .fallback(ServeFile::new(index_file));
+        let canonical_root = std::fs::canonicalize(dir).ok().map(Arc::new);
 
         router = router
+            .route("/api", any(api_not_found))
+            .route("/api/", any(api_not_found))
             .route("/api/{*path}", any(api_not_found))
-            .fallback_service(static_service);
+            .fallback(move |req: Request<Body>| {
+                let root = canonical_root.clone();
+                async move { serve_static_request(root, req).await }
+            });
     }
 
     router
-        .layer(middleware::map_response(add_security_headers))
+        .layer(middleware::from_fn(add_security_headers))
         .layer(cors)
         .layer(trace)
         .with_state(state)
@@ -308,12 +312,168 @@ async fn api_not_found() -> AppError {
     AppError::NotFound("endpoint not found".into())
 }
 
-async fn add_security_headers(mut response: Response) -> Response {
+const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+
+async fn add_security_headers(req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let mut response = next.run(req).await;
     let headers = response.headers_mut();
-    insert_header_if_absent(headers, X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    insert_header_if_absent(headers, REFERRER_POLICY, HeaderValue::from_static("strict-origin"));
+    insert_header_if_absent(
+        headers,
+        X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    insert_header_if_absent(
+        headers,
+        REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin"),
+    );
     insert_header_if_absent(headers, X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    insert_header_if_absent(
+        headers,
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(DEFAULT_CSP),
+    );
+    if is_api {
+        insert_header_if_absent(
+            headers,
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
     response
+}
+
+async fn serve_static_request(canonical_root: Option<Arc<PathBuf>>, req: Request<Body>) -> Response {
+    if *req.method() != Method::GET && *req.method() != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let Some(root) = canonical_root else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let target = match resolve_safe_static_target(&root, req.uri().path()) {
+        Ok(path) => path,
+        Err(status) => return status.into_response(),
+    };
+
+    match ServeFile::new(target).try_call(req).await {
+        Ok(resp) => resp.into_response(),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to serve static file");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+fn resolve_safe_static_target(
+    canonical_root: &FsPath,
+    raw_uri_path: &str,
+) -> Result<PathBuf, StatusCode> {
+    let decoded = percent_decode_path(raw_uri_path).ok_or(StatusCode::BAD_REQUEST)?;
+    let trimmed = decoded.trim_start_matches('/');
+
+    let mut candidate = canonical_root.to_path_buf();
+    let mut has_segments = false;
+
+    if !trimmed.is_empty() {
+        for segment in trimmed.split('/') {
+            if segment.is_empty() {
+                continue;
+            }
+            if segment == "."
+                || segment == ".."
+                || segment.starts_with('.')
+                || segment.contains('\\')
+                || segment.contains('\0')
+                || segment.chars().any(char::is_control)
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            candidate.push(segment);
+            has_segments = true;
+
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                && meta.file_type().is_symlink()
+            {
+                let canonical_step =
+                    std::fs::canonicalize(&candidate).map_err(|_| StatusCode::NOT_FOUND)?;
+                if !canonical_step.starts_with(canonical_root) {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+            }
+        }
+    }
+
+    if has_segments {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                let canonical_target =
+                    std::fs::canonicalize(&candidate).map_err(|_| StatusCode::NOT_FOUND)?;
+                if !canonical_target.starts_with(canonical_root) {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                if canonical_target.is_file() {
+                    return Ok(canonical_target);
+                }
+                if canonical_target.is_dir() {
+                    let dir_index = canonical_target.join("index.html");
+                    if let Ok(canonical_dir_index) = std::fs::canonicalize(&dir_index)
+                        && canonical_dir_index.starts_with(canonical_root)
+                        && canonical_dir_index.is_file()
+                    {
+                        return Ok(canonical_dir_index);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Fall through to SPA index.html for client-side routes.
+            }
+            Err(_) => return Err(StatusCode::NOT_FOUND),
+        }
+    }
+
+    let root_index = canonical_root.join("index.html");
+    let canonical_index = std::fs::canonicalize(&root_index).map_err(|_| StatusCode::NOT_FOUND)?;
+    if !canonical_index.starts_with(canonical_root) || !canonical_index.is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(canonical_index)
+}
+
+fn percent_decode_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = decode_hex_nibble(bytes[i + 1])?;
+            let lo = decode_hex_nibble(bytes[i + 2])?;
+            let decoded_byte = (hi << 4) | lo;
+            if decoded_byte == 0 {
+                return None;
+            }
+            out.push(decoded_byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn insert_header_if_absent(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) {

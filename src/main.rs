@@ -33,6 +33,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "starting messenger-server"
     );
 
+    if config.static_dir.is_some() && config.allowed_origins.is_none() {
+        tracing::warn!(
+            "STATIC_DIR is set without ALLOWED_ORIGINS; CORS permits any origin — set ALLOWED_ORIGINS in production"
+        );
+    }
+
     let pool = PgPoolOptions::new()
         .max_connections(config.pg_max_connections)
         .acquire_timeout(Duration::from_secs(5))
