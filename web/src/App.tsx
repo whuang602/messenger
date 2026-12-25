@@ -351,6 +351,10 @@ export function App() {
       storeSet('localStorage', STORAGE_SERVER_URL, normalized)
       // Never let an admin token (or session) issued by one server follow us to another.
       storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
+      const storedSession = parseSession(storeGet('localStorage', STORAGE_SESSION))
+      if (storedSession && storedSession.serverUrl !== normalized) {
+        storeRemove('localStorage', STORAGE_SESSION)
+      }
       const current = sessionRef.current
       if (current && current.serverUrl !== normalized) {
         clearSession({ reason: 'server_changed' })
