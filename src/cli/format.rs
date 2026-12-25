@@ -191,11 +191,8 @@ pub fn format_conversations(
         let preview = match &c.last_message {
             Some(msg) => {
                 let prefix = if msg.sender_id == me_id { "you: " } else { "" };
-                let flat: String = msg
-                    .body
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let cleaned = sanitize_terminal_text(&msg.body, false);
+                let flat: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
                 truncate_chars(&format!("{prefix}{flat}"), 44)
             }
             None => "-".into(),

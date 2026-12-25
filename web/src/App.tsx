@@ -544,6 +544,26 @@ export function App() {
     [api, handleAuthError],
   )
 
+  const isConversationVisible = useCallback((convId: string): boolean => {
+    return (
+      selectedConvRef.current === convId &&
+      (!isMobileLayout() || mobileChatOpenRef.current) &&
+      document.visibilityState === 'visible' &&
+      !parityOpenRef.current
+    )
+  }, [])
+
+  const markVisibleConversationRead = useCallback(() => {
+    const convId = selectedConvRef.current
+    if (!convId || !isConversationVisible(convId)) return
+    const conv = conversationsRef.current.find((c) => c.id === convId)
+    const loadedBounds = persistedSeqBounds(messagesByConvRef.current[convId] ?? [])
+    const maxKnownSeq = Math.max(conv?.last_seq ?? 0, loadedBounds?.newest ?? 0)
+    if (maxKnownSeq > 0) {
+      markRead(convId, maxKnownSeq)
+    }
+  }, [isConversationVisible, markRead])
+
   const refreshDirectoryAndConversations = useCallback(
     async (token: string, signal?: AbortSignal): Promise<boolean> => {
       const epoch = sessionEpochRef.current
@@ -567,9 +587,7 @@ export function App() {
           if (serverRead > prevSent) {
             lastSentReadSeqRef.current.set(c.id, serverRead)
           }
-          const isVisible =
-            selectedConvRef.current === c.id && (!isMobileLayout() || mobileChatOpenRef.current)
-          if (isVisible) {
+          if (isConversationVisible(c.id)) {
             if (c.last_seq > serverRead) {
               markRead(c.id, c.last_seq)
             }
@@ -584,7 +602,7 @@ export function App() {
         return false
       }
     },
-    [api, handleAuthError, markRead],
+    [api, handleAuthError, isConversationVisible, markRead],
   )
 
   /** Replaces the persisted part of a conversation with its newest page (keeps optimistic rows). */
@@ -607,15 +625,11 @@ export function App() {
       }
       recordBackwardPage(convId, res.messages, res.has_more, Number.MAX_SAFE_INTEGER)
       const pageBounds = persistedSeqBounds(res.messages)
-      if (
-        pageBounds &&
-        selectedConvRef.current === convId &&
-        (!isMobileLayout() || mobileChatOpenRef.current)
-      ) {
+      if (pageBounds && isConversationVisible(convId)) {
         markRead(convId, pageBounds.newest)
       }
     },
-    [api, applyPendingDelivered, markRead, recordBackwardPage],
+    [api, applyPendingDelivered, isConversationVisible, markRead, recordBackwardPage],
   )
 
   /**
@@ -676,11 +690,7 @@ export function App() {
           } else {
             mergeIntoConversation(convId, collected)
             const newest = Math.max(bounds.newest, persistedSeqBounds(collected)?.newest ?? 0)
-            if (
-              newest > 0 &&
-              selectedConvRef.current === convId &&
-              (!isMobileLayout() || mobileChatOpenRef.current)
-            ) {
+            if (newest > 0 && isConversationVisible(convId)) {
               markRead(convId, newest)
             }
           }
@@ -702,6 +712,7 @@ export function App() {
     [
       api,
       handleAuthError,
+      isConversationVisible,
       loadLatestPage,
       markRead,
       mergeIntoConversation,
@@ -782,12 +793,8 @@ export function App() {
           }
 
           const isOwn = msg.sender_id === current.user.id
-          const isOpen =
-            selectedConvRef.current === convId && (!isMobileLayout() || mobileChatOpenRef.current)
-          const isViewing =
-            isOpen && document.visibilityState === 'visible' && !parityOpenRef.current
           if (!alreadyKnown && !isOwn) {
-            if (isViewing) {
+            if (isConversationVisible(convId)) {
               markRead(convId, msg.seq)
               const senderName = usersByIdRef.current[msg.sender_id]?.username ?? 'peer'
               announcementFlipRef.current = !announcementFlipRef.current
@@ -845,27 +852,27 @@ export function App() {
         }
         case 'read_updated': {
           if (frame.user_id !== current.user.id) break
+          if (!Number.isFinite(frame.last_read_seq) || frame.last_read_seq < 0) break
           const cid = frame.conversation_id
+          const conv = conversationsRef.current.find((c) => c.id === cid)
           const prevSent = lastSentReadSeqRef.current.get(cid) ?? 0
-          if (frame.last_read_seq > prevSent) {
-            lastSentReadSeqRef.current.set(cid, frame.last_read_seq)
-          }
+          const effectiveReadSeq = Math.max(prevSent, conv?.last_read_seq ?? 0, frame.last_read_seq)
+          lastSentReadSeqRef.current.set(cid, effectiveReadSeq)
           setConversations((prev) =>
             prev.map((c) =>
               c.id === cid
-                ? { ...c, last_read_seq: Math.max(c.last_read_seq ?? 0, frame.last_read_seq) }
+                ? { ...c, last_read_seq: Math.max(c.last_read_seq ?? 0, effectiveReadSeq) }
                 : c,
             ),
           )
-          const conv = conversationsRef.current.find((c) => c.id === cid)
-          if (!conv || frame.last_read_seq >= conv.last_seq) {
+          if (!conv || effectiveReadSeq >= conv.last_seq) {
             setUnreadByConv((prev) => omitKey(prev, cid))
           } else {
             const loaded = messagesByConvRef.current[cid] ?? []
             const bounds = persistedSeqBounds(loaded)
-            if (bounds && bounds.oldest <= frame.last_read_seq + 1 && bounds.newest >= conv.last_seq) {
+            if (bounds && bounds.oldest <= effectiveReadSeq + 1 && bounds.newest >= conv.last_seq) {
               const remaining = loaded.filter(
-                (m) => m.seq > frame.last_read_seq && m.sender_id !== current.user.id,
+                (m) => m.seq > effectiveReadSeq && m.sender_id !== current.user.id,
               ).length
               setUnreadByConv((prev) =>
                 remaining > 0 ? { ...prev, [cid]: remaining } : omitKey(prev, cid),
@@ -889,6 +896,7 @@ export function App() {
     },
     [
       clearAckTimer,
+      isConversationVisible,
       markFailed,
       markRead,
       mergeIntoConversation,
@@ -991,11 +999,13 @@ export function App() {
     return () => controller.abort()
   }, [selectedConvId, sessionToken, syncConversation])
 
-  // Returning to the foreground (mobile background, sleeping laptop): kick the socket and catch up.
+  // Returning to the foreground (mobile background, sleeping laptop): kick the socket, catch up,
+  // and advance the read cursor for the visible conversation.
   useEffect(() => {
     if (!sessionToken) return
     const onVisibility = () => {
       if (document.visibilityState !== 'visible') return
+      markVisibleConversationRead()
       socketRef.current?.connect()
       if (!hasConnectedOnceRef.current) return
       if (Date.now() - lastResyncAtRef.current < VISIBILITY_RESYNC_MIN_INTERVAL_MS) return
@@ -1003,7 +1013,7 @@ export function App() {
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => document.removeEventListener('visibilitychange', onVisibility)
-  }, [sessionToken, resync])
+  }, [sessionToken, markVisibleConversationRead, resync])
 
   // Track visualViewport height so mobile software keyboards (especially iOS Safari)
   // keep the composer pinned cleanly above the keyboard without bottom-inset bloat.
@@ -1142,15 +1152,28 @@ export function App() {
       setLoadingHistory(convId, true)
       setLiveAnnouncement('')
     }
-    setUnreadByConv((prev) => omitKey(prev, convId))
-    const conv = conversationsRef.current.find((c) => c.id === convId)
-    const loadedBounds = persistedSeqBounds(messagesByConvRef.current[convId] ?? [])
-    const maxKnownSeq = Math.max(conv?.last_seq ?? 0, loadedBounds?.newest ?? 0)
-    if (maxKnownSeq > 0) {
-      markRead(convId, maxKnownSeq)
+    if (isConversationVisible(convId)) {
+      setUnreadByConv((prev) => omitKey(prev, convId))
+      const conv = conversationsRef.current.find((c) => c.id === convId)
+      const loadedBounds = persistedSeqBounds(messagesByConvRef.current[convId] ?? [])
+      const maxKnownSeq = Math.max(conv?.last_seq ?? 0, loadedBounds?.newest ?? 0)
+      if (maxKnownSeq > 0) {
+        markRead(convId, maxKnownSeq)
+      }
     }
     setSelectedConvId(convId)
     setMobileChatOpen(true)
+  }
+
+  function handleOpenParity() {
+    parityOpenRef.current = true
+    setParityOpen(true)
+  }
+
+  function handleCloseParity() {
+    parityOpenRef.current = false
+    setParityOpen(false)
+    markVisibleConversationRead()
   }
 
   async function handleStartDirectChat(peer: User) {

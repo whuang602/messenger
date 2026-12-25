@@ -474,10 +474,19 @@ impl PostgresStore {
     /// Lists all conversations for `user_id` enriched with the user's `last_read_seq`,
     /// server-computed `unread_count` (excluding messages sent by `user_id`), and the
     /// latest message preview, ordered by newest activity first.
+    ///
+    /// Executes inside a single `REPEATABLE READ READ ONLY` transaction so
+    /// conversations, members, unread counts, and latest messages reflect one
+    /// consistent snapshot.
     pub async fn list_user_conversation_summaries(
         &self,
         user_id: Uuid,
     ) -> StorageResult<Vec<ConversationSummary>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+
         let rows = sqlx::query(
             "SELECT c.id, c.kind, c.direct_key, c.last_seq, c.created_at, cm.last_read_seq
              FROM conversations c
@@ -486,10 +495,11 @@ impl PostgresStore {
              ORDER BY c.created_at ASC, c.id ASC",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
 
         if rows.is_empty() {
+            tx.commit().await?;
             return Ok(Vec::new());
         }
 
@@ -497,23 +507,57 @@ impl PostgresStore {
             .iter()
             .map(|r| (r.get::<Uuid, _>("id"), r.get::<i64, _>("last_read_seq")))
             .collect();
-        let conversations = self.rows_to_conversations(rows).await?;
-        let ids: Vec<Uuid> = conversations.iter().map(|c| c.id).collect();
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.get("id")).collect();
+
+        let member_rows = sqlx::query(
+            "SELECT conversation_id, user_id FROM conversation_members
+             WHERE conversation_id = ANY($1)
+             ORDER BY conversation_id ASC, user_id ASC",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut members_by_conv: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(ids.len());
+        for r in member_rows {
+            members_by_conv
+                .entry(r.get("conversation_id"))
+                .or_default()
+                .push(r.get("user_id"));
+        }
+
+        let mut conversations = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: Uuid = row.get("id");
+            let kind_str: String = row.get("kind");
+            let kind = ConversationKind::try_from(kind_str.as_str())
+                .map_err(StorageError::InvalidInput)?;
+            let mut members = members_by_conv.remove(&id).unwrap_or_default();
+            members.sort();
+            conversations.push(Conversation {
+                id,
+                kind,
+                direct_key: row.get("direct_key"),
+                members,
+                last_seq: row.get("last_seq"),
+                created_at: row.get("created_at"),
+            });
+        }
 
         let unread_rows = sqlx::query(
-            "SELECT m.conversation_id, COUNT(*)::BIGINT AS unread_count
-             FROM messages m
-             INNER JOIN conversation_members cm
-                 ON cm.conversation_id = m.conversation_id
-                AND cm.user_id = $2
-             WHERE m.conversation_id = ANY($1)
-               AND m.seq > cm.last_read_seq
-               AND m.sender_id <> $2
-             GROUP BY m.conversation_id",
+            "SELECT cm.conversation_id, COUNT(*)::BIGINT AS unread_count
+             FROM conversation_members cm
+             INNER JOIN messages m
+                 ON m.conversation_id = cm.conversation_id
+                AND m.seq > cm.last_read_seq
+                AND m.sender_id <> $2
+             WHERE cm.conversation_id = ANY($1)
+               AND cm.user_id = $2
+             GROUP BY cm.conversation_id",
         )
         .bind(&ids)
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
 
         let mut unread_by_conv: HashMap<Uuid, i64> = HashMap::with_capacity(unread_rows.len());
@@ -521,16 +565,25 @@ impl PostgresStore {
             unread_by_conv.insert(row.get("conversation_id"), row.get("unread_count"));
         }
 
+        // Index-backed LATERAL lookup fetches at most 1 row per conversation.
         let last_msg_rows = sqlx::query(
-            "SELECT DISTINCT ON (conversation_id)
-                id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
-             FROM messages
-             WHERE conversation_id = ANY($1)
-             ORDER BY conversation_id ASC, seq DESC",
+            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                    m.content_type, m.body, m.created_at, m.delivered_at
+             FROM unnest($1::uuid[]) AS cid(id)
+             JOIN LATERAL (
+                 SELECT id, conversation_id, seq, sender_id, recipient_id,
+                        content_type, body, created_at, delivered_at
+                 FROM messages
+                 WHERE conversation_id = cid.id
+                 ORDER BY seq DESC
+                 LIMIT 1
+             ) m ON TRUE",
         )
         .bind(&ids)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+
+        tx.commit().await?;
 
         let mut last_msg_by_conv: HashMap<Uuid, Message> =
             HashMap::with_capacity(last_msg_rows.len());
@@ -601,7 +654,7 @@ impl PostgresStore {
 
         let old_seq: i64 = row.get("last_read_seq");
         let max_seq: i64 = row.get("last_seq");
-        let target = seq.clamp(0, max_seq);
+        let target = seq.clamp(0, max_seq.max(0));
         let new_seq = old_seq.max(target);
         let advanced = new_seq > old_seq;
 

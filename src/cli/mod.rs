@@ -392,7 +392,8 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             } else {
                 println!(
                     "Marked {} read through #{}",
-                    resolved.peer_label, cursor.last_read_seq
+                    sanitize_terminal_text(&resolved.peer_label, false),
+                    cursor.last_read_seq
                 );
             }
             Ok(0)

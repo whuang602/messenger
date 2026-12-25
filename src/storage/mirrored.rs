@@ -1202,6 +1202,44 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_redacts_conversation_summary_last_message_body() {
+        use crate::models::{ConversationKind, ConversationSummary};
+
+        let conv_id = Uuid::new_v4();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let secret_body = "TOP-SECRET-SUMMARY-PREVIEW-42";
+        let summary = ConversationSummary {
+            conversation: Conversation {
+                id: conv_id,
+                kind: ConversationKind::Direct,
+                direct_key: Some(format!("{alice}:{bob}")),
+                members: vec![alice, bob],
+                last_seq: 1,
+                created_at: utc_now_micros(),
+            },
+            last_read_seq: 0,
+            unread_count: 1,
+            last_message: Some(Message {
+                id: Uuid::new_v4(),
+                conversation_id: conv_id,
+                seq: 1,
+                sender_id: alice,
+                recipient_id: Some(bob),
+                content_type: "text/plain".into(),
+                body: secret_body.into(),
+                created_at: utc_now_micros(),
+                delivered_at: None,
+            }),
+        };
+
+        let snap = snapshot(&vec![summary]).unwrap();
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized.contains(secret_body));
+        assert!(serialized.contains(&format!("<redacted:{} bytes>", secret_body.len())));
+    }
+
+    #[test]
     fn snapshots_are_size_bounded() {
         let big: Vec<String> = (0..2000).map(|i| format!("item-{i}")).collect();
         let snap = snapshot(&big).unwrap();

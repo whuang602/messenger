@@ -681,15 +681,18 @@ async fn cli_cross_surface_read_sync_and_own_message_echo() {
     assert_eq!(bob_chats_after["conversations"][0]["unread_count"], 0);
     assert_eq!(bob_chats_after["conversations"][0]["last_read_seq"], 1);
 
-    let audit = srv
-        .run_json(&[
-            "--server",
-            &srv.base_url,
-            "admin",
-            "audit",
-            "--admin-token",
-            ADMIN_TOKEN,
-        ])
-        .await;
+    let audit_out = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--json", "--server", &srv.base_url, "admin", "audit"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        audit_out.status.success(),
+        "admin audit failed: {}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
     assert_eq!(audit["in_sync"], true);
 }
