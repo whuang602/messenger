@@ -28,7 +28,7 @@ interface SidebarProps {
   onStartDirectChat: (peer: User) => Promise<void>
   onRefreshDirectory: () => Promise<void>
   onOpenParity: () => void
-  onLogout: () => Promise<void>
+  onLogout: () => void | Promise<void>
 }
 
 export function Sidebar({

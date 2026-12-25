@@ -174,6 +174,7 @@ export function App() {
   const usersByIdRef = useRef<Record<string, User>>({})
   const pushedChatHistoryRef = useRef(false)
   const pushedParityHistoryRef = useRef(false)
+  const ignoringProgrammaticPopRef = useRef(0)
   const announcementFlipRef = useRef(false)
 
   /** Bumped on every login / logout / session switch; async results from older epochs are dropped. */
@@ -259,14 +260,22 @@ export function App() {
     pendingDeliveredRef.current.clear()
     seenMessageIdsRef.current.clear()
     newConvRefreshRequestedRef.current.clear()
+    historySyncTicketRef.current.clear()
     hasConnectedOnceRef.current = false
     selectedConvRef.current = null
     mobileChatOpenRef.current = false
     parityOpenRef.current = false
     pushedChatHistoryRef.current = false
     pushedParityHistoryRef.current = false
+    ignoringProgrammaticPopRef.current = 0
     conversationsRef.current = []
     messagesByConvRef.current = {}
+    usersByIdRef.current = {}
+    try {
+      window.history.replaceState(null, '')
+    } catch {
+      // Ignore restricted history API
+    }
     setUsers([])
     setConversations([])
     setSelectedConvId(null)
@@ -309,6 +318,7 @@ export function App() {
       beginEpoch()
       socketRef.current?.close('session_changed')
       socketRef.current = null
+      storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
       sessionRef.current = next
       resetSessionState()
       setSession(next)
@@ -380,6 +390,10 @@ export function App() {
         serverUrlRef.current = nextUrl
         setServerUrl(nextUrl)
         storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
+        const storedSession = parseSession(storeGet('localStorage', STORAGE_SESSION))
+        if (storedSession && storedSession.serverUrl !== nextUrl) {
+          storeRemove('localStorage', STORAGE_SESSION)
+        }
         const current = sessionRef.current
         if (current && current.serverUrl !== nextUrl) {
           clearSession({ reason: 'server_changed', removeStored: false })
@@ -685,15 +699,17 @@ export function App() {
           }
 
           const isOwn = msg.sender_id === current.user.id
-          const isVisible =
+          const isOpen =
             selectedConvRef.current === convId && (!isMobileLayout() || mobileChatOpenRef.current)
+          const isViewing =
+            isOpen && document.visibilityState === 'visible' && !parityOpenRef.current
           if (!alreadyKnown && !isOwn) {
-            if (!isVisible) {
+            if (!isOpen) {
               setUnreadByConv((prev) => ({
                 ...prev,
                 [convId]: (prev[convId] ?? 0) + 1,
               }))
-            } else {
+            } else if (isViewing) {
               const senderName = usersByIdRef.current[msg.sender_id]?.username ?? 'peer'
               announcementFlipRef.current = !announcementFlipRef.current
               setLiveAnnouncement(
@@ -927,6 +943,10 @@ export function App() {
   // Browser / Android hardware Back button closes the parity drawer or returns from mobile chat.
   useEffect(() => {
     const onPopState = () => {
+      if (ignoringProgrammaticPopRef.current > 0) {
+        ignoringProgrammaticPopRef.current -= 1
+        return
+      }
       if (parityOpenRef.current) {
         pushedParityHistoryRef.current = false
         parityOpenRef.current = false
@@ -937,6 +957,7 @@ export function App() {
         pushedChatHistoryRef.current = false
         mobileChatOpenRef.current = false
         setMobileChatOpen(false)
+        setLiveAnnouncement('')
         focusConversationInSidebar(selectedConvRef.current)
       }
     }
@@ -955,12 +976,14 @@ export function App() {
       if (isMobileLayout() && mobileChatOpenRef.current) {
         mobileChatOpenRef.current = false
         setMobileChatOpen(false)
+        setLiveAnnouncement('')
         if (pushedChatHistoryRef.current) {
           pushedChatHistoryRef.current = false
+          ignoringProgrammaticPopRef.current += 1
           try {
             window.history.back()
           } catch {
-            // Ignore restricted history API
+            ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
           }
         }
         requestAnimationFrame(() => {
@@ -989,7 +1012,7 @@ export function App() {
     const openingMobileChat = isMobileLayout() && !mobileChatOpenRef.current
     if (openingMobileChat && !pushedChatHistoryRef.current) {
       try {
-        window.history.pushState({ messengerView: 'chat', convId }, '')
+        window.history.pushState({ messengerView: 'chat' }, '')
         pushedChatHistoryRef.current = true
       } catch {
         // Sandboxed contexts may disallow pushState
@@ -1035,12 +1058,14 @@ export function App() {
   function handleBackMobile() {
     mobileChatOpenRef.current = false
     setMobileChatOpen(false)
+    setLiveAnnouncement('')
     if (pushedChatHistoryRef.current) {
       pushedChatHistoryRef.current = false
+      ignoringProgrammaticPopRef.current += 1
       try {
         window.history.back()
       } catch {
-        // Ignore restricted history API
+        ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
       }
     }
     focusConversationInSidebar(selectedConvRef.current)
@@ -1064,10 +1089,11 @@ export function App() {
     setParityOpen(false)
     if (pushedParityHistoryRef.current) {
       pushedParityHistoryRef.current = false
+      ignoringProgrammaticPopRef.current += 1
       try {
         window.history.back()
       } catch {
-        // Ignore restricted history API
+        ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
       }
     }
   }
@@ -1212,18 +1238,20 @@ export function App() {
     })
   }
 
-  async function handleLogout() {
-    const current = sessionRef.current
-    const epoch = sessionEpochRef.current
-    if (current) {
-      try {
-        await api.logout(current.token)
-      } catch {
-        // Always clear local session even if server already revoked it
-      }
-    }
-    if (epoch !== sessionEpochRef.current) return
+  function handleLogout() {
+    const token = sessionRef.current?.token
+    const currentApi = api
     clearSession({ reason: 'client_logout' })
+    if (token) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 5_000)
+      void currentApi
+        .logout(token, controller.signal)
+        .catch(() => {
+          // Local session is already cleared; ignore unreachable/revoked server errors.
+        })
+        .finally(() => clearTimeout(timer))
+    }
   }
 
   if (!session) {
@@ -1243,6 +1271,7 @@ export function App() {
     <div className={`workspace ${mobileChatOpen ? 'mobile-chat-open' : ''}`}>
       <div className="workspace-content" inert={parityOpen || undefined}>
         <Sidebar
+          key={session.user.id}
           me={session.user}
           socketStatus={socketStatus}
           users={users}
@@ -1295,6 +1324,7 @@ export function App() {
       </div>
 
       <ParityDrawer
+        key={session.token}
         open={parityOpen}
         serverUrl={serverUrl}
         onClose={handleCloseParity}
