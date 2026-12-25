@@ -3,7 +3,7 @@ pub mod client;
 pub mod format;
 pub mod session;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,17 +11,20 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::cli::args::{
-    Command, DEFAULT_PROFILE, DEFAULT_SERVER_URL, GlobalOptions, help_text, parse_args,
+    AdminTokenSource, Command, DEFAULT_PROFILE, DEFAULT_SERVER_URL, GlobalOptions, help_text,
+    parse_args,
 };
-use crate::cli::client::{ApiClient, ClientError, normalize_server_url};
+use crate::cli::client::{
+    ApiClient, ClientError, is_cleartext_non_loopback, normalize_server_url,
+};
 use crate::cli::format::{
     format_audit_report, format_conversations, format_health, format_history, format_local_time,
-    format_message_line, format_users, format_validation_stats,
+    format_message_line, format_users, format_validation_stats, sanitize_terminal_text,
 };
 use crate::cli::session::{
     SavedSession, default_config_dir, delete_session, load_session, save_session, validate_profile,
@@ -29,6 +32,7 @@ use crate::cli::session::{
 use crate::models::{ClientWsMessage, Conversation, ServerWsMessage, normalize_username};
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+const MAX_ADMIN_TOKEN_BYTES: usize = 4096;
 const DEFAULT_HISTORY_LIMIT: usize = 50;
 
 #[derive(Debug)]
@@ -71,11 +75,25 @@ pub async fn run_from_env() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(failure) => {
             if !failure.message.is_empty() {
-                eprintln!("error: {}", failure.message);
+                eprintln!(
+                    "error: {}",
+                    sanitize_terminal_text(&failure.message, false)
+                );
             }
             ExitCode::from(failure.exit_code)
         }
     }
+}
+
+fn build_client(server_url: &str) -> Result<ApiClient, CliFailure> {
+    let api = ApiClient::new(server_url)?;
+    if is_cleartext_non_loopback(api.base_url()) {
+        eprintln!(
+            "warning: connecting over unencrypted http:// to non-loopback host '{}'; credentials and messages are sent in cleartext (use https:// outside trusted local networks)",
+            sanitize_terminal_text(api.base_url(), false)
+        );
+    }
+    Ok(api)
 }
 
 async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
@@ -108,7 +126,7 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                         .map(|s| s.server_url)
                 })
                 .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = ApiClient::new(&server_url)?;
+            let api = build_client(&server_url)?;
             let (status, health) = api.health().await?;
             if json_output {
                 print_json(&health)?;
@@ -121,7 +139,7 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
         Command::Register { username } => {
             let normalized = normalize_username(&username).map_err(CliFailure::error)?;
             let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = ApiClient::new(&server_url)?;
+            let api = build_client(&server_url)?;
             let auth = api.register(&normalized).await?;
             let saved = SavedSession {
                 server_url: api.base_url().to_string(),
@@ -139,7 +157,10 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             } else {
                 println!(
                     "Registered @{} (id: {}) on {} [profile: {}]",
-                    saved.user.username, saved.user.id, saved.server_url, profile
+                    sanitize_terminal_text(&saved.user.username, false),
+                    saved.user.id,
+                    sanitize_terminal_text(&saved.server_url, false),
+                    sanitize_terminal_text(&profile, false)
                 );
             }
             Ok(0)
@@ -148,7 +169,7 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
         Command::Login { username } => {
             let normalized = normalize_username(&username).map_err(CliFailure::error)?;
             let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = ApiClient::new(&server_url)?;
+            let api = build_client(&server_url)?;
             let auth = api.login(&normalized).await?;
             let saved = SavedSession {
                 server_url: api.base_url().to_string(),
@@ -166,7 +187,10 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             } else {
                 println!(
                     "Signed in as @{} (id: {}) on {} [profile: {}]",
-                    saved.user.username, saved.user.id, saved.server_url, profile
+                    sanitize_terminal_text(&saved.user.username, false),
+                    saved.user.id,
+                    sanitize_terminal_text(&saved.server_url, false),
+                    sanitize_terminal_text(&profile, false)
                 );
             }
             Ok(0)
@@ -177,7 +201,10 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                 if json_output {
                     print_json(&json!({ "logged_out": false, "profile": profile }))?;
                 } else {
-                    println!("No active session for profile '{profile}'.");
+                    println!(
+                        "No active session for profile '{}'.",
+                        sanitize_terminal_text(&profile, false)
+                    );
                 }
                 return Ok(0);
             };
@@ -189,7 +216,7 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                     saved.server_url
                 )));
             }
-            let api = ApiClient::new(&saved.server_url)?;
+            let api = build_client(&saved.server_url)?;
             let remote_err = api.logout(&saved.token).await.err();
             delete_session(&config_dir, &profile)?;
             if json_output {
@@ -202,11 +229,16 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                 }))?;
             } else {
                 if let Some(err) = remote_err {
-                    eprintln!("warning: server logout failed ({err}); local session removed");
+                    eprintln!(
+                        "warning: server logout failed ({}); local session removed",
+                        sanitize_terminal_text(&err.to_string(), false)
+                    );
                 }
                 println!(
                     "Signed out @{} from {} [profile: {}]",
-                    saved.user.username, saved.server_url, profile
+                    sanitize_terminal_text(&saved.user.username, false),
+                    sanitize_terminal_text(&saved.server_url, false),
+                    sanitize_terminal_text(&profile, false)
                 );
             }
             Ok(0)
@@ -222,9 +254,13 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                     "user": me,
                 }))?;
             } else {
-                println!("@{} ({})", me.username, me.id);
-                println!("Server:  {}", api.base_url());
-                println!("Profile: {profile}");
+                println!(
+                    "@{} ({})",
+                    sanitize_terminal_text(&me.username, false),
+                    me.id
+                );
+                println!("Server:  {}", sanitize_terminal_text(api.base_url(), false));
+                println!("Profile: {}", sanitize_terminal_text(&profile, false));
             }
             Ok(0)
         }
@@ -284,7 +320,8 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                 };
                 println!(
                     "Sent to {} (#{} · {status})",
-                    resolved.peer_label, msg.seq
+                    sanitize_terminal_text(&resolved.peer_label, false),
+                    msg.seq
                 );
             }
             Ok(0)
@@ -347,17 +384,11 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             Ok(0)
         }
 
-        Command::AdminValidation { admin_token } => {
-            let token = resolve_admin_token(admin_token)?;
-            let server_url = explicit_server
-                .or_else(|| {
-                    load_session(&config_dir, &profile)
-                        .ok()
-                        .flatten()
-                        .map(|s| s.server_url)
-                })
-                .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = ApiClient::new(&server_url)?;
+        Command::AdminValidation { token_source } => {
+            let token = resolve_admin_token(token_source)?;
+            // Never implicitly reuse a user profile's server_url for ADMIN_TOKEN.
+            let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
+            let api = build_client(&server_url)?;
             let stats = api.storage_validation(&token).await?;
             if json_output {
                 print_json(&stats)?;
@@ -367,17 +398,11 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             Ok(0)
         }
 
-        Command::AdminAudit { admin_token } => {
-            let token = resolve_admin_token(admin_token)?;
-            let server_url = explicit_server
-                .or_else(|| {
-                    load_session(&config_dir, &profile)
-                        .ok()
-                        .flatten()
-                        .map(|s| s.server_url)
-                })
-                .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = ApiClient::new(&server_url)?;
+        Command::AdminAudit { token_source } => {
+            let token = resolve_admin_token(token_source)?;
+            // Never implicitly reuse a user profile's server_url for ADMIN_TOKEN.
+            let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
+            let api = build_client(&server_url)?;
             let report = api.storage_audit(&token).await?;
             if json_output {
                 print_json(&report)?;
@@ -509,15 +534,15 @@ async fn run_interactive_chat(
     if !json_output {
         println!(
             "Connected to {} as @{} — chatting with {}. Type a message or /help, /quit.",
-            api.base_url(),
-            saved.user.username,
-            resolved.peer_label
+            sanitize_terminal_text(api.base_url(), false),
+            sanitize_terminal_text(&saved.user.username, false),
+            sanitize_terminal_text(&resolved.peer_label, false)
         );
         let _ = io::stdout().flush();
     }
 
-    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut pending_acks: HashMap<String, String> = HashMap::new();
+    let mut stdin_reader = BufReader::new(tokio::io::stdin());
+    let mut pending_acks: HashSet<String> = HashSet::new();
 
     loop {
         tokio::select! {
@@ -541,7 +566,10 @@ async fn run_interactive_chat(
                                 )?;
                             }
                             Err(err) => {
-                                eprintln!("warning: ignored malformed frame: {err}");
+                                eprintln!(
+                                    "warning: ignored malformed frame: {}",
+                                    sanitize_terminal_text(&err.to_string(), false)
+                                );
                             }
                         }
                     }
@@ -557,9 +585,9 @@ async fn run_interactive_chat(
                     }
                 }
             }
-            line_res = stdin_lines.next_line() => {
+            line_res = read_bounded_line(&mut stdin_reader, MAX_MESSAGE_BYTES + 2) => {
                 match line_res {
-                    Ok(Some(raw_line)) => {
+                    Ok(BoundedLine::Line(raw_line)) => {
                         let line = raw_line.trim_end_matches('\r');
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
@@ -584,7 +612,7 @@ async fn run_interactive_chat(
                             continue;
                         }
                         if let Err(err) = validate_message_body(line) {
-                            eprintln!("error: {}", err.message);
+                            eprintln!("error: {}", sanitize_terminal_text(&err.message, false));
                             continue;
                         }
                         let client_msg_id = Uuid::new_v4().to_string();
@@ -601,9 +629,13 @@ async fn run_interactive_chat(
                             .send(WsMessage::Text(encoded.into()))
                             .await
                             .map_err(|err| CliFailure::error(format!("failed to send frame: {err}")))?;
-                        pending_acks.insert(client_msg_id, line.to_string());
+                        pending_acks.insert(client_msg_id);
                     }
-                    Ok(None) => break,
+                    Ok(BoundedLine::TooLong) => {
+                        eprintln!("error: message body exceeds maximum size of {MAX_MESSAGE_BYTES} bytes");
+                        continue;
+                    }
+                    Ok(BoundedLine::Eof) => break,
                     Err(err) => {
                         return Err(CliFailure::error(format!("stdin read error: {err}")));
                     }
@@ -642,13 +674,73 @@ async fn run_interactive_chat(
     Ok(())
 }
 
+enum BoundedLine {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+/// Reads a single `\n`-delimited line from an async buffered reader without ever
+/// buffering more than `max_bytes` in memory. If a line exceeds `max_bytes`, the
+/// remainder of the line up to the next `\n` (or EOF) is discarded cleanly.
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if overflow {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            let text = String::from_utf8(buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(BoundedLine::Line(text));
+        }
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            if !overflow {
+                if buf.len().saturating_add(nl_pos) > max_bytes {
+                    overflow = true;
+                } else {
+                    buf.extend_from_slice(&available[..nl_pos]);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            if overflow {
+                return Ok(BoundedLine::TooLong);
+            }
+            let text = String::from_utf8(buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(BoundedLine::Line(text));
+        } else {
+            let chunk_len = available.len();
+            if !overflow {
+                if buf.len().saturating_add(chunk_len) > max_bytes {
+                    overflow = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(available);
+                }
+            }
+            reader.consume(chunk_len);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_chat_frame(
     frame: &ServerWsMessage,
     conv_id: Uuid,
     saved: &SavedSession,
     users_by_id: &mut HashMap<Uuid, String>,
-    pending_acks: &mut HashMap<String, String>,
+    pending_acks: &mut HashSet<String>,
     oldest_seq: &mut Option<i64>,
     newest_seq: &mut i64,
     json_output: bool,
@@ -686,11 +778,12 @@ fn handle_chat_frame(
             } else if !json_output {
                 let sender = users_by_id
                     .get(&message.sender_id)
-                    .map(|n| format!("@{n}"))
+                    .map(|n| format!("@{}", sanitize_terminal_text(n, false)))
                     .unwrap_or_else(|| message.sender_id.to_string()[..8].to_string());
                 println!(
                     "[other chat {sender} #{}]: {}",
-                    message.seq, message.body
+                    message.seq,
+                    sanitize_terminal_text(&message.body, false)
                 );
                 let _ = io::stdout().flush();
             }
@@ -724,7 +817,11 @@ fn handle_chat_frame(
                 pending_acks.remove(cid);
             }
             if !json_output {
-                eprintln!("server error ({code}): {message}");
+                eprintln!(
+                    "server error ({}): {}",
+                    sanitize_terminal_text(code, false),
+                    sanitize_terminal_text(message, false)
+                );
             }
         }
     }
@@ -833,7 +930,10 @@ where
         }
         other => {
             if !json_output {
-                eprintln!("unknown command '{other}' — try /help or /quit");
+                eprintln!(
+                    "unknown command '{}' — try /help or /quit",
+                    sanitize_terminal_text(other, false)
+                );
             }
             Ok(SlashOutcome::Continue)
         }
@@ -866,7 +966,11 @@ async fn run_watch(
                                 } else {
                                     match &frame {
                                         ServerWsMessage::Connected { user } => {
-                                            println!("connected as @{} ({})", user.username, user.id);
+                                            println!(
+                                                "connected as @{} ({})",
+                                                sanitize_terminal_text(&user.username, false),
+                                                user.id
+                                            );
                                         }
                                         ServerWsMessage::Message { message } => {
                                             println!(
@@ -892,14 +996,21 @@ async fn run_watch(
                                         }
                                         ServerWsMessage::Pong => println!("pong"),
                                         ServerWsMessage::Error { code, message, .. } => {
-                                            eprintln!("server error ({code}): {message}");
+                                            eprintln!(
+                                                "server error ({}): {}",
+                                                sanitize_terminal_text(code, false),
+                                                sanitize_terminal_text(message, false)
+                                            );
                                         }
                                     }
                                     let _ = io::stdout().flush();
                                 }
                             }
                             Err(err) => {
-                                eprintln!("warning: ignored malformed frame: {err}");
+                                eprintln!(
+                                    "warning: ignored malformed frame: {}",
+                                    sanitize_terminal_text(&err.to_string(), false)
+                                );
                             }
                         }
                     }
@@ -957,17 +1068,57 @@ fn resolve_explicit_server(global: &GlobalOptions) -> Result<Option<String>, Cli
     }
 }
 
-fn resolve_admin_token(explicit: Option<String>) -> Result<String, CliFailure> {
-    let token = explicit
-        .or_else(|| std::env::var("ADMIN_TOKEN").ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
+fn resolve_admin_token(source: AdminTokenSource) -> Result<String, CliFailure> {
+    let raw = match source {
+        AdminTokenSource::Env => std::env::var("ADMIN_TOKEN").ok().ok_or_else(|| {
             CliFailure::error(
-                "missing admin token: pass --admin-token <TOKEN> or set ADMIN_TOKEN",
+                "missing admin token: set ADMIN_TOKEN, or pass --admin-token-stdin / --admin-token-file <PATH>",
             )
-        })?;
+        })?,
+        AdminTokenSource::Stdin => read_bounded_secret(io::stdin(), "stdin")?,
+        AdminTokenSource::File(path) => {
+            let meta = std::fs::symlink_metadata(&path).map_err(|err| {
+                CliFailure::error(format!(
+                    "failed to inspect admin token file '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CliFailure::error(format!(
+                    "admin token path '{}' must be a regular file (not a symlink)",
+                    path.display()
+                )));
+            }
+            let file = std::fs::File::open(&path).map_err(|err| {
+                CliFailure::error(format!(
+                    "failed to open admin token file '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            read_bounded_secret(file, &path.display().to_string())?
+        }
+    };
+
+    let token = raw.trim().to_string();
+    if token.is_empty() {
+        return Err(CliFailure::error("admin token cannot be empty"));
+    }
     Ok(token)
+}
+
+fn read_bounded_secret<R: Read>(reader: R, label: &str) -> Result<String, CliFailure> {
+    let mut buf = Vec::new();
+    reader
+        .take((MAX_ADMIN_TOKEN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| CliFailure::error(format!("failed to read admin token from {label}: {err}")))?;
+    if buf.len() > MAX_ADMIN_TOKEN_BYTES {
+        return Err(CliFailure::error(format!(
+            "admin token from {label} exceeds maximum size of {MAX_ADMIN_TOKEN_BYTES} bytes"
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|err| CliFailure::error(format!("admin token from {label} is not valid UTF-8: {err}")))
 }
 
 fn require_session(
@@ -988,7 +1139,7 @@ fn require_session(
             saved.server_url
         )));
     }
-    let api = ApiClient::new(&saved.server_url)?;
+    let api = build_client(&saved.server_url)?;
     Ok((api, saved))
 }
 
@@ -1019,10 +1170,18 @@ fn validate_message_body(body: &str) -> Result<(), CliFailure> {
 }
 
 fn read_message_from_stdin() -> Result<String, CliFailure> {
-    let mut buf = String::new();
+    let mut bytes = Vec::new();
     io::stdin()
-        .read_to_string(&mut buf)
+        .take((MAX_MESSAGE_BYTES + 3) as u64)
+        .read_to_end(&mut bytes)
         .map_err(|err| CliFailure::error(format!("failed to read message from stdin: {err}")))?;
+    if bytes.len() > MAX_MESSAGE_BYTES + 2 {
+        return Err(CliFailure::error(format!(
+            "message body exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
+        )));
+    }
+    let buf = String::from_utf8(bytes)
+        .map_err(|err| CliFailure::error(format!("message from stdin is not valid UTF-8: {err}")))?;
     // Trim a single trailing newline produced by `echo` / heredocs.
     let trimmed = buf
         .strip_suffix("\r\n")

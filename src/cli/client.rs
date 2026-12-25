@@ -102,6 +102,32 @@ pub fn ws_url_for(normalized_base: &str) -> Result<String, ClientError> {
     Ok(format!("{rest}/ws"))
 }
 
+/// Maximum HTTP response payload accepted by the CLI (8 MiB).
+pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Returns `true` when `normalized_url` uses unencrypted `http://` to a host
+/// other than loopback (`localhost`, `127.0.0.1`, `::1`).
+pub fn is_cleartext_non_loopback(normalized_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(normalized_url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return !ip.is_loopback();
+    }
+    true
+}
+
 #[derive(Debug, Clone)]
 pub struct ApiClient {
     base_url: String,
@@ -114,6 +140,7 @@ impl ApiClient {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| ClientError::Network(err.to_string()))?;
         Ok(Self { base_url, http })
@@ -135,10 +162,7 @@ impl ApiClient {
             .await
             .map_err(|err| ClientError::Network(err.to_string()))?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
+        let text = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
         if (status.is_success() || status == StatusCode::SERVICE_UNAVAILABLE)
             && let Ok(parsed) = serde_json::from_str::<HealthStatus>(&text)
         {
@@ -181,10 +205,7 @@ impl ApiClient {
         if status.is_success() {
             return Ok(());
         }
-        let text = resp
-            .text()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
+        let text = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
         Err(parse_error_body(status, &text))
     }
 
@@ -346,25 +367,57 @@ impl ApiClient {
         let mut request = ws_url
             .into_client_request()
             .map_err(|err| ClientError::WebSocket(err.to_string()))?;
-        let auth_val = HeaderValue::from_str(&format!("Bearer {token}"))
+        let mut auth_val = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|err| ClientError::WebSocket(format!("invalid bearer token header: {err}")))?;
+        auth_val.set_sensitive(true);
         request.headers_mut().insert(AUTHORIZATION, auth_val);
 
-        let (stream, _) = connect_async(request)
+        let (stream, _) = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(request))
             .await
+            .map_err(|_| {
+                ClientError::WebSocket(format!(
+                    "connection timed out after {}s",
+                    WS_CONNECT_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(|err| ClientError::WebSocket(err.to_string()))?;
         Ok(stream)
     }
+}
+
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, ClientError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(ClientError::Decode(format!(
+            "server response exceeds maximum size of {max_bytes} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| ClientError::Network(err.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ClientError::Decode(format!(
+                "server response exceeds maximum size of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf)
+        .map_err(|err| ClientError::Decode(format!("invalid UTF-8 response body: {err}")))
 }
 
 async fn decode_json<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
 ) -> Result<T, ClientError> {
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|err| ClientError::Network(err.to_string()))?;
+    let text = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
     if status.is_success() {
         serde_json::from_str::<T>(&text).map_err(|err| ClientError::Decode(err.to_string()))
     } else {
@@ -424,5 +477,15 @@ mod tests {
             ws_url_for("https://chat.example.com").unwrap(),
             "wss://chat.example.com/ws"
         );
+    }
+
+    #[test]
+    fn detects_cleartext_non_loopback_urls() {
+        assert!(!is_cleartext_non_loopback("http://127.0.0.1:8080"));
+        assert!(!is_cleartext_non_loopback("http://localhost:8080"));
+        assert!(!is_cleartext_non_loopback("http://[::1]:8080"));
+        assert!(!is_cleartext_non_loopback("https://chat.example.com"));
+        assert!(is_cleartext_non_loopback("http://192.168.1.50:8080"));
+        assert!(is_cleartext_non_loopback("http://chat.example.com"));
     }
 }

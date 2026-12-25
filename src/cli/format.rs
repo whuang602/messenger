@@ -7,6 +7,112 @@ use crate::cli::client::HealthStatus;
 use crate::models::{Conversation, Message, User};
 use crate::storage::{AuditReport, ValidationStats};
 
+/// Strips ANSI CSI/OSC/DCS/2-byte escape sequences, C0/C1 control characters,
+/// DEL, and Unicode BiDi override/isolate formatting characters so untrusted
+/// remote text cannot spoof terminal output or execute terminal control sequences.
+pub fn sanitize_terminal_text(input: &str, allow_newlines: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            // 7-bit ESC sequences (CSI, OSC, DCS/SOS/PM/APC, or 2-byte ESC sequences)
+            '\x1b' => {
+                match chars.peek().copied() {
+                    // CSI: ESC [ <params/intermediates 0x20..=0x3F>* <final 0x40..=0x7E>
+                    Some('[') => {
+                        chars.next();
+                        for c in chars.by_ref() {
+                            if ('\x40'..='\x7e').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    // OSC: ESC ] ... (BEL | ST)
+                    Some(']') => {
+                        chars.next();
+                        consume_string_terminator(&mut chars, true);
+                    }
+                    // DCS (P), SOS (X), PM (^), APC (_): terminated by ST (ESC \)
+                    Some('P' | 'X' | '^' | '_') => {
+                        chars.next();
+                        consume_string_terminator(&mut chars, false);
+                    }
+                    // Other 2-byte (or intermediate + final) ESC sequence
+                    Some(_) => {
+                        let next = chars.next().unwrap();
+                        if (' '..='/').contains(&next) {
+                            for c in chars.by_ref() {
+                                if ('0'..='~').contains(&c) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            // 8-bit C1 CSI
+            '\u{009b}' => {
+                for c in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 OSC / DCS / SOS / PM / APC
+            '\u{009d}' => consume_string_terminator(&mut chars, true),
+            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                consume_string_terminator(&mut chars, false);
+            }
+            '\n' => {
+                if allow_newlines {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+            }
+            '\t' => out.push(' '),
+            c if is_unsafe_terminal_char(c) => {}
+            c => out.push(c),
+        }
+    }
+
+    out
+}
+
+fn consume_string_terminator<I: Iterator<Item = char>>(
+    chars: &mut std::iter::Peekable<I>,
+    allow_bel: bool,
+) {
+    while let Some(c) = chars.next() {
+        if (allow_bel && c == '\x07') || c == '\u{009c}' {
+            break;
+        }
+        if c == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+fn is_unsafe_terminal_char(c: char) -> bool {
+    let cp = c as u32;
+    // C0 controls (0x00..=0x1F), DEL (0x7F), C1 controls (0x80..=0x9F)
+    if cp <= 0x1F || (0x7F..=0x9F).contains(&cp) {
+        return true;
+    }
+    // Unicode bidirectional formatting / override / isolate controls
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
 pub fn format_local_time(ts: DateTime<Utc>) -> String {
     ts.with_timezone(&Local).format("%H:%M").to_string()
 }
@@ -26,13 +132,14 @@ pub fn format_bytes(bytes: Option<u64>) -> String {
 
 pub fn format_health(server_url: &str, h: &HealthStatus) -> String {
     format!(
-        "Server:       {server_url}\n\
+        "Server:       {}\n\
          Status:       {}\n\
          PostgreSQL:   {}\n\
          Online users: {}\n\
          db-engine:    {}",
-        h.status,
-        h.postgres,
+        sanitize_terminal_text(server_url, false),
+        sanitize_terminal_text(&h.status, false),
+        sanitize_terminal_text(&h.postgres, false),
         h.online_users,
         format_bytes(h.custom_db_file_bytes)
     )
@@ -46,7 +153,8 @@ pub fn format_users(users: &[User], me_id: Uuid) -> String {
     lines.push(format!("{:<24} {:<38} CREATED", "USERNAME", "ID"));
     for u in users {
         let marker = if u.id == me_id { " (you)" } else { "" };
-        let name = format!("@{}{}", u.username, marker);
+        let clean_name = sanitize_terminal_text(&u.username, false);
+        let name = format!("@{clean_name}{marker}");
         lines.push(format!(
             "{:<24} {:<38} {}",
             name,
@@ -76,7 +184,7 @@ pub fn format_conversations(
             .map(|id| {
                 users_by_id
                     .get(&id)
-                    .map(|name| format!("@{name}"))
+                    .map(|name| format!("@{}", sanitize_terminal_text(name, false)))
                     .unwrap_or_else(|| id.to_string())
             })
             .unwrap_or_else(|| "(group)".into());
@@ -102,7 +210,7 @@ pub fn format_message_line(
     } else {
         users_by_id
             .get(&msg.sender_id)
-            .map(|name| format!("@{name}"))
+            .map(|name| format!("@{}", sanitize_terminal_text(name, false)))
             .unwrap_or_else(|| msg.sender_id.to_string()[..8].to_string())
     };
     let receipt = if msg.sender_id == me_id {
@@ -114,7 +222,8 @@ pub fn format_message_line(
     } else {
         ""
     };
-    format!("[{time}] #{:<4} {}: {}{receipt}", msg.seq, sender, msg.body)
+    let safe_body = sanitize_terminal_text(&msg.body, true);
+    format!("[{time}] #{:<4} {}: {safe_body}{receipt}", msg.seq, sender)
 }
 
 pub fn format_history(
@@ -124,8 +233,9 @@ pub fn format_history(
     me_id: Uuid,
     users_by_id: &HashMap<Uuid, String>,
 ) -> String {
+    let safe_peer = sanitize_terminal_text(peer_label, false);
     if messages.is_empty() {
-        return format!("No messages with {peer_label} yet.");
+        return format!("No messages with {safe_peer} yet.");
     }
     let mut lines = Vec::new();
     let mut last_date = String::new();
@@ -183,9 +293,9 @@ pub fn format_validation_stats(stats: &ValidationStats) -> String {
                 "\n  - [{}] {:?} on {} ({}): {}",
                 ev.timestamp.to_rfc3339(),
                 ev.kind,
-                ev.operation,
-                ev.key_or_id,
-                ev.details
+                sanitize_terminal_text(&ev.operation, false),
+                sanitize_terminal_text(&ev.key_or_id, false),
+                sanitize_terminal_text(&ev.details, false)
             ));
         }
     }
@@ -216,9 +326,33 @@ pub fn format_audit_report(report: &AuditReport) -> String {
         for d in &report.discrepancies {
             out.push_str(&format!(
                 "\n  - {}:{} — {}",
-                d.entity_type, d.entity_id, d.issue
+                sanitize_terminal_text(&d.entity_type, false),
+                sanitize_terminal_text(&d.entity_id, false),
+                sanitize_terminal_text(&d.issue, false)
             ));
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_ansi_csi_osc_c0_c1_and_bidi() {
+        let evil = "hi \x1b[31mred\x1b[0m \x1b]52;c;YWJj\x07 \x1b]0;title\x1b\\ \r\x08\x07\u{009b}2J\u{202e}spoof\u{202c}\u{2066}iso\u{2069} ok";
+        let cleaned = sanitize_terminal_text(evil, false);
+        assert_eq!(cleaned, "hi red   spoofiso ok");
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\r'));
+        assert!(!cleaned.contains('\x07'));
+        assert!(!cleaned.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn sanitize_respects_allow_newlines() {
+        assert_eq!(sanitize_terminal_text("line1\nline2\t!", true), "line1\nline2 !");
+        assert_eq!(sanitize_terminal_text("line1\nline2\t!", false), "line1 line2 !");
+    }
 }

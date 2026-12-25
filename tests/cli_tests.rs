@@ -311,28 +311,33 @@ async fn cli_end_to_end_rest_profiles_and_admin_parity() {
     assert_eq!(page_before["messages"][0]["seq"], 1);
     assert_eq!(page_before["has_more"], false);
 
-    // 7. Admin validation & 1-to-1 parity audit.
-    let stats = srv
-        .run_json(&[
-            "--server",
-            &srv.base_url,
-            "admin",
-            "validation",
-            "--admin-token",
-            ADMIN_TOKEN,
-        ])
-        .await;
+    // 7. Admin validation (via ADMIN_TOKEN env) & 1-to-1 parity audit (via --admin-token-file).
+    let stats_out = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--json", "--server", &srv.base_url, "admin", "validation"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        stats_out.status.success(),
+        "admin validation failed: {}",
+        String::from_utf8_lossy(&stats_out.stderr)
+    );
+    let stats: Value = serde_json::from_slice(&stats_out.stdout).unwrap();
     assert_eq!(stats["write_errors"], 0);
     assert_eq!(stats["read_mismatches"], 0);
 
+    let token_file = srv.config_dir.path().join("admin_token.txt");
+    std::fs::write(&token_file, format!("{ADMIN_TOKEN}\n")).unwrap();
     let audit = srv
         .run_json(&[
             "--server",
             &srv.base_url,
             "admin",
             "audit",
-            "--admin-token",
-            ADMIN_TOKEN,
+            "--admin-token-file",
+            token_file.to_str().unwrap(),
         ])
         .await;
     assert_eq!(audit["in_sync"], true);
@@ -461,9 +466,68 @@ async fn cli_interactive_chat_and_live_watch_over_websocket() {
     let _ = bob_watch.kill().await;
     let _ = bob_watch.wait().await;
 
-    // Verify full PostgreSQL <-> db-engine parity after WS chat.
-    let audit = srv
-        .run_json(&[
+    // Verify full PostgreSQL <-> db-engine parity after WS chat (via --admin-token-stdin).
+    let mut audit_cmd = srv
+        .cmd()
+        .args([
+            "--json",
+            "--server",
+            &srv.base_url,
+            "admin",
+            "audit",
+            "--admin-token-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = audit_cmd.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{ADMIN_TOKEN}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let audit_out = audit_cmd.wait_with_output().await.unwrap();
+    assert!(
+        audit_out.status.success(),
+        "admin audit via stdin failed: {}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert_eq!(audit["in_sync"], true);
+    assert_eq!(audit["messages_checked"], 1);
+}
+
+#[tokio::test]
+async fn cli_security_hardening_admin_isolation_and_terminal_sanitization() {
+    let srv = CliTestServer::start().await;
+
+    // Register profiles against srv.base_url (non-default port).
+    srv.run_ok(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice",
+        "register",
+        "alice",
+    ])
+    .await;
+    srv.run_ok(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "bob",
+        "register",
+        "bob",
+    ])
+    .await;
+
+    // 1. Passing --admin-token on argv MUST be rejected.
+    let rejected = srv
+        .cmd()
+        .args([
             "--server",
             &srv.base_url,
             "admin",
@@ -471,7 +535,68 @@ async fn cli_interactive_chat_and_live_watch_over_websocket() {
             "--admin-token",
             ADMIN_TOKEN,
         ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!rejected.status.success());
+
+    // 2. Omitting --server on `admin audit` MUST NOT fall back to the default profile's server_url.
+    //    Point a listener on an unused port (nothing listens on 127.0.0.1:8080 in this test, OR
+    //    confirm our test server does NOT receive the request by checking its failure / explicit server).
+    //    Specifically, if we register default profile against a decoy listener and omit --server,
+    //    the decoy must NEVER receive ADMIN_TOKEN.
+    let decoy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_addr = decoy.local_addr().unwrap();
+    let decoy_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let decoy_flag = decoy_seen.clone();
+    let decoy_task = tokio::spawn(async move {
+        if let Ok((_stream, _)) = decoy.accept().await {
+            decoy_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    // Save a session pointing at the decoy server under profile "rogue".
+    let rogue_session = messenger_server::cli::session::SavedSession {
+        server_url: format!("http://{decoy_addr}"),
+        token: "unused-token".into(),
+        user: messenger_server::models::User {
+            id: Uuid::new_v4(),
+            username: "rogue".into(),
+            created_at: messenger_server::models::utc_now_micros(),
+        },
+    };
+    messenger_server::cli::session::save_session(srv.config_dir.path(), "rogue", &rogue_session)
+        .unwrap();
+
+    let _ = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--profile", "rogue", "admin", "audit"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !decoy_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "admin command leaked ADMIN_TOKEN to profile's saved server_url"
+    );
+    decoy_task.abort();
+
+    // 3. Terminal escape sequences and BiDi overrides in message bodies are stripped in human output.
+    let evil_body = "hello \x1b[31mRED\x1b[0m \x1b]52;c;YWJj\x07 \u{202e}spoof";
+    srv.run_ok(&["--profile", "alice", "send", "@bob", evil_body])
         .await;
-    assert_eq!(audit["in_sync"], true);
-    assert_eq!(audit["messages_checked"], 1);
+
+    let human_hist = srv
+        .run_ok(&["--profile", "bob", "history", "@alice"])
+        .await;
+    assert!(human_hist.contains("hello RED  spoof"), "got: {human_hist:?}");
+    assert!(!human_hist.contains('\x1b'));
+    assert!(!human_hist.contains('\x07'));
+    assert!(!human_hist.contains('\u{202e}'));
+
+    // Raw body is still intact in --json (JSON-escaped safely by serde_json).
+    let json_hist = srv
+        .run_json(&["--profile", "bob", "history", "@alice"])
+        .await;
+    assert_eq!(json_hist["messages"][0]["body"], evil_body);
 }

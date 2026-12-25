@@ -18,6 +18,13 @@ pub struct ParsedCli {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminTokenSource {
+    Env,
+    Stdin,
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help(Option<String>),
     Version,
@@ -48,10 +55,10 @@ pub enum Command {
     },
     Watch,
     AdminValidation {
-        admin_token: Option<String>,
+        token_source: AdminTokenSource,
     },
     AdminAudit {
-        admin_token: Option<String>,
+        token_source: AdminTokenSource,
     },
 }
 
@@ -410,16 +417,44 @@ fn parse_admin(args: &[String]) -> Result<Command, String> {
         );
     };
 
-    let mut admin_token: Option<String> = None;
+    let mut token_source: Option<AdminTokenSource> = None;
     let mut i = 1;
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
             "--admin-token" => {
-                admin_token = Some(next_value(args, &mut i, arg)?);
+                return Err(
+                    "--admin-token is disabled because CLI arguments expose secrets in process listings and shell history; set ADMIN_TOKEN or pass --admin-token-stdin / --admin-token-file <PATH>"
+                        .into(),
+                );
             }
             _ if arg.starts_with("--admin-token=") => {
-                admin_token = Some(arg["--admin-token=".len()..].to_string());
+                return Err(
+                    "--admin-token is disabled because CLI arguments expose secrets in process listings and shell history; set ADMIN_TOKEN or pass --admin-token-stdin / --admin-token-file <PATH>"
+                        .into(),
+                );
+            }
+            "--admin-token-stdin" => {
+                if token_source.is_some() {
+                    return Err("cannot combine --admin-token-stdin and --admin-token-file".into());
+                }
+                token_source = Some(AdminTokenSource::Stdin);
+                i += 1;
+            }
+            "--admin-token-file" => {
+                if token_source.is_some() {
+                    return Err("cannot combine --admin-token-stdin and --admin-token-file".into());
+                }
+                let path = next_value(args, &mut i, arg)?;
+                token_source = Some(AdminTokenSource::File(PathBuf::from(path)));
+            }
+            _ if arg.starts_with("--admin-token-file=") => {
+                if token_source.is_some() {
+                    return Err("cannot combine --admin-token-stdin and --admin-token-file".into());
+                }
+                token_source = Some(AdminTokenSource::File(PathBuf::from(
+                    &arg["--admin-token-file=".len()..],
+                )));
                 i += 1;
             }
             _ => {
@@ -428,9 +463,10 @@ fn parse_admin(args: &[String]) -> Result<Command, String> {
         }
     }
 
+    let token_source = token_source.unwrap_or(AdminTokenSource::Env);
     match sub {
-        "validation" | "stats" => Ok(Command::AdminValidation { admin_token }),
-        "audit" => Ok(Command::AdminAudit { admin_token }),
+        "validation" | "stats" => Ok(Command::AdminValidation { token_source }),
+        "audit" => Ok(Command::AdminAudit { token_source }),
         other => Err(format!(
             "unknown admin subcommand '{other}' (expected `validation` or `audit`)"
         )),
@@ -493,15 +529,20 @@ In-chat slash commands:
 "
         .to_string(),
         Some("admin") => "\
-Usage: messenger admin <validation|audit> [--admin-token <TOKEN>]
+Usage: messenger [--server <URL>] admin <validation|audit> [--admin-token-stdin | --admin-token-file <PATH>]
 
 Inspect PostgreSQL <-> db-engine mirrored storage telemetry or run a full
-1-to-1 parity audit. Reads ADMIN_TOKEN from the environment if --admin-token
-is omitted.
+1-to-1 parity audit. Reads ADMIN_TOKEN from the environment by default.
+Never falls back to user profile URLs; pass --server or MESSENGER_SERVER_URL
+to target a non-default server.
 
 Subcommands:
   validation            Show live write/read parity stats and latencies
   audit                 Run a full 1-to-1 scan (exits with code 2 on drift)
+
+Options:
+      --admin-token-stdin        Read ADMIN_TOKEN from standard input
+      --admin-token-file <PATH>  Read ADMIN_TOKEN from a file
 "
         .to_string(),
         _ => format!(
@@ -538,7 +579,7 @@ Examples:
   messenger --profile bob register bob
   messenger send @bob \"Hey Bob!\"
   messenger --profile bob chat @alice
-  messenger admin audit
+  ADMIN_TOKEN=... messenger admin audit
 "
         ),
     }
@@ -609,14 +650,34 @@ mod tests {
     }
 
     #[test]
-    fn parses_admin_commands() {
-        let audit = parse_args(["admin", "audit", "--admin-token", "secret"]).unwrap();
+    fn parses_admin_commands_and_rejects_argv_token() {
+        let audit_env = parse_args(["admin", "audit"]).unwrap();
         assert_eq!(
-            audit.command,
+            audit_env.command,
             Command::AdminAudit {
-                admin_token: Some("secret".into()),
+                token_source: AdminTokenSource::Env,
             }
         );
+
+        let audit_stdin = parse_args(["admin", "audit", "--admin-token-stdin"]).unwrap();
+        assert_eq!(
+            audit_stdin.command,
+            Command::AdminAudit {
+                token_source: AdminTokenSource::Stdin,
+            }
+        );
+
+        let audit_file =
+            parse_args(["admin", "validation", "--admin-token-file", "/tmp/tok"]).unwrap();
+        assert_eq!(
+            audit_file.command,
+            Command::AdminValidation {
+                token_source: AdminTokenSource::File(PathBuf::from("/tmp/tok")),
+            }
+        );
+
+        assert!(parse_args(["admin", "audit", "--admin-token", "secret"]).is_err());
+        assert!(parse_args(["admin", "audit", "--admin-token=secret"]).is_err());
     }
 
     #[test]
