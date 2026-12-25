@@ -371,4 +371,49 @@ mod tests {
         assert_eq!(sanitize_terminal_text("line1\nline2\t!", true), "line1\nline2 !");
         assert_eq!(sanitize_terminal_text("line1\nline2\t!", false), "line1 line2 !");
     }
+
+    #[test]
+    fn format_conversations_sanitizes_preview_before_truncation() {
+        use crate::models::{Conversation, ConversationKind, utc_now_micros};
+
+        let me = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        let conv_id = Uuid::new_v4();
+        let mut users = HashMap::new();
+        users.insert(peer, "bob\x1b[31m".to_string());
+
+        // Long body where an ANSI escape starts right around the 44-char truncation boundary.
+        let body = format!(
+            "{}\x1b[31;1;4mTRUNCATED_ESC_PAYLOAD\x1b[0m",
+            "a".repeat(40)
+        );
+        let summary = ConversationSummary {
+            conversation: Conversation {
+                id: conv_id,
+                kind: ConversationKind::Direct,
+                direct_key: Some(format!("{me}:{peer}")),
+                members: vec![me, peer],
+                last_seq: 3,
+                created_at: utc_now_micros(),
+            },
+            last_read_seq: 1,
+            unread_count: 2,
+            last_message: Some(Message {
+                id: Uuid::new_v4(),
+                conversation_id: conv_id,
+                seq: 3,
+                sender_id: peer,
+                recipient_id: Some(me),
+                content_type: "text/plain".into(),
+                body,
+                created_at: utc_now_micros(),
+                delivered_at: None,
+            }),
+        };
+
+        let rendered = format_conversations(&[summary], me, &users);
+        assert!(!rendered.contains('\x1b'));
+        assert!(rendered.contains("@bob"));
+        assert!(rendered.contains(&format!("{}TRUN…", "a".repeat(40))));
+    }
 }
