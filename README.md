@@ -97,12 +97,13 @@ Errors always use the same JSON envelope:
 | `POST /api/v1/auth/logout` | Bearer | Revoke the current bearer token (deletes the session in both DBs and closes its WebSockets) → `204` |
 | `GET /api/v1/users/me` | Bearer | Current authenticated user |
 | `GET /api/v1/users` | Bearer | List registered users |
-| `GET /api/v1/conversations` | Bearer | List the user's conversations |
+| `GET /api/v1/conversations` | Bearer | List the user's conversations enriched with `last_read_seq`, `unread_count` (excluding own messages), and `last_message`, ordered by newest activity |
 | `POST /api/v1/conversations/direct` | Bearer | Get/create the 1-1 conversation with `peer_user_id` or `peer_username` (if both are given they must refer to the same user). Safe to call concurrently from both sides. |
 | `GET /api/v1/conversations/{id}/messages` | Bearer | Paginated history, see below |
+| `POST /api/v1/conversations/{id}/read` | Bearer | Advance the caller's read cursor `{ "seq": N }` (monotonic, clamped to `last_seq`); broadcasts `read_updated` to the caller's own connected sessions only |
 | `POST /api/v1/messages` | Bearer | Send a 1-1 message → `201 Message`, see below |
 | `GET /api/v1/storage/validation` | Admin bearer | Live Postgres vs `db-engine` parity counters, latencies, queue depth, mirror mode, recent (redacted) discrepancies |
-| `POST /api/v1/storage/audit` | Admin bearer | Full 1-to-1 scan of every row and secondary index; only one audit runs at a time (a concurrent call gets `400`) |
+| `POST /api/v1/storage/audit` | Admin bearer | Full 1-to-1 scan of every row, read cursor, and secondary index; only one audit runs at a time (a concurrent call gets `400`) |
 
 Bearer authentication uses `Authorization: Bearer <token>`; the `Bearer` scheme is matched case-insensitively (`bearer`, `BEARER`, ...) and the token must not contain whitespace.
 
@@ -148,13 +149,15 @@ Also accepts `Authorization: Bearer <token>`. An invalid, missing or revoked tok
 
 **Client → Server:**
 - `{"type": "send_message", "client_msg_id": "opt-id", "recipient_id": "<uuid>", "body": "Hi!"}` (or `"conversation_id"`; optional `"content_type"`)
+- `{"type": "mark_read", "conversation_id": "<uuid>", "seq": 12}`
 - `{"type": "ping"}`
 
 **Server → Client:**
 - `{"type": "connected", "user": {...}}`
-- `{"type": "message", "message": {...}}` — to every connection of the recipient
+- `{"type": "message", "message": {...}}` — to every connection of the recipient, and to the sender's other connected surfaces (excluding the originating WS connection, which receives `message_ack`)
 - `{"type": "message_ack", "client_msg_id": "opt-id", "message": {...}}` — only to the sending connection
 - `{"type": "delivered", "message_id": "<uuid>", "conversation_id": "<uuid>", "delivered_at": "..."}` — to every connection of the sender
+- `{"type": "read_updated", "conversation_id": "<uuid>", "user_id": "<uuid>", "last_read_seq": 12}` — only to the reader's own connected sessions (syncs unread counts across surfaces without leaking read state to peers)
 - `{"type": "pong"}` — only to the pinging connection
 - `{"type": "error", "client_msg_id": "opt-id", "code": "...", "message": "..."}` — only to the originating connection. `client_msg_id` is present when the failed frame carried one. `code` is one of the REST error codes above, or `invalid_frame`, `rate_limited`, `connection_closing`.
 

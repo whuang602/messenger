@@ -4,7 +4,7 @@ use chrono::{DateTime, Local, Utc};
 use uuid::Uuid;
 
 use crate::cli::client::HealthStatus;
-use crate::models::{Conversation, Message, User};
+use crate::models::{ConversationSummary, Message, User};
 use crate::storage::{AuditReport, ValidationStats};
 
 /// Strips ANSI CSI/OSC/DCS/2-byte escape sequences, C0/C1 control characters,
@@ -166,7 +166,7 @@ pub fn format_users(users: &[User], me_id: Uuid) -> String {
 }
 
 pub fn format_conversations(
-    convs: &[Conversation],
+    convs: &[ConversationSummary],
     me_id: Uuid,
     users_by_id: &HashMap<Uuid, String>,
 ) -> String {
@@ -175,8 +175,8 @@ pub fn format_conversations(
     }
     let mut lines = Vec::with_capacity(convs.len() + 1);
     lines.push(format!(
-        "{:<22} {:<8} {:<38} CREATED",
-        "PEER", "MSGS", "CONVERSATION ID"
+        "{:<20} {:<7} {:<6} {:<38} LAST MESSAGE",
+        "PEER", "UNREAD", "MSGS", "CONVERSATION ID"
     ));
     for c in convs {
         let peer = c
@@ -188,15 +188,34 @@ pub fn format_conversations(
                     .unwrap_or_else(|| id.to_string())
             })
             .unwrap_or_else(|| "(group)".into());
+        let preview = match &c.last_message {
+            Some(msg) => {
+                let prefix = if msg.sender_id == me_id { "you: " } else { "" };
+                let flat: String = msg
+                    .body
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                truncate_chars(&format!("{prefix}{flat}"), 44)
+            }
+            None => "-".into(),
+        };
         lines.push(format!(
-            "{:<22} {:<8} {:<38} {}",
-            peer,
-            c.last_seq,
-            c.id,
-            c.created_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+            "{:<20} {:<7} {:<6} {:<38} {}",
+            peer, c.unread_count, c.last_seq, c.id, preview
         ));
     }
     lines.join("\n")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let taken: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
 }
 
 pub fn format_message_line(

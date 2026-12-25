@@ -355,6 +355,14 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                 )
                 .await?;
 
+            if let Some(last) = page.messages.last()
+                && last.seq > 0
+            {
+                let _ = api
+                    .mark_read(&saved.token, resolved.conversation.id, last.seq)
+                    .await;
+            }
+
             if json_output {
                 print_json(&page)?;
             } else {
@@ -367,6 +375,24 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                         saved.user.id,
                         &users_by_id,
                     )
+                );
+            }
+            Ok(0)
+        }
+
+        Command::Read { target, seq } => {
+            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let resolved = resolve_target(&api, &saved, &target).await?;
+            let target_seq = seq.unwrap_or(resolved.conversation.last_seq);
+            let cursor = api
+                .mark_read(&saved.token, resolved.conversation.id, target_seq)
+                .await?;
+            if json_output {
+                print_json(&cursor)?;
+            } else {
+                println!(
+                    "Marked {} read through #{}",
+                    resolved.peer_label, cursor.last_read_seq
                 );
             }
             Ok(0)
@@ -454,7 +480,7 @@ async fn resolve_target(
                 .and_then(|id| users_by_id.get(&id).map(|name| format!("@{name}")))
                 .unwrap_or_else(|| existing.id.to_string());
             return Ok(ResolvedTarget {
-                conversation: existing,
+                conversation: existing.conversation,
                 peer_label,
             });
         }
@@ -509,6 +535,9 @@ async fn run_interactive_chat(
         }
         if let Some(last) = page.messages.last() {
             newest_seq = last.seq;
+            if last.seq > 0 {
+                let _ = api.mark_read(&saved.token, conv_id, last.seq).await;
+            }
         }
         if json_output {
             for msg in &page.messages {
@@ -557,7 +586,7 @@ async fn run_interactive_chat(
                     Some(Ok(WsMessage::Text(text))) => {
                         match serde_json::from_str::<ServerWsMessage>(&text) {
                             Ok(frame) => {
-                                handle_chat_frame(
+                                let mark_read_seq = handle_chat_frame(
                                     &frame,
                                     conv_id,
                                     saved,
@@ -567,6 +596,15 @@ async fn run_interactive_chat(
                                     &mut newest_seq,
                                     json_output,
                                 )?;
+                                if let Some(seq) = mark_read_seq {
+                                    let mark = ClientWsMessage::MarkRead {
+                                        conversation_id: conv_id,
+                                        seq,
+                                    };
+                                    if let Ok(encoded) = serde_json::to_string(&mark) {
+                                        let _ = ws_sink.send(WsMessage::Text(encoded.into())).await;
+                                    }
+                                }
                             }
                             Err(err) => {
                                 eprintln!(
@@ -657,7 +695,7 @@ async fn run_interactive_chat(
         match tokio::time::timeout(remaining, ws_read.next()).await {
             Ok(Some(Ok(WsMessage::Text(text)))) => {
                 if let Ok(frame) = serde_json::from_str::<ServerWsMessage>(&text) {
-                    handle_chat_frame(
+                    let _ = handle_chat_frame(
                         &frame,
                         conv_id,
                         saved,
@@ -769,7 +807,7 @@ fn handle_chat_frame(
     oldest_seq: &mut Option<i64>,
     newest_seq: &mut i64,
     json_output: bool,
-) -> Result<(), CliFailure> {
+) -> Result<Option<i64>, CliFailure> {
     if json_output {
         print_json_line(frame)?;
     }
@@ -800,6 +838,9 @@ fn handle_chat_frame(
                     println!("{}", format_message_line(message, saved.user.id, users_by_id));
                     let _ = io::stdout().flush();
                 }
+                if message.sender_id != saved.user.id && message.seq > 0 {
+                    return Ok(Some(message.seq));
+                }
             } else if !json_output {
                 let sender = users_by_id
                     .get(&message.sender_id)
@@ -827,6 +868,7 @@ fn handle_chat_frame(
                 let _ = io::stdout().flush();
             }
         }
+        ServerWsMessage::ReadUpdated { .. } => {}
         ServerWsMessage::Pong => {
             if !json_output {
                 println!("pong");
@@ -850,7 +892,7 @@ fn handle_chat_frame(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 enum SlashOutcome {
@@ -947,6 +989,11 @@ where
                     println!("{}", format_message_line(msg, saved.user.id, users_by_id));
                 }
             }
+            if let Some(last) = page.messages.last()
+                && last.seq > 0
+            {
+                let _ = api.mark_read(&saved.token, conv_id, last.seq).await;
+            }
             if page.messages.is_empty() && !json_output {
                 println!("(up to date)");
             }
@@ -1017,6 +1064,12 @@ async fn run_watch(
                                                 &conversation_id.to_string()[..8],
                                                 &message_id.to_string()[..8],
                                                 format_local_time(*delivered_at)
+                                            );
+                                        }
+                                        ServerWsMessage::ReadUpdated { conversation_id, last_read_seq, .. } => {
+                                            println!(
+                                                "[read {}] last_read_seq=#{last_read_seq}",
+                                                &conversation_id.to_string()[..8]
                                             );
                                         }
                                         ServerWsMessage::Pong => println!("pong"),

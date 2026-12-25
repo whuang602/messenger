@@ -18,6 +18,15 @@ export interface Conversation {
   members: string[]
   last_seq: number
   created_at: string
+  last_read_seq?: number
+  unread_count?: number
+  last_message?: Message | null
+}
+
+export interface ReadCursor {
+  conversation_id: string
+  user_id: string
+  last_read_seq: number
 }
 
 export interface Message {
@@ -106,6 +115,12 @@ export type ServerWsMessage =
       message_id: string
       conversation_id: string
       delivered_at: string
+    }
+  | {
+      type: 'read_updated'
+      conversation_id: string
+      user_id: string
+      last_read_seq: number
     }
   | { type: 'pong' }
   | {

@@ -4,8 +4,12 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::models::{Conversation, ConversationKind, Message, Session, User};
-use crate::storage::{DeliveryUpdate, NewMessage, StorageError, StorageResult};
+use crate::models::{
+    Conversation, ConversationKind, ConversationSummary, Message, ReadCursor, Session, User,
+};
+use crate::storage::{
+    DeliveryUpdate, NewMessage, ReadCursorUpdate, StorageError, StorageResult,
+};
 
 /// Name of the UNIQUE constraint PostgreSQL generates for `users.username`.
 const USERS_USERNAME_KEY: &str = "users_username_key";
@@ -465,6 +469,206 @@ impl PostgresStore {
             message,
             newly_delivered: false,
         }))
+    }
+
+    /// Lists all conversations for `user_id` enriched with the user's `last_read_seq`,
+    /// server-computed `unread_count` (excluding messages sent by `user_id`), and the
+    /// latest message preview, ordered by newest activity first.
+    pub async fn list_user_conversation_summaries(
+        &self,
+        user_id: Uuid,
+    ) -> StorageResult<Vec<ConversationSummary>> {
+        let rows = sqlx::query(
+            "SELECT c.id, c.kind, c.direct_key, c.last_seq, c.created_at, cm.last_read_seq
+             FROM conversations c
+             INNER JOIN conversation_members cm ON cm.conversation_id = c.id
+             WHERE cm.user_id = $1
+             ORDER BY c.created_at ASC, c.id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let read_seq_by_conv: HashMap<Uuid, i64> = rows
+            .iter()
+            .map(|r| (r.get::<Uuid, _>("id"), r.get::<i64, _>("last_read_seq")))
+            .collect();
+        let conversations = self.rows_to_conversations(rows).await?;
+        let ids: Vec<Uuid> = conversations.iter().map(|c| c.id).collect();
+
+        let unread_rows = sqlx::query(
+            "SELECT m.conversation_id, COUNT(*)::BIGINT AS unread_count
+             FROM messages m
+             INNER JOIN conversation_members cm
+                 ON cm.conversation_id = m.conversation_id
+                AND cm.user_id = $2
+             WHERE m.conversation_id = ANY($1)
+               AND m.seq > cm.last_read_seq
+               AND m.sender_id <> $2
+             GROUP BY m.conversation_id",
+        )
+        .bind(&ids)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut unread_by_conv: HashMap<Uuid, i64> = HashMap::with_capacity(unread_rows.len());
+        for row in unread_rows {
+            unread_by_conv.insert(row.get("conversation_id"), row.get("unread_count"));
+        }
+
+        let last_msg_rows = sqlx::query(
+            "SELECT DISTINCT ON (conversation_id)
+                id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
+             FROM messages
+             WHERE conversation_id = ANY($1)
+             ORDER BY conversation_id ASC, seq DESC",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut last_msg_by_conv: HashMap<Uuid, Message> =
+            HashMap::with_capacity(last_msg_rows.len());
+        for row in last_msg_rows {
+            let msg = row_to_message(row);
+            last_msg_by_conv.insert(msg.conversation_id, msg);
+        }
+
+        let mut summaries: Vec<ConversationSummary> = conversations
+            .into_iter()
+            .map(|conversation| {
+                let id = conversation.id;
+                let last_read_seq = read_seq_by_conv.get(&id).copied().unwrap_or(0);
+                let unread_count = unread_by_conv.remove(&id).unwrap_or(0);
+                let last_message = last_msg_by_conv.remove(&id);
+                ConversationSummary {
+                    conversation,
+                    last_read_seq,
+                    unread_count,
+                    last_message,
+                }
+            })
+            .collect();
+
+        summaries.sort_by(|a, b| {
+            let a_ts = a
+                .last_message
+                .as_ref()
+                .map(|m| m.created_at)
+                .unwrap_or(a.conversation.created_at);
+            let b_ts = b
+                .last_message
+                .as_ref()
+                .map(|m| m.created_at)
+                .unwrap_or(b.conversation.created_at);
+            b_ts.cmp(&a_ts).then(a.conversation.id.cmp(&b.conversation.id))
+        });
+
+        Ok(summaries)
+    }
+
+    /// Monotonically advances `user_id`'s read cursor in `conversation_id`, clamped to
+    /// `conversation.last_seq`. Returns `None` if `user_id` is not a member.
+    pub async fn mark_conversation_read(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+        seq: i64,
+    ) -> StorageResult<Option<ReadCursorUpdate>> {
+        let mut tx = self.pool.begin().await?;
+
+        let row = sqlx::query(
+            "SELECT cm.last_read_seq, c.last_seq
+             FROM conversation_members cm
+             INNER JOIN conversations c ON c.id = cm.conversation_id
+             WHERE cm.conversation_id = $1 AND cm.user_id = $2
+             FOR UPDATE OF cm",
+        )
+        .bind(conversation_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+
+        let old_seq: i64 = row.get("last_read_seq");
+        let max_seq: i64 = row.get("last_seq");
+        let target = seq.clamp(0, max_seq);
+        let new_seq = old_seq.max(target);
+        let advanced = new_seq > old_seq;
+
+        if advanced {
+            sqlx::query(
+                "UPDATE conversation_members
+                 SET last_read_seq = $3
+                 WHERE conversation_id = $1 AND user_id = $2",
+            )
+            .bind(conversation_id)
+            .bind(user_id)
+            .bind(new_seq)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+
+        Ok(Some(ReadCursorUpdate {
+            cursor: ReadCursor {
+                conversation_id,
+                user_id,
+                last_read_seq: new_seq,
+            },
+            advanced,
+        }))
+    }
+
+    pub async fn get_read_cursor(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> StorageResult<Option<ReadCursor>> {
+        let row = sqlx::query(
+            "SELECT last_read_seq
+             FROM conversation_members
+             WHERE conversation_id = $1 AND user_id = $2",
+        )
+        .bind(conversation_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| ReadCursor {
+            conversation_id,
+            user_id,
+            last_read_seq: r.get("last_read_seq"),
+        }))
+    }
+
+    pub async fn list_all_read_cursors(&self) -> StorageResult<Vec<ReadCursor>> {
+        let rows = sqlx::query(
+            "SELECT conversation_id, user_id, last_read_seq
+             FROM conversation_members
+             ORDER BY conversation_id ASC, user_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ReadCursor {
+                conversation_id: r.get("conversation_id"),
+                user_id: r.get("user_id"),
+                last_read_seq: r.get("last_read_seq"),
+            })
+            .collect())
     }
 
     /// Converts conversation rows into `Conversation`s, loading all members with a

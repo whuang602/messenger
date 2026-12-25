@@ -9,12 +9,14 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::models::{Conversation, Message, Session, User, utc_now_micros};
+use crate::models::{
+    Conversation, ConversationSummary, Message, ReadCursor, Session, User, utc_now_micros,
+};
 use crate::storage::custom_db::{CustomDbStore, MirrorWrite, ops};
 use crate::storage::postgres::PostgresStore;
 use crate::storage::{
     AuditDiscrepancy, AuditReport, DeliveryUpdate, DiscrepancyEvent, DiscrepancyKind, MirrorMode,
-    NewMessage, StorageError, StorageResult, ValidationStats,
+    NewMessage, ReadCursorUpdate, StorageError, StorageResult, ValidationStats,
 };
 
 /// Maximum serialized size of a single value snapshot kept in telemetry or audit
@@ -456,6 +458,83 @@ impl MirroredStore {
         Ok(pg_val)
     }
 
+    pub async fn list_user_conversation_summaries(
+        &self,
+        user_id: Uuid,
+    ) -> StorageResult<Vec<ConversationSummary>> {
+        let t0 = Instant::now();
+        let pg_val = self
+            .postgres
+            .list_user_conversation_summaries(user_id)
+            .await?;
+        let pg_elapsed = t0.elapsed();
+        self.shadow_read(
+            "list_user_conversation_summaries",
+            || user_id.to_string(),
+            pg_elapsed,
+            &pg_val,
+            move |e| ops::list_user_conversation_summaries(e, user_id),
+        )
+        .await;
+        Ok(pg_val)
+    }
+
+    /// Monotonically advances `user_id`'s read cursor in `conversation_id` (clamped to
+    /// `conversation.last_seq`). Only strictly advancing updates are mirrored into `db-engine`.
+    pub async fn mark_conversation_read(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+        seq: i64,
+    ) -> StorageResult<Option<ReadCursorUpdate>> {
+        let this = self.clone();
+        detached(async move {
+            let t0 = Instant::now();
+            let update = this
+                .postgres
+                .mark_conversation_read(conversation_id, user_id, seq)
+                .await?;
+            let pg_elapsed = t0.elapsed();
+
+            if let Some(ref update) = update
+                && update.advanced
+            {
+                let cursor = update.cursor.clone();
+                this.mirror_write(
+                    "mark_conversation_read",
+                    format!("{conversation_id}:{user_id}"),
+                    pg_elapsed,
+                    MirrorWrite::PutReadCursor(cursor),
+                )
+                .await;
+            }
+            Ok(update)
+        })
+        .await
+    }
+
+    pub async fn get_read_cursor(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> StorageResult<Option<ReadCursor>> {
+        let t0 = Instant::now();
+        let pg_val = self
+            .postgres
+            .get_read_cursor(conversation_id, user_id)
+            .await?;
+        let pg_elapsed = t0.elapsed();
+        self.shadow_read(
+            "get_read_cursor",
+            || format!("{conversation_id}:{user_id}"),
+            pg_elapsed,
+            &pg_val,
+            move |e| ops::get_read_cursor(e, conversation_id, user_id),
+        )
+        .await;
+        Ok(pg_val)
+    }
+
     // ---- Messages ----
 
     pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<Message> {
@@ -591,7 +670,7 @@ impl MirroredStore {
     // ---- Full 1-to-1 Parity Audit ----
 
     /// Performs an exhaustive 1-to-1 comparison of every user, session,
-    /// conversation, and message — plus the custom DB secondary indexes
+    /// conversation, message, and read cursor — plus the custom DB secondary indexes
     /// (`user_by_name`, `user_convs`, `user_undelivered`) — between PostgreSQL and
     /// `db-engine`.
     ///
@@ -660,7 +739,24 @@ impl MirroredStore {
             &mut discrepancies,
         );
 
-        // 5. Secondary indexes
+        // 5. Read cursors
+        let pg_cursors = self.postgres.list_all_read_cursors().await?;
+        let custom_cursors = self.custom_db.list_all_read_cursors().await?;
+        compare_maps(
+            "read_cursor",
+            pg_cursors
+                .iter()
+                .map(|c| (format!("{}:{}", c.conversation_id, c.user_id), c))
+                .collect(),
+            custom_cursors
+                .iter()
+                .map(|c| (format!("{}:{}", c.conversation_id, c.user_id), c))
+                .collect(),
+            |id| id.to_string(),
+            &mut discrepancies,
+        );
+
+        // 6. Secondary indexes
         self.audit_secondary_indexes(&pg_users, &pg_convs, &pg_msgs, &mut discrepancies)
             .await?;
 

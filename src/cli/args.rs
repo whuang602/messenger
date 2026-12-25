@@ -53,6 +53,10 @@ pub enum Command {
         target: String,
         history: usize,
     },
+    Read {
+        target: String,
+        seq: Option<i64>,
+    },
     Watch,
     AdminValidation {
         token_source: AdminTokenSource,
@@ -193,6 +197,7 @@ where
         "send" => parse_send(sub_args)?,
         "history" | "messages" | "log" => parse_history(sub_args)?,
         "chat" => parse_chat(sub_args)?,
+        "read" => parse_read(sub_args)?,
         "watch" => {
             ensure_no_args("watch", sub_args)?;
             Command::Watch
@@ -409,6 +414,51 @@ fn parse_chat(args: &[String]) -> Result<Command, String> {
     Ok(Command::Chat { target, history })
 }
 
+fn parse_read(args: &[String]) -> Result<Command, String> {
+    let mut target: Option<String> = None;
+    let mut seq: Option<i64> = None;
+
+    let mut i = 0;
+    let mut after_dd = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd {
+            match arg.as_str() {
+                "--seq" => {
+                    let v = next_value(args, &mut i, arg)?;
+                    seq = Some(parse_i64(&v, arg)?);
+                    continue;
+                }
+                _ if arg.starts_with("--seq=") => {
+                    seq = Some(parse_i64(&arg["--seq=".len()..], "--seq")?);
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!("unknown option '{arg}' for `read`"));
+                }
+                _ => {}
+            }
+        }
+        if target.is_some() {
+            return Err(format!("unexpected argument '{arg}' for `read`"));
+        }
+        target = Some(arg.clone());
+        i += 1;
+    }
+
+    let target = target.ok_or_else(|| {
+        "missing target: usage `messenger read <@user|conversation-id> [--seq N]`".to_string()
+    })?;
+
+    Ok(Command::Read { target, seq })
+}
+
 fn parse_admin(args: &[String]) -> Result<Command, String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
@@ -504,12 +554,20 @@ Examples:
         Some("history") | Some("messages") | Some("log") => "\
 Usage: messenger history [OPTIONS] <@username|conversation-id>
 
-Show message history for a direct conversation (ascending sequence order).
+Show message history for a direct conversation (ascending sequence order) and
+advance your server-side read cursor to the newest displayed message.
 
 Options:
   -n, --limit <N>       Maximum messages to fetch (default: 50, max: 200)
       --before-seq <N>  Fetch messages with seq < N (walk backwards)
       --after-seq <N>   Fetch messages with seq > N (walk forwards)
+"
+        .to_string(),
+        Some("read") => "\
+Usage: messenger read [OPTIONS] <@username|conversation-id>
+
+Mark a conversation read up to --seq <N> (defaults to the conversation's latest
+message) and synchronize unread state across all your connected surfaces.
 "
         .to_string(),
         Some("chat") => "\
@@ -567,9 +625,10 @@ Commands:
   logout                  Revoke the current session and remove local token
   whoami                  Show the authenticated user and active profile
   users                   List registered users
-  chats                   List your conversations (aliases: conversations, ls)
+  chats                   List your conversations with unread counts & previews
   send <target> [msg...]  Send a 1-1 message (reads stdin if msg omitted or `-`)
   history <target>        Show conversation history (aliases: messages, log)
+  read <target>           Mark a conversation read across all connected surfaces
   chat <target>           Open an interactive live 1-1 WebSocket chat
   watch                   Stream all live WebSocket events (NDJSON with --json)
   admin <subcommand>      Run storage parity `validation` or `audit`

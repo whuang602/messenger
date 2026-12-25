@@ -9,7 +9,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use uuid::Uuid;
 
-use crate::models::{Conversation, Message, User};
+use crate::models::{Conversation, ConversationSummary, Message, ReadCursor, User};
 use crate::routes::{
     AuthResponse, ConversationsListResponse, MessagesListResponse, UsersListResponse,
 };
@@ -232,7 +232,10 @@ impl ApiClient {
         Ok(list.users)
     }
 
-    pub async fn list_conversations(&self, token: &str) -> Result<Vec<Conversation>, ClientError> {
+    pub async fn list_conversations(
+        &self,
+        token: &str,
+    ) -> Result<Vec<ConversationSummary>, ClientError> {
         let resp = self
             .http
             .get(self.url("/api/v1/conversations"))
@@ -242,6 +245,23 @@ impl ApiClient {
             .map_err(|err| ClientError::Network(err.to_string()))?;
         let list: ConversationsListResponse = decode_json(resp).await?;
         Ok(list.conversations)
+    }
+
+    pub async fn mark_read(
+        &self,
+        token: &str,
+        conversation_id: Uuid,
+        seq: i64,
+    ) -> Result<ReadCursor, ClientError> {
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/conversations/{conversation_id}/read")))
+            .bearer_auth(token)
+            .json(&json!({ "seq": seq }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
     }
 
     pub async fn create_direct_by_username(

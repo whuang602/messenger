@@ -41,9 +41,15 @@ impl Drop for UnregisterGuard {
     }
 }
 
-struct PendingSend {
-    client_msg_id: Option<String>,
-    input: SendMessageInput,
+enum PendingCommand {
+    SendMessage {
+        client_msg_id: Option<String>,
+        input: SendMessageInput,
+    },
+    MarkRead {
+        conversation_id: Uuid,
+        seq: i64,
+    },
 }
 
 pub async fn ws_handler(
@@ -145,43 +151,77 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
     let last_seen_ms = Arc::new(AtomicU64::new(0));
     let (local_shutdown_tx, local_shutdown_rx) = watch::channel(false);
 
-    // 3. Sequential per-connection send worker so disconnecting mid-send never aborts
-    // an in-flight Postgres + db-engine write, while keeping message ordering intact
-    // and keeping the reader responsive to Ping/Pong/Close frames.
-    let (send_tx, mut send_rx) = mpsc::channel::<PendingSend>(INBOUND_SEND_QUEUE_CAPACITY);
+    // 3. Sequential per-connection command worker so disconnecting mid-send never aborts
+    // an in-flight Postgres + db-engine write, while keeping message & read-cursor ordering
+    // intact and keeping the reader responsive to Ping/Pong/Close frames.
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<PendingCommand>(INBOUND_SEND_QUEUE_CAPACITY);
     let worker_state = state.clone();
     tokio::spawn(async move {
-        while let Some(pending) = send_rx.recv().await {
-            let client_msg_id = pending.client_msg_id;
-            match worker_state.send_direct_message(user_id, pending.input).await {
-                Ok(message) => {
-                    worker_state.hub.send_to_conn(
-                        user_id,
-                        conn_id,
-                        ServerWsMessage::MessageAck {
-                            client_msg_id,
-                            message,
-                        },
-                    );
-                }
-                Err(err) => {
-                    if let AppError::Internal(ref detail) = err {
-                        tracing::error!(
-                            user_id = %user_id,
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                PendingCommand::SendMessage {
+                    client_msg_id,
+                    input,
+                } => match worker_state
+                    .send_direct_message_from_conn(user_id, Some(conn_id), input)
+                    .await
+                {
+                    Ok(message) => {
+                        worker_state.hub.send_to_conn(
+                            user_id,
                             conn_id,
-                            detail = %detail,
-                            "websocket send_message internal error"
+                            ServerWsMessage::MessageAck {
+                                client_msg_id,
+                                message,
+                            },
                         );
                     }
-                    worker_state.hub.send_to_conn(
-                        user_id,
-                        conn_id,
-                        ServerWsMessage::Error {
-                            client_msg_id,
-                            code: err.code().to_string(),
-                            message: err.client_message(),
-                        },
-                    );
+                    Err(err) => {
+                        if let AppError::Internal(ref detail) = err {
+                            tracing::error!(
+                                user_id = %user_id,
+                                conn_id,
+                                detail = %detail,
+                                "websocket send_message internal error"
+                            );
+                        }
+                        worker_state.hub.send_to_conn(
+                            user_id,
+                            conn_id,
+                            ServerWsMessage::Error {
+                                client_msg_id,
+                                code: err.code().to_string(),
+                                message: err.client_message(),
+                            },
+                        );
+                    }
+                },
+                PendingCommand::MarkRead {
+                    conversation_id,
+                    seq,
+                } => {
+                    if let Err(err) = worker_state
+                        .mark_conversation_read(user_id, conversation_id, seq)
+                        .await
+                    {
+                        if let AppError::Internal(ref detail) = err {
+                            tracing::error!(
+                                user_id = %user_id,
+                                conn_id,
+                                detail = %detail,
+                                "websocket mark_read internal error"
+                            );
+                        }
+                        worker_state.hub.send_to_conn(
+                            user_id,
+                            conn_id,
+                            ServerWsMessage::Error {
+                                client_msg_id: None,
+                                code: err.code().to_string(),
+                                message: err.client_message(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -255,7 +295,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
         let _ = writer_shutdown_tx.send(true);
     });
 
-    // 5. Inbound reader loop handling client frames (send_message, ping, pong, close).
+    // 5. Inbound reader loop handling client frames (send_message, mark_read, ping, pong, close).
     let reader_state = state.clone();
     let mut reader_local_shutdown = local_shutdown_rx;
     let mut reader_hub_shutdown = hub_shutdown_rx;
@@ -298,7 +338,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
                                 content_type,
                                 client_msg_id: client_msg_id.clone(),
                             };
-                            if let Err(err) = send_tx.try_send(PendingSend {
+                            if let Err(err) = cmd_tx.try_send(PendingCommand::SendMessage {
                                 client_msg_id: client_msg_id.clone(),
                                 input,
                             }) {
@@ -315,6 +355,33 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
                                     conn_id,
                                     ServerWsMessage::Error {
                                         client_msg_id,
+                                        code: code.into(),
+                                        message: message.into(),
+                                    },
+                                );
+                            }
+                        }
+                        Ok(ClientWsMessage::MarkRead {
+                            conversation_id,
+                            seq,
+                        }) => {
+                            if let Err(err) = cmd_tx.try_send(PendingCommand::MarkRead {
+                                conversation_id,
+                                seq,
+                            }) {
+                                let (code, message) = match err {
+                                    mpsc::error::TrySendError::Full(_) => {
+                                        ("rate_limited", "too many pending commands")
+                                    }
+                                    mpsc::error::TrySendError::Closed(_) => {
+                                        ("connection_closing", "connection is closing")
+                                    }
+                                };
+                                reader_state.hub.send_to_conn(
+                                    user_id,
+                                    conn_id,
+                                    ServerWsMessage::Error {
+                                        client_msg_id: None,
                                         code: code.into(),
                                         message: message.into(),
                                     },
@@ -339,7 +406,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
             }
         }
 
-        drop(send_tx);
+        drop(cmd_tx);
         let _ = reader_shutdown_tx.send(true);
     });
 

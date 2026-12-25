@@ -636,6 +636,12 @@ async fn offline_delivery_logout_and_authorization_checks() {
     assert!(m2.delivered_at.is_none());
     assert_eq!(m2.seq, 2);
 
+    // Alice's open WebSocket receives own-message echoes for both HTTP sends (still undelivered).
+    let echo1 = next_ws_frame(&mut alice_ws).await;
+    let echo2 = next_ws_frame(&mut alice_ws).await;
+    assert!(matches!(echo1, ServerWsMessage::Message { message } if message.id == m1.id && message.delivered_at.is_none()));
+    assert!(matches!(echo2, ServerWsMessage::Message { message } if message.id == m2.id && message.delivered_at.is_none()));
+
     // Charlie (non-member) must be forbidden from reading or posting to Alice+Bob's conversation.
     let forbidden_read = server.history(&charlie.token, m1.conversation_id, "").await;
     assert_error(forbidden_read, StatusCode::FORBIDDEN, "forbidden").await;
@@ -2002,3 +2008,230 @@ async fn startup_backfill_rebuilds_empty_custom_db_from_postgres() {
     partial.shutdown().await;
 }
 
+#[tokio::test]
+async fn unified_multi_surface_sync_own_message_fanout_read_cursors_and_summaries() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let carol = server.register("carol").await;
+
+    // Alice opens two surfaces (e.g., Web + CLI). Bob is offline initially.
+    let mut alice_a = server.connect_ws(&alice.token).await;
+    let mut alice_b = server.connect_ws(&alice.token).await;
+
+    // 1. WS send on surface A -> A gets MessageAck (no duplicate Message), B gets Message,
+    // and `delivered_at` remains None because Bob is offline.
+    ws_send(
+        &mut alice_a,
+        json!({
+            "type": "send_message",
+            "client_msg_id": "sync-1",
+            "recipient_id": bob.user.id,
+            "body": "first from surface A"
+        }),
+    )
+    .await;
+
+    let msg1 = match next_ws_frame(&mut alice_a).await {
+        ServerWsMessage::MessageAck {
+            client_msg_id,
+            message,
+        } => {
+            assert_eq!(client_msg_id.as_deref(), Some("sync-1"));
+            assert!(message.delivered_at.is_none());
+            message
+        }
+        other => panic!("expected MessageAck on surface A, got {other:?}"),
+    };
+    assert_no_ws_frame(&mut alice_a, "surface A must not get duplicate Message").await;
+
+    match next_ws_frame(&mut alice_b).await {
+        ServerWsMessage::Message { message } => {
+            assert_eq!(message.id, msg1.id);
+            assert_eq!(message.body, "first from surface A");
+            assert!(message.delivered_at.is_none());
+        }
+        other => panic!("expected own-message echo on surface B, got {other:?}"),
+    }
+
+    // 2. HTTP send by Alice -> BOTH live surfaces receive Message.
+    let msg2 = server
+        .send_message(
+            &alice.token,
+            json!({
+                "conversation_id": msg1.conversation_id,
+                "body": "second via HTTP"
+            }),
+        )
+        .await;
+    assert_eq!(msg2.seq, 2);
+    for (label, ws) in [("surface A", &mut alice_a), ("surface B", &mut alice_b)] {
+        match next_ws_frame(ws).await {
+            ServerWsMessage::Message { message } => {
+                assert_eq!(message.id, msg2.id, "{label} received wrong message");
+            }
+            other => panic!("{label} expected HTTP echo Message, got {other:?}"),
+        }
+    }
+
+    // 3. Conversation summaries include last_message, last_read_seq, and unread_count.
+    let bob_convs: ConversationsListResponse = server
+        .client
+        .get(server.url("/api/v1/conversations"))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_convs.conversations.len(), 1);
+    assert_eq!(bob_convs.conversations[0].last_read_seq, 0);
+    assert_eq!(bob_convs.conversations[0].unread_count, 2);
+    assert_eq!(
+        bob_convs.conversations[0]
+            .last_message
+            .as_ref()
+            .map(|m| m.body.as_str()),
+        Some("second via HTTP")
+    );
+
+    // Alice's own sent messages must never show as unread for Alice.
+    let alice_convs: ConversationsListResponse = server
+        .client
+        .get(server.url("/api/v1/conversations"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_convs.conversations[0].unread_count, 0);
+
+    // 4. Security & validation checks on read cursor endpoint.
+    let forbidden = server
+        .client
+        .post(server.url(&format!(
+            "/api/v1/conversations/{}/read",
+            msg1.conversation_id
+        )))
+        .bearer_auth(&carol.token)
+        .json(&json!({ "seq": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    let negative = server
+        .client
+        .post(server.url(&format!(
+            "/api/v1/conversations/{}/read",
+            msg1.conversation_id
+        )))
+        .bearer_auth(&bob.token)
+        .json(&json!({ "seq": -1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(negative.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Bob connects two surfaces (receives queued offline messages + Alice gets Delivered).
+    let mut bob_a = server.connect_ws(&bob.token).await;
+    let mut bob_b = server.connect_ws(&bob.token).await;
+    let _ = drain_ws_frames(&mut bob_a, NO_FRAME_WINDOW).await;
+    let _ = drain_ws_frames(&mut bob_b, NO_FRAME_WINDOW).await;
+    let _ = drain_ws_frames(&mut alice_a, NO_FRAME_WINDOW).await;
+    let _ = drain_ws_frames(&mut alice_b, NO_FRAME_WINDOW).await;
+
+    // Bob marks seq 1 read via HTTP -> both Bob surfaces get ReadUpdated; Alice gets NOTHING.
+    let read_resp = server
+        .client
+        .post(server.url(&format!(
+            "/api/v1/conversations/{}/read",
+            msg1.conversation_id
+        )))
+        .bearer_auth(&bob.token)
+        .json(&json!({ "seq": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_resp.status(), StatusCode::OK);
+    let cursor: Value = read_resp.json().await.unwrap();
+    assert_eq!(cursor["last_read_seq"], 1);
+
+    for (label, ws) in [("bob_a", &mut bob_a), ("bob_b", &mut bob_b)] {
+        match next_ws_frame(ws).await {
+            ServerWsMessage::ReadUpdated {
+                conversation_id,
+                user_id,
+                last_read_seq,
+            } => {
+                assert_eq!(conversation_id, msg1.conversation_id, "{label}");
+                assert_eq!(user_id, bob.user.id, "{label}");
+                assert_eq!(last_read_seq, 1, "{label}");
+            }
+            other => panic!("{label} expected ReadUpdated, got {other:?}"),
+        }
+    }
+    assert_no_ws_frame(&mut alice_a, "Alice must not receive Bob's ReadUpdated").await;
+
+    // Monotonicity: attempting to rewind to 0 leaves cursor at 1.
+    let rewind: Value = server
+        .client
+        .post(server.url(&format!(
+            "/api/v1/conversations/{}/read",
+            msg1.conversation_id
+        )))
+        .bearer_auth(&bob.token)
+        .json(&json!({ "seq": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rewind["last_read_seq"], 1);
+
+    // Clamping via WS mark_read: huge seq is clamped to conversation.last_seq (2).
+    ws_send(
+        &mut bob_a,
+        json!({
+            "type": "mark_read",
+            "conversation_id": msg1.conversation_id,
+            "seq": 999_999
+        }),
+    )
+    .await;
+    for (label, ws) in [("bob_a", &mut bob_a), ("bob_b", &mut bob_b)] {
+        match next_ws_frame(ws).await {
+            ServerWsMessage::ReadUpdated { last_read_seq, .. } => {
+                assert_eq!(last_read_seq, 2, "{label} should be clamped to last_seq=2");
+            }
+            other => panic!("{label} expected clamped ReadUpdated, got {other:?}"),
+        }
+    }
+
+    // Bob's conversation summary now reports unread_count == 0.
+    let bob_after: ConversationsListResponse = server
+        .client
+        .get(server.url("/api/v1/conversations"))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_after.conversations[0].last_read_seq, 2);
+    assert_eq!(bob_after.conversations[0].unread_count, 0);
+
+    // Verify 1-to-1 parity between PostgreSQL and db-engine (including read cursors).
+    let stats = server.stats().await;
+    assert_eq!(stats.write_errors, 0, "stats: {stats:?}");
+    assert_eq!(stats.read_mismatches, 0, "stats: {stats:?}");
+    assert_eq!(stats.read_errors, 0, "stats: {stats:?}");
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}

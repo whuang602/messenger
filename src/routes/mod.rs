@@ -22,10 +22,10 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::hub::ConnectionHub;
+use crate::hub::{ConnId, ConnectionHub};
 use crate::models::{
-    Conversation, ConversationKind, Message, ServerWsMessage, Session, User,
-    direct_conversation_key, normalize_username, utc_now_micros,
+    Conversation, ConversationKind, ConversationSummary, Message, ReadCursor, ServerWsMessage,
+    Session, User, direct_conversation_key, normalize_username, utc_now_micros,
 };
 use crate::storage::mirrored::MirroredStore;
 use crate::storage::{AuditReport, NewMessage, ValidationStats};
@@ -79,6 +79,19 @@ impl AppState {
     pub async fn send_direct_message(
         &self,
         sender_id: Uuid,
+        input: SendMessageInput,
+    ) -> Result<Message, AppError> {
+        self.send_direct_message_from_conn(sender_id, None, input)
+            .await
+    }
+
+    /// Sends a 1-1 message and fans it out to the recipient's live connections as well
+    /// as the sender's other connected surfaces (excluding `origin_conn_id`, which
+    /// receives the `MessageAck` directly).
+    pub async fn send_direct_message_from_conn(
+        &self,
+        sender_id: Uuid,
+        origin_conn_id: Option<ConnId>,
         input: SendMessageInput,
     ) -> Result<Message, AppError> {
         validate_client_msg_id(input.client_msg_id.as_deref())?;
@@ -171,6 +184,7 @@ impl AppState {
             .await?;
 
         // Attempt immediate real-time delivery over WebSocket if the recipient is online.
+        // Only recipient connections count toward `delivered_at`.
         let delivered_conns = self.hub.send_to_user(
             recipient_id,
             ServerWsMessage::Message {
@@ -211,7 +225,64 @@ impl AppState {
             }
         }
 
+        // Fan out the sender's own message to their other connected sessions/surfaces
+        // (e.g., CLI -> Web or Mobile -> Desktop) so every surface stays live in sync.
+        self.hub.send_to_user_except(
+            sender_id,
+            origin_conn_id,
+            ServerWsMessage::Message {
+                message: msg.clone(),
+            },
+        );
+
         Ok(msg)
+    }
+
+    /// Monotonically advances `user_id`'s read cursor in `conversation_id` (clamped to
+    /// `conversation.last_seq`) and broadcasts `ReadUpdated` exclusively to `user_id`'s
+    /// connected sessions so unread badges clear in lockstep without leaking read state
+    /// to peers.
+    pub async fn mark_conversation_read(
+        &self,
+        user_id: Uuid,
+        conversation_id: Uuid,
+        seq: i64,
+    ) -> Result<ReadCursor, AppError> {
+        if seq < 0 {
+            return Err(AppError::BadRequest("seq must be non-negative".into()));
+        }
+
+        let conv = self
+            .store
+            .get_conversation(conversation_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
+        if !conv.has_member(user_id) {
+            return Err(AppError::Forbidden(
+                "you are not a member of this conversation".into(),
+            ));
+        }
+
+        let update = self
+            .store
+            .mark_conversation_read(conversation_id, user_id, seq)
+            .await?
+            .ok_or_else(|| {
+                AppError::Forbidden("you are not a member of this conversation".into())
+            })?;
+
+        if update.advanced {
+            self.hub.send_to_user(
+                user_id,
+                ServerWsMessage::ReadUpdated {
+                    conversation_id,
+                    user_id,
+                    last_read_seq: update.cursor.last_read_seq,
+                },
+            );
+        }
+
+        Ok(update.cursor)
     }
 
     pub async fn get_or_create_direct_conversation(
@@ -283,6 +354,10 @@ pub fn build_router_with_options(
         .route(
             "/api/v1/conversations/{id}/messages",
             get(list_conversation_messages),
+        )
+        .route(
+            "/api/v1/conversations/{id}/read",
+            post(mark_conversation_read_http),
         )
         .route("/api/v1/messages", post(send_message_http))
         .route("/api/v1/storage/validation", get(get_storage_validation))
@@ -711,14 +786,17 @@ async fn list_users(
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConversationsListResponse {
-    pub conversations: Vec<Conversation>,
+    pub conversations: Vec<ConversationSummary>,
 }
 
 async fn list_conversations(
     State(state): State<AppState>,
     auth: AuthContext,
 ) -> Result<Json<ConversationsListResponse>, AppError> {
-    let conversations = state.store.list_user_conversations(auth.user.id).await?;
+    let conversations = state
+        .store
+        .list_user_conversation_summaries(auth.user.id)
+        .await?;
     Ok(Json(ConversationsListResponse { conversations }))
 }
 
@@ -864,6 +942,23 @@ async fn list_conversation_messages(
     messages.sort_by_key(|m| m.seq);
 
     Ok(Json(MessagesListResponse { messages, has_more }))
+}
+
+#[derive(Debug, Deserialize)]
+struct MarkReadRequest {
+    seq: i64,
+}
+
+async fn mark_conversation_read_http(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(conversation_id): Path<Uuid>,
+    Json(req): Json<MarkReadRequest>,
+) -> Result<Json<ReadCursor>, AppError> {
+    let cursor = state
+        .mark_conversation_read(auth.user.id, conversation_id, req.seq)
+        .await?;
+    Ok(Json(cursor))
 }
 
 #[derive(Debug, Deserialize)]

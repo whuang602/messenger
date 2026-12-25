@@ -131,6 +131,23 @@ export class MessengerSocket {
     }
   }
 
+  /** Sends a read-cursor advancement frame over the open WebSocket. */
+  sendMarkRead(conversationId: string, seq: number): boolean {
+    if (!this.isOpen() || !this.ws) return false
+    try {
+      this.ws.send(
+        JSON.stringify({
+          type: 'mark_read',
+          conversation_id: conversationId,
+          seq,
+        }),
+      )
+      return true
+    } catch {
+      return false
+    }
+  }
+
   private openSocket(): void {
     this.clearTimers()
     this.callbacks.onStatus(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting')

@@ -111,6 +111,38 @@ impl Conversation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCursor {
+    pub conversation_id: Uuid,
+    pub user_id: Uuid,
+    pub last_read_seq: i64,
+}
+
+/// API projection of a [`Conversation`] enriched with caller-specific read state
+/// and the latest message preview for unified multi-surface conversation lists.
+///
+/// Flattens `conversation` so existing JSON consumers reading top-level `id`,
+/// `members`, `last_seq`, and `created_at` remain 100% compatible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationSummary {
+    #[serde(flatten)]
+    pub conversation: Conversation,
+    #[serde(default)]
+    pub last_read_seq: i64,
+    #[serde(default)]
+    pub unread_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<Message>,
+}
+
+impl std::ops::Deref for ConversationSummary {
+    type Target = Conversation;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conversation
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: Uuid,
     pub conversation_id: Uuid,
@@ -140,6 +172,10 @@ pub enum ClientWsMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content_type: Option<String>,
     },
+    MarkRead {
+        conversation_id: Uuid,
+        seq: i64,
+    },
     Ping,
 }
 
@@ -162,6 +198,11 @@ pub enum ServerWsMessage {
         message_id: Uuid,
         conversation_id: Uuid,
         delivered_at: DateTime<Utc>,
+    },
+    ReadUpdated {
+        conversation_id: Uuid,
+        user_id: Uuid,
+        last_read_seq: i64,
     },
     Pong,
     Error {
