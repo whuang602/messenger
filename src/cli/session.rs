@@ -76,6 +76,7 @@ pub fn session_file_path(config_dir: &Path, profile: &str) -> Result<PathBuf, St
 }
 
 pub fn load_session(config_dir: &Path, profile: &str) -> Result<Option<SavedSession>, String> {
+    reject_symlink_if_exists(config_dir)?;
     let path = session_file_path(config_dir, profile)?;
     if let Some(sessions_dir) = path.parent() {
         reject_symlink_if_exists(sessions_dir)?;

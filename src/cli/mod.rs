@@ -541,7 +541,10 @@ async fn run_interactive_chat(
         let _ = io::stdout().flush();
     }
 
-    let mut stdin_reader = BufReader::new(tokio::io::stdin());
+    let mut stdin_reader = BoundedLineReader::new(
+        BufReader::new(tokio::io::stdin()),
+        MAX_MESSAGE_BYTES + 2,
+    );
     let mut pending_acks: HashSet<String> = HashSet::new();
 
     loop {
@@ -585,7 +588,7 @@ async fn run_interactive_chat(
                     }
                 }
             }
-            line_res = read_bounded_line(&mut stdin_reader, MAX_MESSAGE_BYTES + 2) => {
+            line_res = stdin_reader.next_line() => {
                 match line_res {
                     Ok(BoundedLine::Line(raw_line)) => {
                         let line = raw_line.trim_end_matches('\r');
@@ -674,62 +677,84 @@ async fn run_interactive_chat(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum BoundedLine {
     Line(String),
     TooLong,
     Eof,
 }
 
-/// Reads a single `\n`-delimited line from an async buffered reader without ever
-/// buffering more than `max_bytes` in memory. If a line exceeds `max_bytes`, the
-/// remainder of the line up to the next `\n` (or EOF) is discarded cleanly.
-async fn read_bounded_line<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
+/// Cancellation-safe bounded `\n`-delimited line reader for use inside `tokio::select!`.
+///
+/// Accumulates partial chunks and overflow state on `self` across polls so that
+/// cancelling `next_line()` when another `select!` branch fires never loses
+/// buffered bytes or resets overflow tracking for an oversized line.
+struct BoundedLineReader<R> {
+    reader: R,
     max_bytes: usize,
-) -> io::Result<BoundedLine> {
-    let mut buf = Vec::new();
-    let mut overflow = false;
+    buf: Vec<u8>,
+    overflow: bool,
+}
 
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if overflow {
-                return Ok(BoundedLine::TooLong);
-            }
-            if buf.is_empty() {
-                return Ok(BoundedLine::Eof);
-            }
-            let text = String::from_utf8(buf)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            return Ok(BoundedLine::Line(text));
+impl<R: AsyncBufRead + Unpin> BoundedLineReader<R> {
+    fn new(reader: R, max_bytes: usize) -> Self {
+        Self {
+            reader,
+            max_bytes,
+            buf: Vec::new(),
+            overflow: false,
         }
+    }
 
-        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-            if !overflow {
-                if buf.len().saturating_add(nl_pos) > max_bytes {
-                    overflow = true;
-                } else {
-                    buf.extend_from_slice(&available[..nl_pos]);
+    async fn next_line(&mut self) -> io::Result<BoundedLine> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.overflow {
+                    self.overflow = false;
+                    self.buf.clear();
+                    return Ok(BoundedLine::TooLong);
                 }
-            }
-            reader.consume(nl_pos + 1);
-            if overflow {
-                return Ok(BoundedLine::TooLong);
-            }
-            let text = String::from_utf8(buf)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            return Ok(BoundedLine::Line(text));
-        } else {
-            let chunk_len = available.len();
-            if !overflow {
-                if buf.len().saturating_add(chunk_len) > max_bytes {
-                    overflow = true;
-                    buf.clear();
-                } else {
-                    buf.extend_from_slice(available);
+                if self.buf.is_empty() {
+                    return Ok(BoundedLine::Eof);
                 }
+                let bytes = std::mem::take(&mut self.buf);
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                return Ok(BoundedLine::Line(text));
             }
-            reader.consume(chunk_len);
+
+            if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                if !self.overflow {
+                    if self.buf.len().saturating_add(nl_pos) > self.max_bytes {
+                        self.overflow = true;
+                        self.buf.clear();
+                    } else {
+                        self.buf.extend_from_slice(&available[..nl_pos]);
+                    }
+                }
+                self.reader.consume(nl_pos + 1);
+                if self.overflow {
+                    self.overflow = false;
+                    self.buf.clear();
+                    return Ok(BoundedLine::TooLong);
+                }
+                let bytes = std::mem::take(&mut self.buf);
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                return Ok(BoundedLine::Line(text));
+            } else {
+                let chunk_len = available.len();
+                if !self.overflow {
+                    if self.buf.len().saturating_add(chunk_len) > self.max_bytes {
+                        self.overflow = true;
+                        self.buf.clear();
+                    } else {
+                        self.buf.extend_from_slice(available);
+                    }
+                }
+                self.reader.consume(chunk_len);
+            }
         }
     }
 }
@@ -1204,4 +1229,52 @@ fn print_json_line<T: serde::Serialize>(val: &T) -> Result<(), CliFailure> {
     println!("{compact}");
     let _ = io::stdout().flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn bounded_line_reader_is_cancellation_safe_across_select() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut lines = BoundedLineReader::new(BufReader::with_capacity(4, reader), 10);
+
+        // Write first half of a valid line, then simulate a select! cancellation before the newline.
+        writer.write_all(b"hello ").await.unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        tokio::select! {
+            biased;
+            res = lines.next_line() => panic!("should not finish without newline: {res:?}"),
+            _ = &mut rx => {}
+        }
+
+        // Write second half + newline -> full line must be preserved intact.
+        writer.write_all(b"bot\n").await.unwrap();
+        assert_eq!(
+            lines.next_line().await.unwrap(),
+            BoundedLine::Line("hello bot".into())
+        );
+
+        // Write start of an oversized line (> 10 bytes), cancel mid-line, then finish the line.
+        writer.write_all(b"0123456789ABCDEF").await.unwrap();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel::<()>();
+        tx2.send(()).unwrap();
+        tokio::select! {
+            biased;
+            res = lines.next_line() => panic!("should not finish oversized line without newline: {res:?}"),
+            _ = &mut rx2 => {}
+        }
+        writer.write_all(b"tail\nok\n").await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap(), BoundedLine::TooLong);
+        assert_eq!(
+            lines.next_line().await.unwrap(),
+            BoundedLine::Line("ok".into())
+        );
+
+        drop(writer);
+        assert_eq!(lines.next_line().await.unwrap(), BoundedLine::Eof);
+    }
 }
