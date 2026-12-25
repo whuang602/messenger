@@ -126,18 +126,18 @@ pub struct Message {
 }
 
 /// Frames sent from a client over the WebSocket connection.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientWsMessage {
     SendMessage {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         client_msg_id: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         recipient_id: Option<Uuid>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation_id: Option<Uuid>,
         body: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         content_type: Option<String>,
     },
     Ping,

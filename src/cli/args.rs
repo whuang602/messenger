@@ -1,0 +1,627 @@
+use std::path::PathBuf;
+
+pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
+pub const DEFAULT_PROFILE: &str = "default";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalOptions {
+    pub server: Option<String>,
+    pub profile: Option<String>,
+    pub config_dir: Option<PathBuf>,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCli {
+    pub global: GlobalOptions,
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Help(Option<String>),
+    Version,
+    Health,
+    Register {
+        username: String,
+    },
+    Login {
+        username: String,
+    },
+    Logout,
+    Whoami,
+    Users,
+    Chats,
+    Send {
+        target: String,
+        body: Option<String>,
+    },
+    History {
+        target: String,
+        limit: Option<usize>,
+        before_seq: Option<i64>,
+        after_seq: Option<i64>,
+    },
+    Chat {
+        target: String,
+        history: usize,
+    },
+    Watch,
+    AdminValidation {
+        admin_token: Option<String>,
+    },
+    AdminAudit {
+        admin_token: Option<String>,
+    },
+}
+
+pub fn parse_args<I, S>(iter: I) -> Result<ParsedCli, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let raw: Vec<String> = iter.into_iter().map(Into::into).collect();
+    let mut global = GlobalOptions {
+        server: None,
+        profile: None,
+        config_dir: None,
+        json: false,
+    };
+
+    let mut rest = Vec::new();
+    let mut i = 0;
+    let mut after_double_dash = false;
+
+    while i < raw.len() {
+        let arg = &raw[i];
+        if after_double_dash {
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => {
+                after_double_dash = true;
+                rest.push(arg.clone());
+                i += 1;
+            }
+            "-s" | "--server" => {
+                let val = next_value(&raw, &mut i, arg)?;
+                global.server = Some(val);
+            }
+            "-p" | "--profile" => {
+                let val = next_value(&raw, &mut i, arg)?;
+                global.profile = Some(val);
+            }
+            "--config-dir" => {
+                let val = next_value(&raw, &mut i, arg)?;
+                global.config_dir = Some(PathBuf::from(val));
+            }
+            "--json" => {
+                global.json = true;
+                i += 1;
+            }
+            _ if arg.starts_with("--server=") => {
+                global.server = Some(arg["--server=".len()..].to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--profile=") => {
+                global.profile = Some(arg["--profile=".len()..].to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--config-dir=") => {
+                global.config_dir = Some(PathBuf::from(&arg["--config-dir=".len()..]));
+                i += 1;
+            }
+            _ => {
+                rest.push(arg.clone());
+                i += 1;
+            }
+        }
+    }
+
+    if rest.is_empty() {
+        return Ok(ParsedCli {
+            global,
+            command: Command::Help(None),
+        });
+    }
+
+    let first = rest[0].as_str();
+    match first {
+        "-h" | "--help" | "help" => {
+            let topic = rest.get(1).cloned();
+            return Ok(ParsedCli {
+                global,
+                command: Command::Help(topic),
+            });
+        }
+        "-V" | "--version" | "version" => {
+            return Ok(ParsedCli {
+                global,
+                command: Command::Version,
+            });
+        }
+        _ => {}
+    }
+
+    // Allow `<subcommand> --help` / `-h` before `--`.
+    if has_help_flag(&rest[1..]) {
+        return Ok(ParsedCli {
+            global,
+            command: Command::Help(Some(first.to_string())),
+        });
+    }
+
+    let sub_args = &rest[1..];
+    let command = match first {
+        "health" => {
+            ensure_no_args("health", sub_args)?;
+            Command::Health
+        }
+        "register" => {
+            let username = single_positional("register", "<username>", sub_args)?;
+            Command::Register { username }
+        }
+        "login" => {
+            let username = single_positional("login", "<username>", sub_args)?;
+            Command::Login { username }
+        }
+        "logout" => {
+            ensure_no_args("logout", sub_args)?;
+            Command::Logout
+        }
+        "whoami" => {
+            ensure_no_args("whoami", sub_args)?;
+            Command::Whoami
+        }
+        "users" => {
+            ensure_no_args("users", sub_args)?;
+            Command::Users
+        }
+        "chats" | "conversations" | "ls" => {
+            ensure_no_args(first, sub_args)?;
+            Command::Chats
+        }
+        "send" => parse_send(sub_args)?,
+        "history" | "messages" | "log" => parse_history(sub_args)?,
+        "chat" => parse_chat(sub_args)?,
+        "watch" => {
+            ensure_no_args("watch", sub_args)?;
+            Command::Watch
+        }
+        "admin" => parse_admin(sub_args)?,
+        other => {
+            return Err(format!(
+                "unknown command '{other}'. Run `messenger --help` for usage."
+            ));
+        }
+    };
+
+    Ok(ParsedCli { global, command })
+}
+
+fn has_help_flag(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "-h" || arg == "--help" {
+            return true;
+        }
+    }
+    false
+}
+
+fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    let val = args
+        .get(*i + 1)
+        .ok_or_else(|| format!("missing value for {flag}"))?
+        .clone();
+    *i += 2;
+    Ok(val)
+}
+
+fn ensure_no_args(cmd: &str, args: &[String]) -> Result<(), String> {
+    if let Some(extra) = args.first() {
+        return Err(format!("unexpected argument '{extra}' for `{cmd}`"));
+    }
+    Ok(())
+}
+
+fn single_positional(cmd: &str, placeholder: &str, args: &[String]) -> Result<String, String> {
+    let mut positional = Vec::new();
+    let mut after_dd = false;
+    for arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            return Err(format!("unknown option '{arg}' for `{cmd}`"));
+        }
+        positional.push(arg.clone());
+    }
+    if positional.is_empty() {
+        return Err(format!("missing required argument {placeholder} for `{cmd}`"));
+    }
+    if positional.len() > 1 {
+        return Err(format!(
+            "unexpected extra argument '{}' for `{cmd}`",
+            positional[1]
+        ));
+    }
+    Ok(positional.remove(0))
+}
+
+fn parse_send(args: &[String]) -> Result<Command, String> {
+    let mut positional = Vec::new();
+    let mut after_dd = false;
+    for arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') && arg != "-" {
+            return Err(format!("unknown option '{arg}' for `send`"));
+        }
+        positional.push(arg.clone());
+    }
+
+    if positional.is_empty() {
+        return Err("missing target: usage `messenger send <@user|uuid> <message...>`".into());
+    }
+
+    let target = positional.remove(0);
+    let body = if positional.is_empty() || (positional.len() == 1 && positional[0] == "-") {
+        None
+    } else {
+        Some(positional.join(" "))
+    };
+
+    Ok(Command::Send { target, body })
+}
+
+fn parse_history(args: &[String]) -> Result<Command, String> {
+    let mut target: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut before_seq: Option<i64> = None;
+    let mut after_seq: Option<i64> = None;
+
+    let mut i = 0;
+    let mut after_dd = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd {
+            match arg.as_str() {
+                "-n" | "--limit" => {
+                    let v = next_value(args, &mut i, arg)?;
+                    limit = Some(parse_usize(&v, arg)?);
+                    continue;
+                }
+                "--before-seq" => {
+                    let v = next_value(args, &mut i, arg)?;
+                    before_seq = Some(parse_i64(&v, arg)?);
+                    continue;
+                }
+                "--after-seq" => {
+                    let v = next_value(args, &mut i, arg)?;
+                    after_seq = Some(parse_i64(&v, arg)?);
+                    continue;
+                }
+                _ if arg.starts_with("--limit=") => {
+                    limit = Some(parse_usize(&arg["--limit=".len()..], "--limit")?);
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with("--before-seq=") => {
+                    before_seq = Some(parse_i64(&arg["--before-seq=".len()..], "--before-seq")?);
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with("--after-seq=") => {
+                    after_seq = Some(parse_i64(&arg["--after-seq=".len()..], "--after-seq")?);
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!("unknown option '{arg}' for `history`"));
+                }
+                _ => {}
+            }
+        }
+        if target.is_some() {
+            return Err(format!("unexpected argument '{arg}' for `history`"));
+        }
+        target = Some(arg.clone());
+        i += 1;
+    }
+
+    if before_seq.is_some() && after_seq.is_some() {
+        return Err("cannot combine --before-seq and --after-seq".into());
+    }
+
+    let target = target.ok_or_else(|| {
+        "missing target: usage `messenger history <@user|conversation-id> [--limit N]`".to_string()
+    })?;
+
+    Ok(Command::History {
+        target,
+        limit,
+        before_seq,
+        after_seq,
+    })
+}
+
+fn parse_chat(args: &[String]) -> Result<Command, String> {
+    let mut target: Option<String> = None;
+    let mut history: usize = 20;
+
+    let mut i = 0;
+    let mut after_dd = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd {
+            match arg.as_str() {
+                "-n" | "--history" => {
+                    let v = next_value(args, &mut i, arg)?;
+                    history = parse_usize(&v, arg)?;
+                    continue;
+                }
+                _ if arg.starts_with("--history=") => {
+                    history = parse_usize(&arg["--history=".len()..], "--history")?;
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!("unknown option '{arg}' for `chat`"));
+                }
+                _ => {}
+            }
+        }
+        if target.is_some() {
+            return Err(format!("unexpected argument '{arg}' for `chat`"));
+        }
+        target = Some(arg.clone());
+        i += 1;
+    }
+
+    let target = target
+        .ok_or_else(|| "missing target: usage `messenger chat <@user|conversation-id>`".to_string())?;
+
+    Ok(Command::Chat { target, history })
+}
+
+fn parse_admin(args: &[String]) -> Result<Command, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(
+            "missing admin subcommand: expected `validation` or `audit`. Run `messenger help admin`."
+                .into(),
+        );
+    };
+
+    let mut admin_token: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--admin-token" => {
+                admin_token = Some(next_value(args, &mut i, arg)?);
+            }
+            _ if arg.starts_with("--admin-token=") => {
+                admin_token = Some(arg["--admin-token=".len()..].to_string());
+                i += 1;
+            }
+            _ => {
+                return Err(format!("unexpected argument '{arg}' for `admin {sub}`"));
+            }
+        }
+    }
+
+    match sub {
+        "validation" | "stats" => Ok(Command::AdminValidation { admin_token }),
+        "audit" => Ok(Command::AdminAudit { admin_token }),
+        other => Err(format!(
+            "unknown admin subcommand '{other}' (expected `validation` or `audit`)"
+        )),
+    }
+}
+
+fn parse_usize(raw: &str, flag: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .map_err(|_| format!("invalid positive integer '{raw}' for {flag}"))
+}
+
+fn parse_i64(raw: &str, flag: &str) -> Result<i64, String> {
+    let val = raw
+        .parse::<i64>()
+        .map_err(|_| format!("invalid integer '{raw}' for {flag}"))?;
+    if val < 0 {
+        return Err(format!("{flag} must be non-negative"));
+    }
+    Ok(val)
+}
+
+pub fn help_text(topic: Option<&str>) -> String {
+    match topic {
+        Some("send") => "\
+Usage: messenger send [OPTIONS] <@username|user-id|conversation-id> [message...]
+
+Send a 1-1 direct message. If [message...] is omitted or `-`, the message body
+is read from standard input.
+
+Examples:
+  messenger send @bob \"Hello from the terminal!\"
+  echo \"Piped note\" | messenger send @bob -
+"
+        .to_string(),
+        Some("history") | Some("messages") | Some("log") => "\
+Usage: messenger history [OPTIONS] <@username|conversation-id>
+
+Show message history for a direct conversation (ascending sequence order).
+
+Options:
+  -n, --limit <N>       Maximum messages to fetch (default: 50, max: 200)
+      --before-seq <N>  Fetch messages with seq < N (walk backwards)
+      --after-seq <N>   Fetch messages with seq > N (walk forwards)
+"
+        .to_string(),
+        Some("chat") => "\
+Usage: messenger chat [OPTIONS] <@username|conversation-id>
+
+Start an interactive real-time 1-1 terminal chat over WebSocket.
+
+Options:
+  -n, --history <N>     Recent messages to load on join (default: 20, 0 to skip)
+
+In-chat slash commands:
+  /history [N]          Load N older messages before the oldest shown
+  /sync                 Fetch any new messages via HTTP
+  /ping                 Send a WebSocket ping
+  /help                 Show in-chat commands
+  /quit, /exit          Leave the chat cleanly
+"
+        .to_string(),
+        Some("admin") => "\
+Usage: messenger admin <validation|audit> [--admin-token <TOKEN>]
+
+Inspect PostgreSQL <-> db-engine mirrored storage telemetry or run a full
+1-to-1 parity audit. Reads ADMIN_TOKEN from the environment if --admin-token
+is omitted.
+
+Subcommands:
+  validation            Show live write/read parity stats and latencies
+  audit                 Run a full 1-to-1 scan (exits with code 2 on drift)
+"
+        .to_string(),
+        _ => format!(
+            "\
+messenger — Rust CLI client for messenger-server
+
+Usage:
+  messenger [GLOBAL OPTIONS] <COMMAND> [ARGS]
+
+Global Options:
+  -s, --server <URL>      Server base URL (env: MESSENGER_SERVER_URL, default: {DEFAULT_SERVER_URL})
+  -p, --profile <NAME>    Session profile name (env: MESSENGER_PROFILE, default: {DEFAULT_PROFILE})
+      --config-dir <DIR>  Session config directory (env: MESSENGER_CONFIG_DIR)
+      --json              Emit machine-readable JSON output
+  -h, --help              Print help
+  -V, --version           Print version
+
+Commands:
+  health                  Check server /health status
+  register <username>     Create a new account and save session
+  login <username>        Sign in to an existing account and save session
+  logout                  Revoke the current session and remove local token
+  whoami                  Show the authenticated user and active profile
+  users                   List registered users
+  chats                   List your conversations (aliases: conversations, ls)
+  send <target> [msg...]  Send a 1-1 message (reads stdin if msg omitted or `-`)
+  history <target>        Show conversation history (aliases: messages, log)
+  chat <target>           Open an interactive live 1-1 WebSocket chat
+  watch                   Stream all live WebSocket events (NDJSON with --json)
+  admin <subcommand>      Run storage parity `validation` or `audit`
+
+Examples:
+  messenger register alice
+  messenger --profile bob register bob
+  messenger send @bob \"Hey Bob!\"
+  messenger --profile bob chat @alice
+  messenger admin audit
+"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_global_options_before_and_after_subcommand() {
+        let parsed = parse_args([
+            "--server",
+            "http://localhost:9000",
+            "send",
+            "--profile=alice",
+            "--json",
+            "@bob",
+            "hello",
+            "world",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            parsed.global.server.as_deref(),
+            Some("http://localhost:9000")
+        );
+        assert_eq!(parsed.global.profile.as_deref(), Some("alice"));
+        assert!(parsed.global.json);
+        assert_eq!(
+            parsed.command,
+            Command::Send {
+                target: "@bob".into(),
+                body: Some("hello world".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn preserves_flags_after_double_dash_in_send() {
+        let parsed = parse_args(["send", "@bob", "--", "--json", "-p", "literal"]).unwrap();
+        assert!(!parsed.global.json);
+        assert_eq!(
+            parsed.command,
+            Command::Send {
+                target: "@bob".into(),
+                body: Some("--json -p literal".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_history_cursors_and_rejects_both() {
+        let ok = parse_args(["history", "@bob", "--limit", "25", "--before-seq=10"]).unwrap();
+        assert_eq!(
+            ok.command,
+            Command::History {
+                target: "@bob".into(),
+                limit: Some(25),
+                before_seq: Some(10),
+                after_seq: None,
+            }
+        );
+
+        let err = parse_args(["history", "@bob", "--before-seq", "10", "--after-seq", "2"])
+            .unwrap_err();
+        assert!(err.contains("cannot combine"));
+    }
+
+    #[test]
+    fn parses_admin_commands() {
+        let audit = parse_args(["admin", "audit", "--admin-token", "secret"]).unwrap();
+        assert_eq!(
+            audit.command,
+            Command::AdminAudit {
+                admin_token: Some("secret".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn supports_subcommand_help() {
+        let parsed = parse_args(["chat", "--help"]).unwrap();
+        assert_eq!(parsed.command, Command::Help(Some("chat".into())));
+    }
+}
