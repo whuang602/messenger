@@ -87,6 +87,27 @@ type Telemetry = Arc<Mutex<TelemetryState>>;
 /// - Reads (in `Sync`/`Async` mode) are shadow-verified against `db-engine`. Any
 ///   error or divergence is logged and recorded in (redacted, size-bounded)
 ///   telemetry without failing the user-facing request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackfillSummary {
+    pub skipped: bool,
+    pub users: usize,
+    pub sessions: usize,
+    pub conversations: usize,
+    pub messages: usize,
+}
+
+impl BackfillSummary {
+    fn skipped() -> Self {
+        Self {
+            skipped: true,
+            users: 0,
+            sessions: 0,
+            conversations: 0,
+            messages: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MirroredStore {
     postgres: PostgresStore,
@@ -139,6 +160,64 @@ impl MirroredStore {
 
     pub async fn ping_postgres(&self) -> StorageResult<()> {
         self.postgres.ping().await
+    }
+
+    /// Populates an empty `db-engine` file from PostgreSQL on startup.
+    ///
+    /// Useful after replacing or rebuilding a local `db-engine` file (for example,
+    /// during on-disk format upgrades or on ephemeral storage) while keeping
+    /// PostgreSQL as the source of truth.
+    pub async fn backfill_custom_db_if_empty(&self) -> StorageResult<BackfillSummary> {
+        if self.mode == MirrorMode::Disabled {
+            return Ok(BackfillSummary::skipped());
+        }
+
+        let existing_users = self.custom_db.list_users().await?;
+        let existing_convs = self.custom_db.list_all_conversations().await?;
+        if !existing_users.is_empty() || !existing_convs.is_empty() {
+            return Ok(BackfillSummary::skipped());
+        }
+
+        let users = self.postgres.list_users().await?;
+        let sessions = self.postgres.list_sessions().await?;
+        let conversations = self.postgres.list_all_conversations().await?;
+        let messages = self.postgres.list_all_messages().await?;
+
+        if users.is_empty()
+            && sessions.is_empty()
+            && conversations.is_empty()
+            && messages.is_empty()
+        {
+            return Ok(BackfillSummary {
+                skipped: false,
+                users: 0,
+                sessions: 0,
+                conversations: 0,
+                messages: 0,
+            });
+        }
+
+        for user in &users {
+            self.custom_db.put_user(user.clone()).await?;
+        }
+        for session in &sessions {
+            self.custom_db.put_session(session.clone()).await?;
+        }
+        for conv in &conversations {
+            self.custom_db.put_conversation(conv.clone()).await?;
+        }
+        for msg in &messages {
+            self.custom_db.put_message(msg.clone()).await?;
+        }
+        self.custom_db.flush().await?;
+
+        Ok(BackfillSummary {
+            skipped: false,
+            users: users.len(),
+            sessions: sessions.len(),
+            conversations: conversations.len(),
+            messages: messages.len(),
+        })
     }
 
     /// Drains every pending mirrored `db-engine` operation, then stops the worker

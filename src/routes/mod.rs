@@ -1,13 +1,21 @@
 pub mod ws;
 
+use std::path::Path as FsPath;
+
 use axum::extract::{FromRequestParts, Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{
+    AUTHORIZATION, CONTENT_TYPE, HeaderName, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
-use axum::routing::{get, post};
+use axum::middleware;
+use axum::response::Response;
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -236,10 +244,18 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    build_router_with_cors(state, None)
+    build_router_with_options(state, None, None)
 }
 
 pub fn build_router_with_cors(state: AppState, allowed_origins: Option<&[String]>) -> Router {
+    build_router_with_options(state, allowed_origins, None)
+}
+
+pub fn build_router_with_options(
+    state: AppState,
+    allowed_origins: Option<&[String]>,
+    static_dir: Option<&FsPath>,
+) -> Router {
     let cors = build_cors_layer(allowed_origins);
     let trace = TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
         tracing::info_span!(
@@ -249,7 +265,7 @@ pub fn build_router_with_cors(state: AppState, allowed_origins: Option<&[String]
         )
     });
 
-    Router::new()
+    let mut router = Router::new()
         .route("/health", get(health))
         .route("/ws", get(ws::ws_handler))
         .route("/api/v1/users/register", post(register_user))
@@ -268,10 +284,42 @@ pub fn build_router_with_cors(state: AppState, allowed_origins: Option<&[String]
         )
         .route("/api/v1/messages", post(send_message_http))
         .route("/api/v1/storage/validation", get(get_storage_validation))
-        .route("/api/v1/storage/audit", post(run_storage_audit))
+        .route("/api/v1/storage/audit", post(run_storage_audit));
+
+    if let Some(dir) = static_dir {
+        let index_file = dir.join("index.html");
+        let static_service = ServeDir::new(dir)
+            .append_index_html_on_directories(true)
+            .fallback(ServeFile::new(index_file));
+
+        router = router
+            .route("/api/{*path}", any(api_not_found))
+            .fallback_service(static_service);
+    }
+
+    router
+        .layer(middleware::map_response(add_security_headers))
         .layer(cors)
         .layer(trace)
         .with_state(state)
+}
+
+async fn api_not_found() -> AppError {
+    AppError::NotFound("endpoint not found".into())
+}
+
+async fn add_security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    insert_header_if_absent(headers, X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    insert_header_if_absent(headers, REFERRER_POLICY, HeaderValue::from_static("strict-origin"));
+    insert_header_if_absent(headers, X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response
+}
+
+fn insert_header_if_absent(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) {
+    if !headers.contains_key(&name) {
+        headers.insert(name, value);
+    }
 }
 
 fn build_cors_layer(allowed_origins: Option<&[String]>) -> CorsLayer {

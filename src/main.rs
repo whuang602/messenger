@@ -5,7 +5,7 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use messenger_server::config::Config;
-use messenger_server::routes::{AppState, build_router_with_cors};
+use messenger_server::routes::{AppState, build_router_with_options};
 use messenger_server::storage::custom_db::CustomDbStore;
 use messenger_server::storage::mirrored::MirroredStore;
 use messenger_server::storage::postgres::PostgresStore;
@@ -28,6 +28,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pg_max_connections = config.pg_max_connections,
         admin_endpoints_enabled = config.admin_token.is_some(),
         cors_restricted = config.allowed_origins.is_some(),
+        static_dir = ?config.static_dir.as_ref().map(|p| p.display().to_string()),
+        backfill_custom_db_on_start = config.backfill_custom_db_on_start,
         "starting messenger-server"
     );
 
@@ -48,8 +50,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     mirrored.migrate().await?;
 
+    if config.backfill_custom_db_on_start {
+        let summary = mirrored.backfill_custom_db_if_empty().await?;
+        if !summary.skipped
+            && (summary.users > 0
+                || summary.sessions > 0
+                || summary.conversations > 0
+                || summary.messages > 0)
+        {
+            tracing::info!(
+                users = summary.users,
+                sessions = summary.sessions,
+                conversations = summary.conversations,
+                messages = summary.messages,
+                "backfilled empty custom db from postgres"
+            );
+        }
+    }
+
     let state = AppState::with_admin_token(mirrored.clone(), config.admin_token);
-    let app = build_router_with_cors(state, config.allowed_origins.as_deref());
+    let app = build_router_with_options(
+        state,
+        config.allowed_origins.as_deref(),
+        config.static_dir.as_deref(),
+    );
     let listener = TcpListener::bind(config.bind_addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening for HTTP and WebSocket connections");
 
