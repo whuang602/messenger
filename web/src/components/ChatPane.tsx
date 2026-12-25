@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useRef,
   useState,
@@ -9,9 +10,13 @@ import {
 import type { Conversation, UiMessage, User } from '../types'
 import {
   avatarTone,
+  formatDateDivider,
   formatTimeShort,
   initialsFor,
+  isSameCalendarDay,
   peerNameFor,
+  shouldGroupWithPrevious,
+  shouldShowMessageMeta,
   utf8ByteLength,
 } from '../utils'
 
@@ -23,10 +28,13 @@ interface ChatPaneProps {
   conversation: Conversation | null
   usersById: Record<string, User>
   messages: UiMessage[]
+  draft: string
+  liveAnnouncement: string
   hasMore: boolean
   loadingHistory: boolean
   loadingOlder: boolean
   historyError: string | null
+  onDraftChange: (value: string) => void
   onBackMobile: () => void
   onLoadOlder: () => Promise<void>
   onRefresh: () => Promise<void>
@@ -40,10 +48,13 @@ export function ChatPane({
   conversation,
   usersById,
   messages,
+  draft,
+  liveAnnouncement,
   hasMore,
   loadingHistory,
   loadingOlder,
   historyError,
+  onDraftChange,
   onBackMobile,
   onLoadOlder,
   onRefresh,
@@ -51,7 +62,6 @@ export function ChatPane({
   onRetryMessage,
   onDiscardMessage,
 }: ChatPaneProps) {
-  const [draft, setDraft] = useState('')
   const [sendError, setSendError] = useState<string | null>(null)
   const [olderError, setOlderError] = useState<string | null>(null)
   const [retryingId, setRetryingId] = useState<string | null>(null)
@@ -82,6 +92,14 @@ export function ChatPane({
     isNearBottomRef.current = near
     if (near) setShowJump(false)
   }
+
+  // Focus composer automatically on desktop fine-pointer devices when opening a thread.
+  useEffect(() => {
+    if (!convId) return
+    if (window.matchMedia('(pointer: fine)').matches) {
+      textareaRef.current?.focus()
+    }
+  }, [convId])
 
   // Smart auto-scroll: follow new messages only when the reader is already at
   // the bottom or just sent the message themselves; otherwise offer a jump button.
@@ -133,12 +151,11 @@ export function ChatPane({
       return
     }
     setSendError(null)
-    setDraft('')
+    onDraftChange('')
     try {
       await onSendMessage(body)
     } catch (err) {
-      // Restore the text so the user never loses what they typed.
-      setDraft((cur) => (cur === '' ? body : cur))
+      onDraftChange(body)
       setSendError(
         err instanceof Error && err.message ? err.message : 'Failed to send message.',
       )
@@ -221,6 +238,10 @@ export function ChatPane({
 
   const peerName = peerNameFor(conversation, me.id, usersById)
   const peerTone = avatarTone(peerName)
+  const totalSeq = Math.max(
+    conversation.last_seq,
+    messages.reduce((m, x) => Math.max(m, x.seq), 0),
+  )
 
   return (
     <main className="chat-stage" aria-label={`Chat with ${peerName}`}>
@@ -247,8 +268,9 @@ export function ChatPane({
           </div>
           <div style={{ minWidth: 0 }}>
             <h1 className="chat-peer-title">@{peerName}</h1>
-            <div className="chat-peer-meta mono">
-              1-1 direct · seq #{Math.max(conversation.last_seq, messages.reduce((m, x) => Math.max(m, x.seq), 0))}
+            <div className="chat-peer-meta">
+              Direct message
+              {totalSeq > 0 ? ` · ${totalSeq} ${totalSeq === 1 ? 'message' : 'messages'}` : ''}
             </div>
           </div>
         </div>
@@ -266,13 +288,15 @@ export function ChatPane({
       </header>
 
       <div className="messages-region">
+        <div className="sr-only" aria-live="polite" aria-atomic="true">
+          {liveAnnouncement}
+        </div>
+
         <div
           className="messages-scroll"
           ref={scrollRef}
           onScroll={handleScroll}
-          role="log"
-          aria-live="polite"
-          aria-relevant="additions"
+          role="region"
           aria-label={`Messages with @${peerName}`}
           tabIndex={0}
         >
@@ -320,8 +344,8 @@ export function ChatPane({
             historyError ? null : (
               <div className="chat-empty-state">
                 <p>
-                  Say hello to <strong>@{peerName}</strong>. Messages are persisted to PostgreSQL and
-                  mirrored to <code>db-engine</code> in real time.
+                  No messages yet. Say hello to <strong>@{peerName}</strong> to start the
+                  conversation.
                 </p>
               </div>
             )
@@ -329,8 +353,30 @@ export function ChatPane({
             messages.map((msg, idx) => {
               const outgoing = msg.sender_id === me.id
               const prev = idx > 0 ? (messages[idx - 1] ?? null) : null
-              const groupGap = prev !== null && prev.sender_id !== msg.sender_id
+              const next = idx + 1 < messages.length ? (messages[idx + 1] ?? null) : null
+              const currDate = new Date(msg.created_at)
+              const prevDate = prev ? new Date(prev.created_at) : null
+              const showDateDivider =
+                !Number.isNaN(currDate.getTime()) &&
+                (!prevDate ||
+                  Number.isNaN(prevDate.getTime()) ||
+                  !isSameCalendarDay(prevDate, currDate))
+              const dateLabel = showDateDivider ? formatDateDivider(msg.created_at) : ''
+
+              const groupedPrev = shouldGroupWithPrevious(prev, msg)
+              const groupedNext = next ? shouldGroupWithPrevious(msg, next) : false
+              const showMeta = shouldShowMessageMeta(msg, next)
+              const groupGap = !showDateDivider && prev !== null && !groupedPrev
               const failed = msg.local_status === 'failed'
+
+              const clusterClass =
+                groupedPrev && groupedNext
+                  ? 'cluster-mid'
+                  : groupedPrev
+                    ? 'cluster-end'
+                    : groupedNext
+                      ? 'cluster-start'
+                      : 'cluster-single'
 
               let receipt: ReactNode = null
               let receiptClass = 'msg-receipt'
@@ -356,49 +402,67 @@ export function ChatPane({
                 }
               }
 
+              const timeLabel = formatTimeShort(msg.created_at)
+              const bubbleTitle = msg.seq > 0 ? `${timeLabel} · #${msg.seq}` : timeLabel
+
               return (
-                <div
-                  key={msg.id}
-                  className={[
-                    'msg-row',
-                    outgoing ? 'outgoing' : 'incoming',
-                    groupGap ? 'group-gap' : '',
-                    msg.local_status === 'sending' ? 'sending' : '',
-                    failed ? 'failed' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ')}
-                >
-                  <div className="msg-bubble">
-                    <span className="sr-only">{outgoing ? 'You: ' : `@${peerName}: `}</span>
-                    {msg.body}
-                  </div>
-                  <div className="msg-meta">
-                    <time dateTime={msg.created_at}>{formatTimeShort(msg.created_at)}</time>
-                    {msg.seq > 0 && <span className="mono">#{msg.seq}</span>}
-                    {outgoing && <span className={receiptClass}>{receipt}</span>}
-                    {outgoing && failed && (
-                      <span className="msg-actions">
-                        <button
-                          type="button"
-                          className="link-btn"
-                          disabled={retryingId === msg.id}
-                          onClick={() => void handleRetry(msg)}
-                        >
-                          {retryingId === msg.id ? 'Retrying…' : 'Retry'}
-                        </button>
-                        <button
-                          type="button"
-                          className="link-btn danger"
-                          disabled={retryingId === msg.id}
-                          onClick={() => onDiscardMessage(msg.id)}
-                        >
-                          Discard
-                        </button>
+                <Fragment key={msg.client_msg_id ?? msg.id}>
+                  {showDateDivider && dateLabel && (
+                    <div className="date-divider" role="separator" aria-label={dateLabel}>
+                      <span>{dateLabel}</span>
+                    </div>
+                  )}
+                  <div
+                    className={[
+                      'msg-row',
+                      outgoing ? 'outgoing' : 'incoming',
+                      clusterClass,
+                      groupGap ? 'group-gap' : '',
+                      groupedPrev ? 'grouped' : '',
+                      msg.local_status === 'sending' ? 'sending' : '',
+                      failed ? 'failed' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                  >
+                    <div className="msg-bubble" title={bubbleTitle}>
+                      <span className="sr-only">
+                        {outgoing ? 'You: ' : `@${peerName}: `}
                       </span>
+                      {msg.body}
+                      {!showMeta && timeLabel && (
+                        <span className="sr-only"> ({timeLabel})</span>
+                      )}
+                    </div>
+                    {showMeta && (
+                      <div className="msg-meta">
+                        <time dateTime={msg.created_at}>{timeLabel}</time>
+                        {msg.seq > 0 && <span className="mono">#{msg.seq}</span>}
+                        {outgoing && <span className={receiptClass}>{receipt}</span>}
+                        {outgoing && failed && (
+                          <span className="msg-actions">
+                            <button
+                              type="button"
+                              className="link-btn"
+                              disabled={retryingId === msg.id}
+                              onClick={() => void handleRetry(msg)}
+                            >
+                              {retryingId === msg.id ? 'Retrying…' : 'Retry'}
+                            </button>
+                            <button
+                              type="button"
+                              className="link-btn danger"
+                              disabled={retryingId === msg.id}
+                              onClick={() => onDiscardMessage(msg.id)}
+                            >
+                              Discard
+                            </button>
+                          </span>
+                        )}
+                      </div>
                     )}
                   </div>
-                </div>
+                </Fragment>
               )
             })
           )}
@@ -438,7 +502,7 @@ export function ChatPane({
             aria-label={`Message @${peerName}`}
             aria-invalid={overLimit ? true : undefined}
             onChange={(e) => {
-              setDraft(e.target.value)
+              onDraftChange(e.target.value)
               if (sendError) setSendError(null)
             }}
             onKeyDown={handleKeyDown}

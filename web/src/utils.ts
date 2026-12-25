@@ -67,18 +67,104 @@ export function formatTimeShort(iso: string): string {
   return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 }
 
-export function formatRelativeDate(iso: string): string {
+export function isSameCalendarDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  )
+}
+
+export function formatRelativeDate(iso: string, now: Date = new Date()): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return ''
-  const now = new Date()
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate()
-  if (sameDay) {
+  if (isSameCalendarDay(date, now)) {
     return formatTimeShort(iso)
   }
-  return date.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  if (isSameCalendarDay(date, yesterday)) {
+    return 'Yesterday'
+  }
+  if (date.getFullYear() === now.getFullYear()) {
+    return date.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  }
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
+}
+
+export function formatDateDivider(iso: string, now: Date = new Date()): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  if (isSameCalendarDay(date, now)) return 'Today'
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  if (isSameCalendarDay(date, yesterday)) return 'Yesterday'
+  if (date.getFullYear() === now.getFullYear()) {
+    return date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })
+  }
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
+}
+
+export const MESSAGE_GROUP_WINDOW_MS = 5 * 60 * 1000
+
+/**
+ * Returns true when `curr` should visually tighten into the same sender burst as `prev`:
+ * same sender, same calendar day, within `windowMs`, and neither row failed.
+ */
+export function shouldGroupWithPrevious(
+  prev: UiMessage | null,
+  curr: UiMessage,
+  windowMs: number = MESSAGE_GROUP_WINDOW_MS,
+): boolean {
+  if (!prev) return false
+  if (prev.sender_id !== curr.sender_id) return false
+  if (prev.local_status === 'failed' || curr.local_status === 'failed') return false
+  const prevDate = new Date(prev.created_at)
+  const currDate = new Date(curr.created_at)
+  const prevMs = prevDate.getTime()
+  const currMs = currDate.getTime()
+  if (Number.isNaN(prevMs) || Number.isNaN(currMs)) return false
+  if (!isSameCalendarDay(prevDate, currDate)) return false
+  const delta = currMs - prevMs
+  return delta >= 0 && delta <= windowMs
+}
+
+/**
+ * Shows the timestamp / receipt footer at the tail of a grouped burst or whenever
+ * a message is still sending or failed.
+ */
+export function shouldShowMessageMeta(
+  curr: UiMessage,
+  next: UiMessage | null,
+  windowMs: number = MESSAGE_GROUP_WINDOW_MS,
+): boolean {
+  if (curr.local_status === 'sending' || curr.local_status === 'failed') return true
+  if (!next) return true
+  return !shouldGroupWithPrevious(curr, next, windowMs)
+}
+
+export function formatConversationPreview(
+  draft: string | undefined,
+  lastMsg: UiMessage | null,
+  meId: string,
+  lastSeq: number,
+): { isDraft: boolean; text: string } {
+  const trimmedDraft = draft?.trim() ?? ''
+  if (trimmedDraft) {
+    return { isDraft: true, text: trimmedDraft.replace(/\s+/g, ' ') }
+  }
+  if (lastMsg) {
+    const cleanBody = lastMsg.body.replace(/\s+/g, ' ')
+    return {
+      isDraft: false,
+      text: `${lastMsg.sender_id === meId ? 'You: ' : ''}${cleanBody}`,
+    }
+  }
+  if (lastSeq > 0) {
+    return {
+      isDraft: false,
+      text: `${lastSeq} ${lastSeq === 1 ? 'message' : 'messages'}`,
+    }
+  }
+  return { isDraft: false, text: 'No messages yet' }
 }
 
 export function formatBytes(bytes: number | null | undefined): string {

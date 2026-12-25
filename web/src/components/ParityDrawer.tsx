@@ -116,7 +116,7 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
     titleRef.current?.focus()
 
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing) {
         e.preventDefault()
         onCloseRef.current()
         return
