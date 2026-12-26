@@ -792,6 +792,9 @@ button {
 .chat-peer-meta {
   font-size: 12px;
   color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chat-empty-state {
@@ -984,8 +987,28 @@ button {
   color: var(--status-err);
 }
 
+.chat-refresh-btn {
+  font-size: 13px;
+  gap: 6px;
+  padding: 6px 10px;
+  flex-shrink: 0;
+}
+
+.spin {
+  animation: spin 800ms linear infinite;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .composer-wrap {
-  padding: 12px 18px 14px;
+  padding: 10px 18px 12px;
   border-top: 1px solid var(--border-hairline);
   background: var(--bg-surface);
 }
@@ -993,11 +1016,11 @@ button {
 .composer-box {
   display: flex;
   align-items: flex-end;
-  gap: 10px;
+  gap: 8px;
   background: var(--bg-canvas);
   border: 1px solid var(--border-strong);
-  border-radius: 14px;
-  padding: 8px 8px 8px 14px;
+  border-radius: 13px;
+  padding: 5px 5px 5px 12px;
   transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
 }
 
@@ -1014,17 +1037,18 @@ button {
   background: transparent;
   resize: none;
   font-size: 14.5px;
-  line-height: 1.45;
+  line-height: 1.4;
   max-height: 148px;
-  min-height: 24px;
-  padding: 4px 0;
+  min-height: 30px;
+  padding: 5px 0;
   outline: none;
 }
 
 .composer-send {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+  position: relative;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   border: none;
   background: var(--accent);
   color: var(--ink-on-accent);
@@ -1234,7 +1258,18 @@ html.keyboard-open .composer-footer {
   }
 
   .chat-header {
-    padding: 12px 14px;
+    padding: 11px 12px;
+    gap: 8px;
+  }
+
+  .chat-header-left {
+    gap: 8px;
+  }
+
+  .chat-refresh-btn {
+    font-size: 12.5px;
+    gap: 5px;
+    padding: 6px 8px;
   }
 
   .messages-scroll {
@@ -1351,10 +1386,24 @@ html.keyboard-open .composer-footer {
     font-size: 18px;
   }
 
-  .icon-btn,
-  .composer-send {
+  .icon-btn {
     min-width: 44px;
     min-height: 44px;
+  }
+
+  .composer-input {
+    min-height: 32px;
+  }
+
+  .composer-send {
+    width: 32px;
+    height: 32px;
+  }
+
+  .composer-send::after {
+    content: '';
+    position: absolute;
+    inset: -6px;
   }
 
   .btn,
