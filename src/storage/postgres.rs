@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::models::{
     Attachment, AttachmentMeta, Conversation, ConversationKind, ConversationSummary, Message,
-    ReadCursor, Session, User,
+    ReadCursor, Session, User, UserCredentials,
 };
 use crate::storage::{
     DeliveryUpdate, NewMessage, ReadCursorUpdate, StorageError, StorageResult,
@@ -43,11 +43,20 @@ impl PostgresStore {
     }
 
     pub async fn create_user(&self, user: &User) -> StorageResult<()> {
+        self.create_user_with_password(user, None).await
+    }
+
+    pub async fn create_user_with_password(
+        &self,
+        user: &User,
+        password_hash: Option<&str>,
+    ) -> StorageResult<()> {
         let result = sqlx::query(
-            "INSERT INTO users (id, username, created_at) VALUES ($1, $2, $3)",
+            "INSERT INTO users (id, username, password_hash, created_at) VALUES ($1, $2, $3, $4)",
         )
         .bind(user.id)
         .bind(&user.username)
+        .bind(password_hash)
         .bind(user.created_at)
         .execute(&self.pool)
         .await;
@@ -96,6 +105,27 @@ impl PostgresStore {
         }))
     }
 
+    pub async fn get_user_credentials_by_username(
+        &self,
+        username: &str,
+    ) -> StorageResult<Option<UserCredentials>> {
+        let row = sqlx::query(
+            "SELECT id, username, password_hash, created_at FROM users WHERE username = $1",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| UserCredentials {
+            user: User {
+                id: r.get("id"),
+                username: r.get("username"),
+                created_at: r.get("created_at"),
+            },
+            password_hash: r.get("password_hash"),
+        }))
+    }
+
     pub async fn list_users(&self) -> StorageResult<Vec<User>> {
         let rows = sqlx::query(
             "SELECT id, username, created_at FROM users ORDER BY created_at ASC, id ASC",
@@ -113,26 +143,55 @@ impl PostgresStore {
             .collect())
     }
 
+    pub async fn list_user_credentials(&self) -> StorageResult<Vec<UserCredentials>> {
+        let rows = sqlx::query(
+            "SELECT id, username, password_hash, created_at FROM users ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| UserCredentials {
+                user: User {
+                    id: r.get("id"),
+                    username: r.get("username"),
+                    created_at: r.get("created_at"),
+                },
+                password_hash: r.get("password_hash"),
+            })
+            .collect())
+    }
+
     pub async fn create_session(&self, session: &Session) -> StorageResult<()> {
-        sqlx::query("INSERT INTO sessions (token, user_id, created_at) VALUES ($1, $2, $3)")
-            .bind(&session.token)
-            .bind(session.user_id)
-            .bind(session.created_at)
-            .execute(&self.pool)
-            .await?;
+        let expires_at = session
+            .expires_at
+            .unwrap_or_else(|| session.created_at + time::Duration::days(30));
+        sqlx::query(
+            "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&session.token)
+        .bind(session.user_id)
+        .bind(session.created_at)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn get_session(&self, token: &str) -> StorageResult<Option<Session>> {
-        let row = sqlx::query("SELECT token, user_id, created_at FROM sessions WHERE token = $1")
-            .bind(token)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT token, user_id, created_at, expires_at FROM sessions WHERE token = $1",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
 
         Ok(row.map(|r| Session {
             token: r.get("token"),
             user_id: r.get("user_id"),
             created_at: r.get("created_at"),
+            expires_at: r.get("expires_at"),
         }))
     }
 
@@ -144,9 +203,19 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// Deletes all sessions whose `expires_at` is at or before `now`, returning
+    /// the number of rows removed.
+    pub async fn delete_expired_sessions(&self, now: OffsetDateTime) -> StorageResult<u64> {
+        let res = sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn list_sessions(&self) -> StorageResult<Vec<Session>> {
         let rows = sqlx::query(
-            "SELECT token, user_id, created_at FROM sessions ORDER BY created_at ASC, token ASC",
+            "SELECT token, user_id, created_at, expires_at FROM sessions ORDER BY created_at ASC, token ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -157,6 +226,7 @@ impl PostgresStore {
                 token: r.get("token"),
                 user_id: r.get("user_id"),
                 created_at: r.get("created_at"),
+                expires_at: r.get("expires_at"),
             })
             .collect())
     }
@@ -893,11 +963,33 @@ impl PostgresStore {
             .collect())
     }
 
+    pub async fn list_user_credentials_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> StorageResult<Vec<UserCredentials>> {
+        let rows = sqlx::query(
+            "SELECT id, username, password_hash, created_at FROM users ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| UserCredentials {
+                user: User {
+                    id: r.get("id"),
+                    username: r.get("username"),
+                    created_at: r.get("created_at"),
+                },
+                password_hash: r.get("password_hash"),
+            })
+            .collect())
+    }
+
     pub async fn list_sessions_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> StorageResult<Vec<Session>> {
         let rows = sqlx::query(
-            "SELECT token, user_id, created_at FROM sessions ORDER BY created_at ASC, token ASC",
+            "SELECT token, user_id, created_at, expires_at FROM sessions ORDER BY created_at ASC, token ASC",
         )
         .fetch_all(&mut **tx)
         .await?;
@@ -908,6 +1000,7 @@ impl PostgresStore {
                 token: r.get("token"),
                 user_id: r.get("user_id"),
                 created_at: r.get("created_at"),
+                expires_at: r.get("expires_at"),
             })
             .collect())
     }

@@ -59,6 +59,7 @@ describe('validateBaseUrl', () => {
     assert.equal(validateBaseUrl('http://chat.example.com').ok, false)
     assert.equal(validateBaseUrl('http://localhost:8080').ok, true)
     assert.equal(validateBaseUrl('http://127.0.0.1:8080').ok, true)
+    assert.equal(validateBaseUrl('http://[::1]:8080').ok, true)
     assert.equal(validateBaseUrl('https://chat.example.com').ok, true)
   })
 
@@ -69,14 +70,14 @@ describe('validateBaseUrl', () => {
 })
 
 describe('buildWsUrl', () => {
-  it('maps http(s) to ws(s) and encodes the token', () => {
-    assert.equal(buildWsUrl('http://h:8080/', 'a b&c'), 'ws://h:8080/ws?token=a%20b%26c')
-    assert.equal(buildWsUrl('https://h/base', 't'), 'wss://h/base/ws?token=t')
+  it('maps http(s) to ws(s) and encodes the single-use ticket', () => {
+    assert.equal(buildWsUrl('http://h:8080/', 'a b&c'), 'ws://h:8080/ws?ticket=a%20b%26c')
+    assert.equal(buildWsUrl('https://h/base', 't'), 'wss://h/base/ws?ticket=t')
   })
 
   it('uses the page origin for same-origin', () => {
     g.window = { location: { protocol: 'https:', host: 'app.example.com' } }
-    assert.equal(buildWsUrl('', 't'), 'wss://app.example.com/ws?token=t')
+    assert.equal(buildWsUrl('', 't'), 'wss://app.example.com/ws?ticket=t')
   })
 
   it('throws on invalid base URLs', () => {
@@ -93,6 +94,37 @@ describe('MessengerApi', () => {
     assert.equal(headers.Authorization, 'Bearer tok')
     assert.equal(headers['Content-Type'], 'application/json')
     assert.equal(calls[0].init.body, JSON.stringify({ peer_user_id: 'u2' }))
+  })
+
+  it('sends username and password for register and login', async () => {
+    const authRes = {
+      user: { id: 'u1', username: 'alice', created_at: '2026-01-01T00:00:00Z' },
+      token: 'tok-123',
+    }
+    const calls = mockFetch(200, authRes)
+    const api = new MessengerApi('https://chat.example.com/')
+    await api.register('alice', 'correct-horse-battery')
+    await api.login('alice', 'correct-horse-battery')
+    assert.equal(calls[0].url, 'https://chat.example.com/api/v1/users/register')
+    assert.equal(
+      calls[0].init.body,
+      JSON.stringify({ username: 'alice', password: 'correct-horse-battery' }),
+    )
+    assert.equal(calls[1].url, 'https://chat.example.com/api/v1/auth/login')
+    assert.equal(
+      calls[1].init.body,
+      JSON.stringify({ username: 'alice', password: 'correct-horse-battery' }),
+    )
+  })
+
+  it('mints a single-use websocket ticket via POST /api/v1/auth/ws-ticket', async () => {
+    const calls = mockFetch(200, { ticket: 'ws-ticket-1', expires_in_seconds: 30 })
+    const res = await new MessengerApi('https://chat.example.com/').createWsTicket('tok')
+    assert.deepEqual(res, { ticket: 'ws-ticket-1', expires_in_seconds: 30 })
+    assert.equal(calls[0].url, 'https://chat.example.com/api/v1/auth/ws-ticket')
+    assert.equal(calls[0].init.method, 'POST')
+    const headers = calls[0].init.headers as Record<string, string>
+    assert.equal(headers.Authorization, 'Bearer tok')
   })
 
   it('handles 204 responses', async () => {

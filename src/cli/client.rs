@@ -1,3 +1,5 @@
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -6,9 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async, connect_async_tls_with_config,
+};
 use uuid::Uuid;
 
+use crate::crypto::ensure_rustls_provider;
 use crate::models::{Conversation, ConversationSummary, Message, ReadCursor, User};
 use crate::routes::{
     AuthResponse, ConversationsListResponse, MessagesListResponse, UsersListResponse,
@@ -23,6 +28,10 @@ pub struct HealthStatus {
     pub postgres: String,
     pub custom_db_file_bytes: Option<u64>,
     pub online_users: usize,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default)]
+    pub encryption_at_rest: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,22 +144,93 @@ pub fn is_cleartext_non_loopback(normalized_url: &str) -> bool {
     true
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiClient {
     base_url: String,
     http: reqwest::Client,
+    ws_tls_config: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl std::fmt::Debug for ApiClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiClient")
+            .field("base_url", &self.base_url)
+            .field("custom_ca", &self.ws_tls_config.is_some())
+            .finish()
+    }
 }
 
 impl ApiClient {
     pub fn new(raw_base_url: &str) -> Result<Self, ClientError> {
+        Self::with_ca_cert(raw_base_url, None)
+    }
+
+    pub fn with_ca_cert(raw_base_url: &str, ca_cert: Option<&Path>) -> Result<Self, ClientError> {
+        ensure_rustls_provider();
         let base_url = normalize_server_url(raw_base_url)?;
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+
+        let ws_tls_config = if let Some(ca_path) = ca_cert {
+            let pem_bytes = std::fs::read(ca_path).map_err(|err| {
+                ClientError::Network(format!("failed to read CA cert '{}': {err}", ca_path.display()))
+            })?;
+            let reqwest_certs = reqwest::Certificate::from_pem_bundle(&pem_bytes).map_err(|err| {
+                ClientError::Network(format!(
+                    "failed to parse CA cert '{}': {err}",
+                    ca_path.display()
+                ))
+            })?;
+            if reqwest_certs.is_empty() {
+                return Err(ClientError::Network(format!(
+                    "CA cert '{}' contains no PEM certificates",
+                    ca_path.display()
+                )));
+            }
+            // Pin HTTPS exclusively to the custom CA bundle (matching the WSS rustls trust store).
+            builder = builder.tls_built_in_root_certs(false);
+            for cert in reqwest_certs {
+                builder = builder.add_root_certificate(cert);
+            }
+
+            let der_certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+                rustls_pki_types::pem::PemObject::pem_slice_iter(&pem_bytes)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| {
+                        ClientError::Network(format!(
+                            "failed to parse CA cert '{}': {err}",
+                            ca_path.display()
+                        ))
+                    })?;
+            let mut roots = rustls::RootCertStore::empty();
+            let (added, _) = roots.add_parsable_certificates(der_certs);
+            if added == 0 {
+                return Err(ClientError::Network(format!(
+                    "CA cert '{}' contains no valid X.509 certificates",
+                    ca_path.display()
+                )));
+            }
+            let tls_cfg =
+                rustls::ClientConfig::builder_with_provider(crate::crypto::ring_crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .map_err(|err| ClientError::Network(format!("TLS protocol error: {err}")))?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+            Some(Arc::new(tls_cfg))
+        } else {
+            None
+        };
+
+        let http = builder
             .build()
             .map_err(|err| ClientError::Network(err.to_string()))?;
-        Ok(Self { base_url, http })
+        Ok(Self {
+            base_url,
+            http,
+            ws_tls_config,
+        })
     }
 
     pub fn base_url(&self) -> &str {
@@ -178,22 +258,30 @@ impl ApiClient {
         Err(parse_error_body(status, &text))
     }
 
-    pub async fn register(&self, username: &str) -> Result<AuthResponse, ClientError> {
+    pub async fn register(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<AuthResponse, ClientError> {
         let resp = self
             .http
             .post(self.url("/api/v1/users/register"))
-            .json(&json!({ "username": username }))
+            .json(&json!({ "username": username, "password": password }))
             .send()
             .await
             .map_err(|err| ClientError::Network(err.to_string()))?;
         decode_json(resp).await
     }
 
-    pub async fn login(&self, username: &str) -> Result<AuthResponse, ClientError> {
+    pub async fn login(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<AuthResponse, ClientError> {
         let resp = self
             .http
             .post(self.url("/api/v1/auth/login"))
-            .json(&json!({ "username": username }))
+            .json(&json!({ "username": username, "password": password }))
             .send()
             .await
             .map_err(|err| ClientError::Network(err.to_string()))?;
@@ -496,7 +584,21 @@ impl ApiClient {
         auth_val.set_sensitive(true);
         request.headers_mut().insert(AUTHORIZATION, auth_val);
 
-        let (stream, _) = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(request))
+        let connect_fut = async {
+            if let Some(ref tls_cfg) = self.ws_tls_config {
+                connect_async_tls_with_config(
+                    request,
+                    None,
+                    false,
+                    Some(Connector::Rustls(Arc::clone(tls_cfg))),
+                )
+                .await
+            } else {
+                connect_async(request).await
+            }
+        };
+
+        let (stream, _) = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_fut)
             .await
             .map_err(|_| {
                 ClientError::WebSocket(format!(

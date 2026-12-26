@@ -8,6 +8,7 @@ pub struct GlobalOptions {
     pub server: Option<String>,
     pub profile: Option<String>,
     pub config_dir: Option<PathBuf>,
+    pub ca_cert: Option<PathBuf>,
     pub json: bool,
 }
 
@@ -25,15 +26,24 @@ pub enum AdminTokenSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordSource {
+    EnvOrPrompt,
+    Stdin,
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help(Option<String>),
     Version,
     Health,
     Register {
         username: String,
+        password_source: PasswordSource,
     },
     Login {
         username: String,
+        password_source: PasswordSource,
     },
     Logout,
     Whoami,
@@ -82,6 +92,7 @@ where
         server: None,
         profile: None,
         config_dir: None,
+        ca_cert: None,
         json: false,
     };
 
@@ -114,6 +125,10 @@ where
                 let val = next_value(&raw, &mut i, arg)?;
                 global.config_dir = Some(PathBuf::from(val));
             }
+            "--ca-cert" => {
+                let val = next_value(&raw, &mut i, arg)?;
+                global.ca_cert = Some(PathBuf::from(val));
+            }
             "--json" => {
                 global.json = true;
                 i += 1;
@@ -128,6 +143,10 @@ where
             }
             _ if arg.starts_with("--config-dir=") => {
                 global.config_dir = Some(PathBuf::from(&arg["--config-dir=".len()..]));
+                i += 1;
+            }
+            _ if arg.starts_with("--ca-cert=") => {
+                global.ca_cert = Some(PathBuf::from(&arg["--ca-cert=".len()..]));
                 i += 1;
             }
             _ => {
@@ -177,12 +196,18 @@ where
             Command::Health
         }
         "register" => {
-            let username = single_positional("register", "<username>", sub_args)?;
-            Command::Register { username }
+            let (username, password_source) = parse_auth("register", sub_args)?;
+            Command::Register {
+                username,
+                password_source,
+            }
         }
         "login" => {
-            let username = single_positional("login", "<username>", sub_args)?;
-            Command::Login { username }
+            let (username, password_source) = parse_auth("login", sub_args)?;
+            Command::Login {
+                username,
+                password_source,
+            }
         }
         "logout" => {
             ensure_no_args("logout", sub_args)?;
@@ -248,29 +273,88 @@ fn ensure_no_args(cmd: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn single_positional(cmd: &str, placeholder: &str, args: &[String]) -> Result<String, String> {
+fn parse_auth(cmd: &str, args: &[String]) -> Result<(String, PasswordSource), String> {
     let mut positional = Vec::new();
+    let mut password_source: Option<PasswordSource> = None;
+    let mut i = 0;
     let mut after_dd = false;
-    for arg in args {
+
+    while i < args.len() {
+        let arg = &args[i];
         if !after_dd && arg == "--" {
             after_dd = true;
+            i += 1;
             continue;
         }
-        if !after_dd && arg.starts_with('-') {
-            return Err(format!("unknown option '{arg}' for `{cmd}`"));
+        if !after_dd {
+            match arg.as_str() {
+                "--password" | "-P" => {
+                    return Err(
+                        "--password is disabled because CLI arguments expose secrets in process listings and shell history; use the interactive prompt, set MESSENGER_PASSWORD, or pass --password-stdin / --password-file <PATH>"
+                            .into(),
+                    );
+                }
+                _ if arg.starts_with("--password=") => {
+                    return Err(
+                        "--password is disabled because CLI arguments expose secrets in process listings and shell history; use the interactive prompt, set MESSENGER_PASSWORD, or pass --password-stdin / --password-file <PATH>"
+                            .into(),
+                    );
+                }
+                "--password-stdin" => {
+                    if password_source.is_some() {
+                        return Err("cannot combine --password-stdin and --password-file".into());
+                    }
+                    password_source = Some(PasswordSource::Stdin);
+                    i += 1;
+                    continue;
+                }
+                "--password-file" => {
+                    if password_source.is_some() {
+                        return Err("cannot combine --password-stdin and --password-file".into());
+                    }
+                    let path = next_value(args, &mut i, arg)?;
+                    if path.is_empty() {
+                        return Err("missing file path for --password-file".into());
+                    }
+                    password_source = Some(PasswordSource::File(PathBuf::from(path)));
+                    continue;
+                }
+                _ if arg.starts_with("--password-file=") => {
+                    if password_source.is_some() {
+                        return Err("cannot combine --password-stdin and --password-file".into());
+                    }
+                    let path = &arg["--password-file=".len()..];
+                    if path.is_empty() {
+                        return Err("missing file path for --password-file=".into());
+                    }
+                    password_source = Some(PasswordSource::File(PathBuf::from(path)));
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!(
+                        "unknown option for `{cmd}` (supported options: --password-stdin, --password-file <PATH>)"
+                    ));
+                }
+                _ => {}
+            }
         }
         positional.push(arg.clone());
+        i += 1;
     }
+
     if positional.is_empty() {
-        return Err(format!("missing required argument {placeholder} for `{cmd}`"));
+        return Err(format!("missing required argument <username> for `{cmd}`"));
     }
     if positional.len() > 1 {
         return Err(format!(
-            "unexpected extra argument '{}' for `{cmd}`",
-            positional[1]
+            "unexpected extra argument for `{cmd}` (pass passwords via interactive prompt, --password-stdin, or --password-file — never as a CLI argument)"
         ));
     }
-    Ok(positional.remove(0))
+    Ok((
+        positional.remove(0),
+        password_source.unwrap_or(PasswordSource::EnvOrPrompt),
+    ))
 }
 
 fn parse_send(args: &[String]) -> Result<Command, String> {
@@ -620,7 +704,9 @@ fn parse_admin(args: &[String]) -> Result<Command, String> {
                 i += 1;
             }
             _ => {
-                return Err(format!("unexpected argument '{arg}' for `admin {sub}`"));
+                return Err(format!(
+                    "unexpected argument for `admin {sub}` (set ADMIN_TOKEN or pass --admin-token-stdin / --admin-token-file <PATH>)"
+                ));
             }
         }
     }
@@ -652,6 +738,24 @@ fn parse_i64(raw: &str, flag: &str) -> Result<i64, String> {
 
 pub fn help_text(topic: Option<&str>) -> String {
     match topic {
+        Some("register") | Some("login") => "\
+Usage: messenger register [OPTIONS] <username>
+       messenger login [OPTIONS] <username>
+
+Authenticate with a username and password (Argon2id-verified on the server).
+Passwords are never accepted as CLI arguments. By default, reads
+MESSENGER_PASSWORD if set, or prompts interactively with hidden input.
+
+Options:
+      --password-stdin        Read password from standard input
+      --password-file <PATH>  Read password from a regular file
+
+Examples:
+  messenger register alice
+  messenger login alice --password-stdin < ~/.config/messenger/alice.pw
+  messenger login alice --password-file ~/.config/messenger/alice.pw
+"
+        .to_string(),
         Some("send") => "\
 Usage: messenger send [OPTIONS] <@username|user-id|conversation-id> [message...]
 
@@ -747,14 +851,15 @@ Global Options:
   -s, --server <URL>      Server base URL (env: MESSENGER_SERVER_URL, default: {DEFAULT_SERVER_URL})
   -p, --profile <NAME>    Session profile name (env: MESSENGER_PROFILE, default: {DEFAULT_PROFILE})
       --config-dir <DIR>  Session config directory (env: MESSENGER_CONFIG_DIR)
+      --ca-cert <PATH>    PEM CA bundle for self-signed/private TLS servers (env: MESSENGER_CA_CERT)
       --json              Emit machine-readable JSON output
   -h, --help              Print help
   -V, --version           Print version
 
 Commands:
   health                        Check server /health status
-  register <username>           Create a new account and save session
-  login <username>              Sign in to an existing account and save session
+  register <username>           Create a new password-protected account and save session
+  login <username>              Sign in with username & password and save session
   logout                        Revoke the current session and remove local token
   whoami                        Show the authenticated user and active profile
   users                         List registered users
@@ -769,7 +874,7 @@ Commands:
 
 Examples:
   messenger register alice
-  messenger --profile bob register bob
+  messenger --profile bob register bob --password-stdin
   messenger send @bob \"Hey Bob!\"
   messenger send @bob --image ./photo.png \"Check this out\"
   messenger --profile bob chat @alice
@@ -788,6 +893,8 @@ mod tests {
         let parsed = parse_args([
             "--server",
             "http://localhost:9000",
+            "--ca-cert",
+            "/tmp/ca.pem",
             "send",
             "--profile=alice",
             "--json",
@@ -802,6 +909,10 @@ mod tests {
             Some("http://localhost:9000")
         );
         assert_eq!(parsed.global.profile.as_deref(), Some("alice"));
+        assert_eq!(
+            parsed.global.ca_cert.as_deref(),
+            Some(std::path::Path::new("/tmp/ca.pem"))
+        );
         assert!(parsed.global.json);
         assert_eq!(
             parsed.command,
@@ -811,6 +922,54 @@ mod tests {
                 image: None,
                 read_stdin: false,
             }
+        );
+    }
+
+    #[test]
+    fn parses_auth_password_sources_and_rejects_argv_password() {
+        let reg_default = parse_args(["register", "alice"]).unwrap();
+        assert_eq!(
+            reg_default.command,
+            Command::Register {
+                username: "alice".into(),
+                password_source: PasswordSource::EnvOrPrompt,
+            }
+        );
+
+        let reg_stdin = parse_args(["register", "alice", "--password-stdin"]).unwrap();
+        assert_eq!(
+            reg_stdin.command,
+            Command::Register {
+                username: "alice".into(),
+                password_source: PasswordSource::Stdin,
+            }
+        );
+
+        let login_file =
+            parse_args(["login", "--password-file", "/tmp/pw", "alice"]).unwrap();
+        assert_eq!(
+            login_file.command,
+            Command::Login {
+                username: "alice".into(),
+                password_source: PasswordSource::File(PathBuf::from("/tmp/pw")),
+            }
+        );
+
+        assert!(parse_args(["register", "alice", "--password", "secret123"]).is_err());
+        assert!(parse_args(["login", "alice", "--password=secret123"]).is_err());
+        assert!(parse_args(["login", "alice", "-P", "secret123"]).is_err());
+        let unknown_flag_err = parse_args(["login", "alice", "-Psecret123"]).unwrap_err();
+        assert!(!unknown_flag_err.contains("secret123"));
+        let unknown_long_err = parse_args(["login", "alice", "--pass=secret123"]).unwrap_err();
+        assert!(!unknown_long_err.contains("secret123"));
+        assert!(
+            parse_args([
+                "login",
+                "alice",
+                "--password-stdin",
+                "--password-file=/tmp/pw"
+            ])
+            .is_err()
         );
     }
 
@@ -877,6 +1036,8 @@ mod tests {
 
         assert!(parse_args(["admin", "audit", "--admin-token", "secret"]).is_err());
         assert!(parse_args(["admin", "audit", "--admin-token=secret"]).is_err());
+        let extra_arg_err = parse_args(["admin", "audit", "super-secret-admin-tok"]).unwrap_err();
+        assert!(!extra_arg_err.contains("super-secret-admin-tok"));
     }
 
     #[test]

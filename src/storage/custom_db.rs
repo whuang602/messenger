@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::models::{
     Attachment, AttachmentMeta, Conversation, ConversationSummary, Message, ReadCursor, Session,
-    User,
+    User, UserCredentials,
 };
 use crate::storage::{StorageError, StorageResult};
 
@@ -22,6 +22,7 @@ const SESSIONS_INDEX_KEY: &str = "sessions:index";
 const CONVS_INDEX_KEY: &str = "convs:index";
 const ATTACHMENTS_INDEX_KEY: &str = "attachments:index";
 const BACKFILL_STATE_KEY: &str = "meta:backfill_state";
+const AUTH_V4_MIGRATED_KEY: &str = "meta:auth_v4_migrated";
 
 /// Maximum number of pending operations queued for the `db-engine` worker thread.
 ///
@@ -105,6 +106,7 @@ impl std::fmt::Debug for CustomDbStore {
 #[derive(Debug, Clone)]
 pub enum MirrorWrite {
     PutUser(User),
+    PutUserCredentials(UserCredentials),
     PutSession(Session),
     DeleteSession(String),
     PutConversation(Conversation),
@@ -121,6 +123,7 @@ impl MirrorWrite {
     fn apply(self, engine: &mut Engine) -> StorageResult<()> {
         match self {
             MirrorWrite::PutUser(user) => ops::put_user(engine, &user),
+            MirrorWrite::PutUserCredentials(creds) => ops::put_user_credentials(engine, &creds),
             MirrorWrite::PutSession(session) => ops::put_session(engine, &session),
             MirrorWrite::DeleteSession(token) => ops::delete_session(engine, &token),
             MirrorWrite::PutConversation(conv) => ops::put_conversation(engine, conv),
@@ -320,6 +323,10 @@ impl CustomDbStore {
         self.write(MirrorWrite::PutUser(user)).await
     }
 
+    pub async fn put_user_credentials(&self, creds: UserCredentials) -> StorageResult<()> {
+        self.write(MirrorWrite::PutUserCredentials(creds)).await
+    }
+
     pub async fn get_user_by_id(&self, id: Uuid) -> StorageResult<Option<User>> {
         self.exec(move |engine| ops::get_user_by_id(engine, id)).await
     }
@@ -329,8 +336,20 @@ impl CustomDbStore {
             .await
     }
 
+    pub async fn get_user_credentials_by_username(
+        &self,
+        username: String,
+    ) -> StorageResult<Option<UserCredentials>> {
+        self.exec(move |engine| ops::get_user_credentials_by_username(engine, &username))
+            .await
+    }
+
     pub async fn list_users(&self) -> StorageResult<Vec<User>> {
         self.exec(ops::list_users).await
+    }
+
+    pub async fn list_user_credentials(&self) -> StorageResult<Vec<UserCredentials>> {
+        self.exec(ops::list_user_credentials).await
     }
 
     pub async fn put_session(&self, session: Session) -> StorageResult<()> {
@@ -347,6 +366,20 @@ impl CustomDbStore {
 
     pub async fn list_sessions(&self) -> StorageResult<Vec<Session>> {
         self.exec(ops::list_sessions).await
+    }
+
+    /// Idempotently purges all pre-v4 sessions from `db-engine` once (gated on
+    /// `meta:auth_v4_migrated`) so upgraded deployments never retain raw legacy
+    /// bearer tokens or drift from PostgreSQL migration `0004_auth_passwords.sql`.
+    pub async fn purge_sessions_for_migration_v4(&self) -> StorageResult<usize> {
+        self.exec(ops::purge_sessions_for_migration_v4).await
+    }
+
+    /// Removes all sessions whose `expires_at` is missing or at/before `now`,
+    /// returning the number of session records deleted.
+    pub async fn delete_expired_sessions(&self, now: OffsetDateTime) -> StorageResult<usize> {
+        self.exec(move |engine| ops::delete_expired_sessions(engine, now))
+            .await
     }
 
     /// Stores a conversation, never regressing an already-stored `last_seq`.
@@ -645,6 +678,19 @@ pub(crate) mod ops {
         append_unique(engine, USERS_INDEX_KEY, user.id)
     }
 
+    pub(crate) fn put_user_credentials(
+        engine: &mut Engine,
+        creds: &UserCredentials,
+    ) -> StorageResult<()> {
+        put_json(engine, &user_key(creds.user.id), creds)?;
+        set_bytes(
+            engine,
+            &user_by_name_key(&creds.user.username),
+            creds.user.id.to_string().as_bytes(),
+        )?;
+        append_unique(engine, USERS_INDEX_KEY, creds.user.id)
+    }
+
     pub(crate) fn get_user_by_id(engine: &mut Engine, id: Uuid) -> StorageResult<Option<User>> {
         get_json(engine, &user_key(id))
     }
@@ -653,6 +699,16 @@ pub(crate) mod ops {
         engine: &mut Engine,
         username: &str,
     ) -> StorageResult<Option<User>> {
+        let Some(id) = get_uuid(engine, &user_by_name_key(username))? else {
+            return Ok(None);
+        };
+        get_json(engine, &user_key(id))
+    }
+
+    pub(crate) fn get_user_credentials_by_username(
+        engine: &mut Engine,
+        username: &str,
+    ) -> StorageResult<Option<UserCredentials>> {
         let Some(id) = get_uuid(engine, &user_by_name_key(username))? else {
             return Ok(None);
         };
@@ -668,6 +724,25 @@ pub(crate) mod ops {
             }
         }
         users.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        Ok(users)
+    }
+
+    pub(crate) fn list_user_credentials(
+        engine: &mut Engine,
+    ) -> StorageResult<Vec<UserCredentials>> {
+        let ids: Vec<Uuid> = get_json(engine, USERS_INDEX_KEY)?.unwrap_or_default();
+        let mut users = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(creds) = get_json::<UserCredentials>(engine, &user_key(id))? {
+                users.push(creds);
+            }
+        }
+        users.sort_by(|a, b| {
+            a.user
+                .created_at
+                .cmp(&b.user.created_at)
+                .then(a.user.id.cmp(&b.user.id))
+        });
         Ok(users)
     }
 
@@ -697,6 +772,54 @@ pub(crate) mod ops {
         }
         sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.token.cmp(&b.token)));
         Ok(sessions)
+    }
+
+    pub(crate) fn purge_sessions_for_migration_v4(engine: &mut Engine) -> StorageResult<usize> {
+        if get_bytes(engine, AUTH_V4_MIGRATED_KEY)?.is_some() {
+            return Ok(0);
+        }
+        let tokens: Vec<String> = get_json(engine, SESSIONS_INDEX_KEY)?.unwrap_or_default();
+        let purged = tokens.len();
+        for token in &tokens {
+            engine
+                .delete(session_key(token).as_bytes())
+                .map_err(|e| StorageError::CustomDb(e.to_string()))?;
+        }
+        put_json(engine, SESSIONS_INDEX_KEY, &Vec::<String>::new())?;
+        set_bytes(engine, AUTH_V4_MIGRATED_KEY, b"1")?;
+        Ok(purged)
+    }
+
+    pub(crate) fn delete_expired_sessions(
+        engine: &mut Engine,
+        now: OffsetDateTime,
+    ) -> StorageResult<usize> {
+        let tokens: Vec<String> = get_json(engine, SESSIONS_INDEX_KEY)?.unwrap_or_default();
+        if tokens.is_empty() {
+            return Ok(0);
+        }
+        let mut retained = Vec::with_capacity(tokens.len());
+        let mut removed = 0usize;
+        let mut index_changed = false;
+        for token in tokens {
+            match get_json::<Session>(engine, &session_key(&token))? {
+                Some(session) if session.expires_at.is_none_or(|exp| exp <= now) => {
+                    engine
+                        .delete(session_key(&token).as_bytes())
+                        .map_err(|e| StorageError::CustomDb(e.to_string()))?;
+                    removed += 1;
+                    index_changed = true;
+                }
+                Some(_) => retained.push(token),
+                None => {
+                    index_changed = true;
+                }
+            }
+        }
+        if index_changed {
+            put_json(engine, SESSIONS_INDEX_KEY, &retained)?;
+        }
+        Ok(removed)
     }
 
     pub(crate) fn put_conversation(engine: &mut Engine, mut conv: Conversation) -> StorageResult<()> {

@@ -32,6 +32,7 @@ use messenger_server::storage::postgres::PostgresStore;
 use messenger_server::storage::{AuditReport, DiscrepancyKind, ValidationStats};
 
 const ADMIN_TOKEN: &str = "integration-admin-token-0123456789";
+const TEST_PASSWORD: &str = "integration-test-password-123";
 const NO_FRAME_WINDOW: Duration = Duration::from_millis(400);
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -192,10 +193,14 @@ impl TestServer {
     }
 
     async fn register(&self, username: &str) -> AuthResponse {
+        self.register_with_password(username, TEST_PASSWORD).await
+    }
+
+    async fn register_with_password(&self, username: &str, password: &str) -> AuthResponse {
         let resp = self
             .client
             .post(self.url("/api/v1/users/register"))
-            .json(&json!({ "username": username }))
+            .json(&json!({ "username": username, "password": password }))
             .send()
             .await
             .expect("register request");
@@ -204,10 +209,14 @@ impl TestServer {
     }
 
     async fn login(&self, username: &str) -> AuthResponse {
+        self.login_with_password(username, TEST_PASSWORD).await
+    }
+
+    async fn login_with_password(&self, username: &str, password: &str) -> AuthResponse {
         let resp = self
             .client
             .post(self.url("/api/v1/auth/login"))
-            .json(&json!({ "username": username }))
+            .json(&json!({ "username": username, "password": password }))
             .send()
             .await
             .expect("login request");
@@ -298,9 +307,8 @@ impl TestServer {
     }
 
     async fn connect_ws(&self, token: &str) -> WsStream {
-        let (mut ws, _) = connect_async(format!("{}?token={token}", self.ws_url))
-            .await
-            .expect("ws connect");
+        let req = ws_bearer_request(&self.ws_url, token);
+        let (mut ws, _) = connect_async(req).await.expect("ws connect");
         assert!(
             matches!(
                 next_ws_frame(&mut ws).await,
@@ -310,6 +318,21 @@ impl TestServer {
         );
         ws
     }
+}
+
+fn ws_bearer_request(
+    ws_url: &str,
+    token: &str,
+) -> tokio_tungstenite::tungstenite::http::Request<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = ws_url.into_client_request().expect("valid ws url");
+    req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {token}")
+            .parse()
+            .expect("valid auth header"),
+    );
+    req
 }
 
 async fn open_store(db_url: &str, custom_db_path: &std::path::Path) -> MirroredStore {
@@ -513,6 +536,22 @@ async fn end_to_end_online_1_to_1_websocket_and_full_db_parity() {
     assert_eq!(alice_received.body, "Got it, Alice!");
     assert_eq!(alice_received.content_type, "application/x-e2ee-ciphertext");
 
+    // Wait for Bob's Delivered receipt and MessageAck so mark_message_delivered has committed.
+    let bob_frames = [
+        next_ws_frame(&mut bob_ws).await,
+        next_ws_frame(&mut bob_ws).await,
+    ];
+    assert!(bob_frames.iter().any(|f| matches!(
+        f,
+        ServerWsMessage::MessageAck { message, .. }
+            if message.id == alice_received.id && message.delivered_at.is_some()
+    )));
+    assert!(bob_frames.iter().any(|f| matches!(
+        f,
+        ServerWsMessage::Delivered { message_id, conversation_id, .. }
+            if *message_id == alice_received.id && *conversation_id == bob_received.conversation_id
+    )));
+
     // Fetch conversation list & message history via REST.
     let convs: ConversationsListResponse = server
         .client
@@ -586,7 +625,7 @@ async fn offline_delivery_logout_and_authorization_checks() {
     let dup = server
         .client
         .post(server.url("/api/v1/users/register"))
-        .json(&json!({ "username": "Alice" }))
+        .json(&json!({ "username": "Alice", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap();
@@ -933,10 +972,11 @@ async fn drift_reports_never_leak_session_tokens_or_message_bodies() {
         .await
         .unwrap();
     // Drift 2: Bob's session vanishes from db-engine (still valid in Postgres).
+    let bob_token_hash = messenger_server::crypto::hash_session_token(&bob.token);
     server
         .store
         .custom_db()
-        .debug_delete_raw_key(format!("session:{}", bob.token))
+        .debug_delete_raw_key(format!("session:{bob_token_hash}"))
         .await
         .unwrap();
 
@@ -980,12 +1020,16 @@ async fn drift_reports_never_leak_session_tokens_or_message_bodies() {
     );
 
     for (label, text) in [("validation", &stats_text), ("audit", &audit_text)] {
-        for token in [&alice.token, &bob.token] {
+        for token in [&alice.token, &bob.token, &bob_token_hash] {
             assert!(
                 !text.contains(token.as_str()),
-                "{label} response leaked a raw session token"
+                "{label} response leaked a session token or full token hash"
             );
         }
+        assert!(
+            !text.contains("$argon2id$"),
+            "{label} response leaked a password hash"
+        );
         assert!(
             !text.contains(SECRET_BODY),
             "{label} response leaked a plaintext message body"
@@ -1285,7 +1329,7 @@ async fn logout_disconnects_only_the_revoked_sessions_websockets() {
     ));
 
     // The revoked token can no longer open a socket (HTTP 401 during the handshake).
-    let err = connect_async(format!("{}?token={}", server.ws_url, alice.token))
+    let err = connect_async(ws_bearer_request(&server.ws_url, &alice.token))
         .await
         .expect_err("revoked token must be rejected");
     match err {
@@ -1307,10 +1351,12 @@ async fn websocket_rejects_missing_invalid_and_non_ascii_tokens_with_401() {
 
     for url in [
         server.ws_url.clone(),
-        format!("{}?token=", server.ws_url),
-        format!("{}?token=definitely-not-a-session", server.ws_url),
-        // Non-ASCII UTF-8 (percent-encoded `é`) must not panic token handling.
-        format!("{}?token=aaaaaaa%C3%A9x", server.ws_url),
+        // Long-lived bearer token in query string is no longer accepted.
+        format!("{}?token={}", server.ws_url, alice.token),
+        format!("{}?ticket=", server.ws_url),
+        format!("{}?ticket=definitely-not-a-ticket", server.ws_url),
+        // Non-ASCII UTF-8 (percent-encoded `é`) must not panic ticket handling.
+        format!("{}?ticket=aaaaaaa%C3%A9x", server.ws_url),
     ] {
         let err = connect_async(url.as_str())
             .await
@@ -1348,7 +1394,7 @@ async fn login_issues_new_tokens_and_bearer_scheme_is_case_insensitive() {
     let padded = server
         .client
         .post(server.url("/api/v1/auth/login"))
-        .json(&json!({ "username": "  ALICE " }))
+        .json(&json!({ "username": "  ALICE ", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap();
@@ -1392,19 +1438,19 @@ async fn login_issues_new_tokens_and_bearer_scheme_is_case_insensitive() {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "header {header:?}");
     }
 
-    // Unknown / invalid usernames.
+    // Unknown user returns 401 (not 404) to prevent username enumeration; invalid syntax returns 400.
     let unknown = server
         .client
         .post(server.url("/api/v1/auth/login"))
-        .json(&json!({ "username": "nobody" }))
+        .json(&json!({ "username": "nobody", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap();
-    assert_error(unknown, StatusCode::NOT_FOUND, "not_found").await;
+    assert_error(unknown, StatusCode::UNAUTHORIZED, "unauthorized").await;
     let invalid = server
         .client
         .post(server.url("/api/v1/auth/login"))
-        .json(&json!({ "username": "bad name!" }))
+        .json(&json!({ "username": "bad name!", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap();
@@ -1442,7 +1488,7 @@ async fn input_validation_rejects_nul_bytes_oversized_bodies_and_unicode_lookali
     let kelvin = server
         .client
         .post(server.url("/api/v1/users/register"))
-        .json(&json!({ "username": "\u{212A}evin" }))
+        .json(&json!({ "username": "\u{212A}evin", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap();
@@ -1745,7 +1791,7 @@ async fn restart_reopens_postgres_and_custom_db_and_audit_stays_in_sync() {
     let relogin: AuthResponse = server
         .client
         .post(format!("{base}/api/v1/auth/login"))
-        .json(&json!({ "username": "bob" }))
+        .json(&json!({ "username": "bob", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap()
@@ -1772,7 +1818,7 @@ async fn restart_reopens_postgres_and_custom_db_and_audit_stays_in_sync() {
     assert!(history.messages[0].delivered_at.is_some());
     assert!(history.messages[1].delivered_at.is_none());
 
-    let (mut ws, _) = connect_async(format!("ws://{addr}/ws?token={}", relogin.token))
+    let (mut ws, _) = connect_async(ws_bearer_request(&format!("ws://{addr}/ws"), &relogin.token))
         .await
         .unwrap();
     assert!(matches!(
@@ -2284,7 +2330,7 @@ async fn rejects_padded_usernames_and_invisible_only_unicode_messages() {
         let resp = server
             .client
             .post(server.url("/api/v1/users/register"))
-            .json(&json!({ "username": bad_username }))
+            .json(&json!({ "username": bad_username, "password": TEST_PASSWORD }))
             .send()
             .await
             .unwrap();
@@ -2750,3 +2796,949 @@ async fn image_transfer_security_rejects_svg_spoofed_oversized_unauthorized_and_
         );
     }
 }
+
+#[tokio::test]
+async fn password_auth_enforces_argon2_hashing_hashed_sessions_and_anti_enumeration() {
+    use messenger_server::crypto::hash_session_token;
+    use sqlx::Row;
+
+    let server = TestServer::start().await;
+
+    // 1. Short or blank passwords are rejected with 400.
+    for bad_pw in ["", "short", "1234567", "        ", "valid\0pass"] {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/users/register"))
+            .json(&json!({ "username": "alice", "password": bad_pw }))
+            .send()
+            .await
+            .unwrap();
+        assert_error(resp, StatusCode::BAD_REQUEST, "bad_request").await;
+    }
+
+    // 2. Register with a strong password.
+    let secret_pw = "correct-horse-battery-staple-99";
+    let alice = server.register_with_password("alice", secret_pw).await;
+    assert!(alice.token.len() >= 43, "bearer token must have >=256-bit entropy");
+
+    // 3. Raw PostgreSQL users.password_hash must store an Argon2id PHC hash, never plaintext.
+    let row = sqlx::query("SELECT password_hash FROM users WHERE id = $1")
+        .bind(alice.user.id)
+        .fetch_one(server.store.postgres().pool())
+        .await
+        .unwrap();
+    let stored_hash: Option<String> = row.get("password_hash");
+    let stored_hash = stored_hash.expect("password_hash must be stored");
+    assert!(stored_hash.starts_with("$argon2id$"));
+    assert!(!stored_hash.contains(secret_pw));
+
+    // Mirror in custom DB must store the exact same Argon2id hash.
+    let custom_creds = server
+        .store
+        .custom_db()
+        .get_user_credentials_by_username("alice".into())
+        .await
+        .unwrap()
+        .expect("custom db creds");
+    assert_eq!(custom_creds.password_hash.as_deref(), Some(stored_hash.as_str()));
+
+    // 4. Raw PostgreSQL sessions.token must store SHA-256(raw_token), never the raw bearer token.
+    let expected_hash = hash_session_token(&alice.token);
+    let sess_tokens: Vec<String> = sqlx::query("SELECT token FROM sessions WHERE user_id = $1")
+        .bind(alice.user.id)
+        .fetch_all(server.store.postgres().pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get("token"))
+        .collect();
+    assert_eq!(sess_tokens, vec![expected_hash.clone()]);
+    assert!(!sess_tokens.contains(&alice.token));
+
+    // 5. Public endpoints (/users/me and /users) must NEVER expose password_hash.
+    let me_text = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!me_text.contains("password_hash"));
+    assert!(!me_text.contains("$argon2id$"));
+
+    let users_text = server
+        .client
+        .get(server.url("/api/v1/users"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!users_text.contains("password_hash"));
+    assert!(!users_text.contains("$argon2id$"));
+
+    // 6. Wrong password and unknown user both return 401 with identical error message.
+    let wrong_pw = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .json(&json!({ "username": "alice", "password": "wrong-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_pw.status(), StatusCode::UNAUTHORIZED);
+    let wrong_body: Value = wrong_pw.json().await.unwrap();
+
+    let unknown_user = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .json(&json!({ "username": "nonexistent_user", "password": "wrong-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_user.status(), StatusCode::UNAUTHORIZED);
+    let unknown_body: Value = unknown_user.json().await.unwrap();
+    assert_eq!(wrong_body, unknown_body, "login errors must not enumerate users");
+
+    // 7. Correct password logs in cleanly and full audit is 100% in sync.
+    let relogin = server.login_with_password("alice", secret_pw).await;
+    assert_eq!(relogin.user.id, alice.user.id);
+    assert_ne!(relogin.token, alice.token);
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn encryption_at_rest_protects_messages_and_attachments_across_both_dbs_and_backfill() {
+    use messenger_server::crypto::{
+        DataCipher, ENCRYPTED_ATTACHMENT_MAGIC, ENCRYPTED_BODY_PREFIX,
+    };
+    use messenger_server::models::sha256_hex;
+    use sqlx::Row;
+
+    let base_db_url = base_database_url();
+    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
+    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .unwrap();
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    admin_pool.close().await;
+    let _db_guard = DbGuard { admin_url, db_name };
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let custom_db_path = tempdir.path().join("encrypted_custom.db");
+    let cipher = DataCipher::from_bytes([0x5A; 32]);
+    let store = open_store(&test_db_url, &custom_db_path)
+        .await
+        .with_cipher(Some(cipher.clone()));
+    store.migrate().await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = spawn_app(listener, store.clone(), Some(ADMIN_TOKEN.to_string()));
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // /health reports encryption_at_rest = true, tls = false.
+    let health: Value = client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["encryption_at_rest"], true);
+    assert_eq!(health["tls"], false);
+
+    // Register Alice and Bob.
+    let alice: AuthResponse = client
+        .post(format!("{base_url}/api/v1/users/register"))
+        .json(&json!({ "username": "alice", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob: AuthResponse = client
+        .post(format!("{base_url}/api/v1/users/register"))
+        .json(&json!({ "username": "bob", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let conv: Conversation = client
+        .post(format!("{base_url}/api/v1/conversations/direct"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "peer_username": "bob" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Upload an image with a recognizable marker and send an encrypted text+image message.
+    let mut raw_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    raw_png.extend_from_slice(b"SUPER-SECRET-PNG-BYTES-98765");
+    let expected_sha = sha256_hex(&raw_png);
+
+    let att_meta: messenger_server::models::AttachmentMeta = client
+        .post(format!("{base_url}/api/v1/conversations/{}/images", conv.id))
+        .bearer_auth(&alice.token)
+        .header("Content-Type", "image/png")
+        .header("X-Filename", "secret.png")
+        .body(raw_png.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(att_meta.sha256, expected_sha);
+    assert_eq!(att_meta.byte_size, raw_png.len() as i64);
+
+    let secret_body = "TOP-SECRET-MESSAGE-BODY-2026 🔐";
+    let sent: Message = client
+        .post(format!("{base_url}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "conversation_id": conv.id,
+            "body": secret_body,
+            "attachment_id": att_meta.id,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sent.body, secret_body);
+
+    // 1. Inspect raw PostgreSQL & db-engine rows: BOTH must hold identical ciphertext, NEVER plaintext!
+    let pg_body: String = sqlx::query("SELECT body FROM messages WHERE id = $1")
+        .bind(sent.id)
+        .fetch_one(store.postgres().pool())
+        .await
+        .unwrap()
+        .get("body");
+    assert!(pg_body.starts_with(ENCRYPTED_BODY_PREFIX));
+    assert!(!pg_body.contains(secret_body));
+
+    let custom_raw_msg = store.custom_db().get_message(sent.id).await.unwrap().unwrap();
+    assert_eq!(custom_raw_msg.body, pg_body);
+
+    let pg_att_bytes: Vec<u8> = sqlx::query("SELECT data FROM attachments WHERE id = $1")
+        .bind(att_meta.id)
+        .fetch_one(store.postgres().pool())
+        .await
+        .unwrap()
+        .get("data");
+    assert!(pg_att_bytes.starts_with(ENCRYPTED_ATTACHMENT_MAGIC));
+    assert!(!pg_att_bytes.starts_with(b"\x89PNG"));
+    assert!(
+        !pg_att_bytes
+            .windows(b"SUPER-SECRET-PNG-BYTES".len())
+            .any(|w| w == b"SUPER-SECRET-PNG-BYTES")
+    );
+
+    let custom_raw_att = store
+        .custom_db()
+        .get_attachment(att_meta.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(custom_raw_att.data, pg_att_bytes);
+
+    // 2. Clients read exact decrypted message, conversation summary preview, and byte-exact PNG.
+    let history: MessagesListResponse = client
+        .get(format!("{base_url}/api/v1/conversations/{}/messages", conv.id))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history.messages.len(), 1);
+    assert_eq!(history.messages[0].body, secret_body);
+
+    let convs: ConversationsListResponse = client
+        .get(format!("{base_url}/api/v1/conversations"))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        convs.conversations[0]
+            .last_message
+            .as_ref()
+            .unwrap()
+            .body,
+        secret_body
+    );
+
+    let dl = client
+        .get(format!("{base_url}/api/v1/attachments/{}", att_meta.id))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(
+        dl.headers().get("x-content-sha256").unwrap().to_str().unwrap(),
+        expected_sha
+    );
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), raw_png.as_slice());
+
+    // 3. Full audit reports 100% 1-to-1 encrypted parity (including decrypted SHA-256 check).
+    let audit: AuditReport = client
+        .post(format!("{base_url}/api/v1/storage/audit"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+    assert_eq!(audit.messages_checked, 1);
+    assert_eq!(audit.attachments_checked, 1);
+
+    // 4. Wrong key and missing key both refuse to decrypt stored ciphertext.
+    let wrong_key_store = store
+        .clone()
+        .with_cipher(Some(DataCipher::from_bytes([0xBB; 32])));
+    assert!(wrong_key_store.get_message(sent.id).await.is_err());
+    assert!(wrong_key_store.get_attachment(att_meta.id).await.is_err());
+
+    let no_key_store = store.clone().with_cipher(None);
+    assert!(no_key_store.get_message(sent.id).await.is_err());
+    assert!(no_key_store.get_attachment(att_meta.id).await.is_err());
+
+    // 5. Startup backfill into a brand new empty db-engine preserves encrypted parity 1-to-1.
+    server_task.abort();
+    store.shutdown().await;
+
+    let backfill_custom_path = tempdir.path().join("backfilled_encrypted.db");
+    let backfilled = open_store(&test_db_url, &backfill_custom_path)
+        .await
+        .with_cipher(Some(cipher));
+    let summary = backfilled.backfill_custom_db_if_empty().await.unwrap();
+    assert!(!summary.skipped);
+    assert_eq!(summary.users, 2);
+    assert_eq!(summary.messages, 1);
+    assert_eq!(summary.attachments, 1);
+
+    let audit_after = backfilled.run_full_audit().await.unwrap();
+    assert!(
+        audit_after.in_sync,
+        "backfill discrepancies: {:?}",
+        audit_after.discrepancies
+    );
+    assert_eq!(
+        backfilled.get_message(sent.id).await.unwrap().unwrap().body,
+        secret_body
+    );
+    assert_eq!(
+        backfilled
+            .get_attachment(att_meta.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .data,
+        raw_png
+    );
+    backfilled.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_tls_serves_https_hsts_and_wss_with_end_to_end_messaging() {
+    use messenger_server::cli::client::ApiClient;
+    use messenger_server::crypto::load_tls_server_config;
+    use messenger_server::tls;
+
+    // 1. Generate ephemeral CA + server certificate for 127.0.0.1 / localhost.
+    let cert_dir = tempfile::tempdir().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+    let server_params = rcgen::CertificateParams::new(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let server_cert = server_params
+        .signed_by(&server_key, &ca_issuer)
+        .unwrap();
+
+    let ca_path = cert_dir.path().join("ca.pem");
+    let cert_path = cert_dir.path().join("server.crt");
+    let key_path = cert_dir.path().join("server.key");
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+    std::fs::write(&cert_path, server_cert.pem()).unwrap();
+    std::fs::write(&key_path, server_key.serialize_pem()).unwrap();
+
+    // 2. Spin up isolated store + native TLS server.
+    let base_db_url = base_database_url();
+    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
+    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .unwrap();
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    admin_pool.close().await;
+    let _db_guard = DbGuard { admin_url, db_name };
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let store = open_store(&test_db_url, &tempdir.path().join("tls.db")).await;
+    store.migrate().await.unwrap();
+
+    let state = AppState::with_admin_token(store.clone(), Some(ADMIN_TOKEN.to_string()))
+        .with_tls_enabled(true);
+    let app = build_router(state);
+    let tls_cfg = load_tls_server_config(&cert_path, &key_path).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("https://{addr}");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let _ = tls::serve_tls(listener, app, tls_cfg, async {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+
+    // 3. Verify HSTS header via reqwest configured with the test CA.
+    let reqwest_ca = reqwest::Certificate::from_pem(ca_cert.pem().as_bytes()).unwrap();
+    let https_client = reqwest::Client::builder()
+        .add_root_certificate(reqwest_ca)
+        .build()
+        .unwrap();
+    let resp = https_client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("strict-transport-security")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "max-age=31536000; includeSubDomains"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["tls"], true);
+
+    // 4. Verify HTTPS REST + WSS real-time delivery via ApiClient::with_ca_cert.
+    let api = ApiClient::with_ca_cert(&base_url, Some(&ca_path)).unwrap();
+    let alice = api.register("alice", TEST_PASSWORD).await.unwrap();
+    let bob = api.register("bob", TEST_PASSWORD).await.unwrap();
+
+    let mut bob_ws = api.connect_ws(&bob.token).await.unwrap();
+    let connected_frame = bob_ws.next().await.unwrap().unwrap();
+    let connected: ServerWsMessage =
+        serde_json::from_str(connected_frame.to_text().unwrap()).unwrap();
+    assert!(matches!(connected, ServerWsMessage::Connected { .. }));
+
+    let conv = api
+        .create_direct_by_username(&alice.token, "bob")
+        .await
+        .unwrap();
+    let sent = api
+        .send_message(&alice.token, conv.id, "encrypted in transit!", None)
+        .await
+        .unwrap();
+    assert_eq!(sent.body, "encrypted in transit!");
+
+    let pushed_frame = bob_ws.next().await.unwrap().unwrap();
+    let pushed: ServerWsMessage = serde_json::from_str(pushed_frame.to_text().unwrap()).unwrap();
+    match pushed {
+        ServerWsMessage::Message { message } => {
+            assert_eq!(message.id, sent.id);
+            assert_eq!(message.body, "encrypted in transit!");
+        }
+        other => panic!("expected Message frame over wss://, got {other:?}"),
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    store.shutdown().await;
+}
+
+#[tokio::test]
+async fn websocket_single_use_ticket_and_revocation() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+
+    // Mint a single-use WS ticket.
+    let ticket_resp = server
+        .client
+        .post(server.url("/api/v1/auth/ws-ticket"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ticket_resp.status(), StatusCode::OK);
+    let ticket_body: Value = ticket_resp.json().await.unwrap();
+    let ticket = ticket_body["ticket"].as_str().unwrap().to_string();
+    assert!(ticket_body["expires_in_seconds"].as_u64().unwrap() > 0);
+
+    // First use succeeds.
+    let (mut ws, _) = connect_async(format!("{}?ticket={ticket}", server.ws_url))
+        .await
+        .expect("single-use ticket should connect");
+    assert!(matches!(
+        next_ws_frame(&mut ws).await,
+        ServerWsMessage::Connected { .. }
+    ));
+    let _ = ws.close(None).await;
+
+    // Replaying the same ticket is rejected with 401.
+    let err = connect_async(format!("{}?ticket={ticket}", server.ws_url))
+        .await
+        .expect_err("replayed ticket must fail");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 on ticket replay, got {other:?}"),
+    }
+
+    // Mint a second ticket, log out the backing session, and verify the unused ticket fails.
+    let ticket2: Value = server
+        .client
+        .post(server.url("/api/v1/auth/ws-ticket"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket2_str = ticket2["ticket"].as_str().unwrap();
+
+    let logout = server
+        .client
+        .post(server.url("/api/v1/auth/logout"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+
+    let err = connect_async(format!("{}?ticket={ticket2_str}", server.ws_url))
+        .await
+        .expect_err("ticket for logged-out session must fail");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 after logout, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn plaintext_enc_prefix_message_does_not_poison_conversation() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+
+    let conv = server.direct_conversation(&alice.token, "bob").await;
+    let poison_body = "enc:v1:malformed-not-base64!!!";
+    let escape_body = "raw:v1:user-literal";
+
+    let m1 = server
+        .send_message(
+            &alice.token,
+            json!({ "conversation_id": conv.id, "body": poison_body }),
+        )
+        .await;
+    let m2 = server
+        .send_message(
+            &alice.token,
+            json!({ "conversation_id": conv.id, "body": escape_body }),
+        )
+        .await;
+    assert_eq!(m1.body, poison_body);
+    assert_eq!(m2.body, escape_body);
+
+    // Bob can read history and conversation summaries without errors.
+    let history: MessagesListResponse = server
+        .client
+        .get(server.url(&format!("/api/v1/conversations/{}/messages", conv.id)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bodies: Vec<&str> = history.messages.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(bodies, vec![poison_body, escape_body]);
+
+    let summaries: ConversationsListResponse = server
+        .client
+        .get(server.url("/api/v1/conversations"))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        summaries.conversations[0]
+            .last_message
+            .as_ref()
+            .unwrap()
+            .body,
+        escape_body
+    );
+
+    // Audit stays 100% in sync between Postgres and db-engine.
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn expired_session_is_rejected_with_401() {
+    use messenger_server::crypto;
+    use messenger_server::models::{Session, utc_now_micros};
+
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+
+    // Insert an already-expired session directly into both stores.
+    let raw_expired = crypto::generate_session_token();
+    let expired_session = Session {
+        token: crypto::hash_session_token(&raw_expired),
+        user_id: alice.user.id,
+        created_at: utc_now_micros() - time::Duration::days(31),
+        expires_at: Some(utc_now_micros() - time::Duration::seconds(5)),
+    };
+    server.store.create_session(&expired_session).await.unwrap();
+
+    let resp = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&raw_expired)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid session still works.
+    let ok = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn login_rate_limits_repeated_failures_with_429() {
+    let server = TestServer::start().await;
+    let _alice = server.register("alice").await;
+    let _bob = server.register("bob").await;
+
+    for i in 0..10 {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/auth/login"))
+            .json(&json!({ "username": "alice", "password": "wrong-password-123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "attempt {i}");
+    }
+
+    // 11th attempt within the window is throttled with 429 Too Many Requests.
+    let throttled = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .json(&json!({ "username": "alice", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Another user is unaffected by alice's rate limit.
+    let bob_login = server.login("bob").await;
+    assert_eq!(bob_login.user.username, "bob");
+}
+
+#[tokio::test]
+async fn attachment_download_sets_private_no_store_cache_control() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let _bob = server.register("bob").await;
+    let conv = server.direct_conversation(&alice.token, "bob").await;
+
+    // Minimal valid 1x1 PNG header + body bytes (sniffed by PNG magic header).
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE,
+    ];
+    let upload = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/images", conv.id)))
+        .bearer_auth(&alice.token)
+        .header("content-type", "image/png")
+        .header("x-filename", "pixel.png")
+        .body(png_bytes.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), StatusCode::CREATED);
+    let meta: Value = upload.json().await.unwrap();
+    let att_id = meta["id"].as_str().unwrap();
+
+    let dl = server
+        .client
+        .get(server.url(&format!("/api/v1/attachments/{att_id}")))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(
+        dl.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+}
+
+#[tokio::test]
+async fn login_overlong_password_returns_400_without_triggering_429_lockout() {
+    let server = TestServer::start().await;
+    let _alice = server.register("alice").await;
+
+    let overlong_password = "a".repeat(129);
+    // Exceed LOGIN_MAX_FAILURES_PER_WINDOW (10) with >128-byte passwords;
+    // every request must fail fast with 400 and never record a rate-limit strike.
+    for i in 0..12 {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/auth/login"))
+            .json(&json!({ "username": "alice", "password": overlong_password }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "overlong password attempt {i} must return 400, not 401/429"
+        );
+    }
+
+    // Legitimate login for alice still succeeds immediately (no 429 lockout).
+    let auth = server.login("alice").await;
+    assert_eq!(auth.user.username, "alice");
+}
+
+#[tokio::test]
+async fn ws_ticket_per_user_quota_does_not_evict_other_users_tickets() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+
+    // Mint a ticket for bob first.
+    let bob_resp = server
+        .client
+        .post(server.url("/api/v1/auth/ws-ticket"))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_resp.status(), StatusCode::OK);
+    let bob_body: Value = bob_resp.json().await.unwrap();
+    let bob_ticket = bob_body["ticket"].as_str().unwrap().to_string();
+
+    // Alice mints 20 tickets (> per-user quota of 16).
+    let mut alice_tickets = Vec::with_capacity(20);
+    for i in 0..20 {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/auth/ws-ticket"))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "alice ticket {i}");
+        let body: Value = resp.json().await.unwrap();
+        alice_tickets.push(body["ticket"].as_str().unwrap().to_string());
+    }
+
+    // Alice's oldest ticket was evicted by her own 16-ticket cap.
+    let err = connect_async(format!("{}?ticket={}", server.ws_url, alice_tickets[0]))
+        .await
+        .expect_err("alice's evicted oldest ticket must be rejected");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 for evicted ticket, got {other:?}"),
+    }
+
+    // Alice's newest ticket still connects cleanly.
+    let (mut alice_ws, _) = connect_async(format!(
+        "{}?ticket={}",
+        server.ws_url,
+        alice_tickets.last().unwrap()
+    ))
+    .await
+    .expect("alice's newest ticket must succeed");
+    assert!(matches!(
+        next_ws_frame(&mut alice_ws).await,
+        ServerWsMessage::Connected { .. }
+    ));
+    let _ = alice_ws.close(None).await;
+
+    // Bob's earlier ticket was NOT evicted by alice's ticket churn.
+    let (mut bob_ws, _) = connect_async(format!("{}?ticket={bob_ticket}", server.ws_url))
+        .await
+        .expect("bob's ticket must remain valid after alice mints >16 tickets");
+    match next_ws_frame(&mut bob_ws).await {
+        ServerWsMessage::Connected { user } => assert_eq!(user.id, bob.user.id),
+        other => panic!("expected Connected frame for bob, got {other:?}"),
+    }
+    let _ = bob_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn migrate_purges_pre_v4_custom_db_sessions_and_keeps_audit_in_sync() {
+    use messenger_server::crypto;
+    use messenger_server::models::{Session, User, utc_now_micros};
+
+    let base_db_url = base_database_url();
+    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
+    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect to postgres admin db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated test db");
+    admin_pool.close().await;
+    let _db_guard = DbGuard { admin_url, db_name };
+
+    let tempdir = tempfile::tempdir().expect("tempdir for custom db");
+    let custom_db_path = tempdir.path().join("pre_v4_custom.db");
+
+    let store = open_store(&test_db_url, &custom_db_path).await;
+
+    // Seed pre-v4 unhashed legacy sessions directly in db-engine before migrate().
+    let now = utc_now_micros();
+    store
+        .custom_db()
+        .put_session(Session {
+            token: "legacy-raw-token-no-expiry".into(),
+            user_id: Uuid::new_v4(),
+            created_at: now - time::Duration::days(10),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    store
+        .custom_db()
+        .put_session(Session {
+            token: "legacy-raw-token-with-expiry".into(),
+            user_id: Uuid::new_v4(),
+            created_at: now - time::Duration::days(1),
+            expires_at: Some(now + time::Duration::days(29)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.custom_db().list_sessions().await.unwrap().len(), 2);
+
+    // Running MirroredStore::migrate() applies SQL migration 0004 and purges legacy
+    // sessions from db-engine so both stores stay in sync.
+    store.migrate().await.unwrap();
+
+    assert!(store.custom_db().list_sessions().await.unwrap().is_empty());
+    assert!(store.postgres().list_sessions().await.unwrap().is_empty());
+    let audit_after_migrate = store.run_full_audit().await.unwrap();
+    assert!(
+        audit_after_migrate.in_sync,
+        "audit must be in sync after v4 migration: {:?}",
+        audit_after_migrate.discrepancies
+    );
+
+    // Subsequent migrate()/purge calls are idempotent and keep post-v4 sessions intact.
+    let user = User {
+        id: Uuid::new_v4(),
+        username: "post_v4_user".into(),
+        created_at: utc_now_micros(),
+    };
+    store.create_user(&user).await.unwrap();
+    let post_v4_session = Session {
+        token: crypto::hash_session_token(&crypto::generate_session_token()),
+        user_id: user.id,
+        created_at: utc_now_micros(),
+        expires_at: Some(utc_now_micros() + time::Duration::days(30)),
+    };
+    store.create_session(&post_v4_session).await.unwrap();
+
+    assert_eq!(
+        store
+            .custom_db()
+            .purge_sessions_for_migration_v4()
+            .await
+            .unwrap(),
+        0
+    );
+    store.migrate().await.unwrap();
+
+    assert_eq!(store.custom_db().list_sessions().await.unwrap().len(), 1);
+    assert_eq!(store.postgres().list_sessions().await.unwrap().len(), 1);
+    let audit_after_rerun = store.run_full_audit().await.unwrap();
+    assert!(
+        audit_after_rerun.in_sync,
+        "audit must remain in sync after idempotent re-migration: {:?}",
+        audit_after_rerun.discrepancies
+    );
+
+    store.shutdown().await;
+}
+

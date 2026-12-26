@@ -19,6 +19,7 @@ use messenger_server::storage::mirrored::MirroredStore;
 use messenger_server::storage::postgres::PostgresStore;
 
 const ADMIN_TOKEN: &str = "cli-test-admin-secret-0123456789";
+const TEST_PASSWORD: &str = "cli-test-password-123";
 
 fn base_database_url() -> String {
     std::env::var("TEST_DATABASE_URL")
@@ -152,7 +153,9 @@ impl CliTestServer {
         cmd.arg("--config-dir").arg(self.config_dir.path());
         cmd.env_remove("MESSENGER_SERVER_URL");
         cmd.env_remove("MESSENGER_PROFILE");
+        cmd.env_remove("MESSENGER_CA_CERT");
         cmd.env_remove("ADMIN_TOKEN");
+        cmd.env("MESSENGER_PASSWORD", TEST_PASSWORD);
         cmd
     }
 
@@ -814,4 +817,266 @@ async fn cli_image_transfer_byte_for_byte_send_and_download() {
     let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
     assert_eq!(audit["in_sync"], true);
     assert_eq!(audit["attachments_checked"], 2);
+}
+
+#[tokio::test]
+async fn cli_end_to_end_tls_ca_cert_password_sources_and_encrypted_storage() {
+    use messenger_server::crypto::{DataCipher, load_tls_server_config};
+    use messenger_server::tls;
+
+    // 1. Generate ephemeral CA + localhost/127.0.0.1 leaf certificate with rcgen.
+    let cert_dir = TempDir::new().expect("tempdir for certs");
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+    let server_params = rcgen::CertificateParams::new(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let server_cert = server_params
+        .signed_by(&server_key, &ca_issuer)
+        .unwrap();
+
+    let ca_path = cert_dir.path().join("ca.pem");
+    let cert_path = cert_dir.path().join("server.crt");
+    let key_path = cert_dir.path().join("server.key");
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+    std::fs::write(&cert_path, server_cert.pem()).unwrap();
+    std::fs::write(&key_path, server_key.serialize_pem()).unwrap();
+
+    // 2. Spin up an isolated Postgres + custom DB server with BOTH native TLS and AES-256-GCM at rest.
+    let base = base_database_url();
+    let admin_url = replace_db_name(&base, "postgres");
+    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect to postgres admin database");
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated test database");
+    admin_pool.close().await;
+    let _db_guard = DbGuard {
+        admin_url,
+        db_name: db_name.clone(),
+    };
+
+    let db_url = replace_db_name(&base, &db_name);
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&db_url)
+        .await
+        .expect("connect test postgres");
+    let pg = PostgresStore::new(pool);
+    pg.migrate().await.expect("run migrations");
+
+    let db_tempdir = TempDir::new().expect("tempdir for custom db");
+    let custom = CustomDbStore::open(db_tempdir.path().join("tls_cli.db")).expect("open custom db");
+    let cipher = DataCipher::from_bytes([0x42; 32]);
+    let store = MirroredStore::new(pg, custom, 100).with_cipher(Some(cipher));
+    let state = AppState::with_admin_token(store, Some(ADMIN_TOKEN.to_string()))
+        .with_tls_enabled(true);
+    let app = build_router(state);
+
+    let tls_cfg = load_tls_server_config(&cert_path, &key_path).expect("load TLS config");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("https://{addr}");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let _ = tls::serve_tls(listener, app, tls_cfg, async {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+
+    let config_dir = TempDir::new().expect("cli config dir");
+    let base_cmd = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_messenger"));
+        cmd.arg("--config-dir").arg(config_dir.path());
+        cmd.env_remove("MESSENGER_SERVER_URL");
+        cmd.env_remove("MESSENGER_PROFILE");
+        cmd.env_remove("MESSENGER_PASSWORD");
+        cmd.env_remove("MESSENGER_CA_CERT");
+        cmd.env_remove("ADMIN_TOKEN");
+        cmd
+    };
+
+    // 3. Without --ca-cert, self-signed HTTPS server must be rejected (no silent cert skipping).
+    let untrusted = base_cmd()
+        .args(["--server", &base_url, "health"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!untrusted.status.success(), "untrusted self-signed cert must fail");
+
+    // 4. With --ca-cert, /health succeeds and reports both tls=true and encryption_at_rest=true.
+    let health_out = base_cmd()
+        .args([
+            "--json",
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+            "--server",
+            &base_url,
+            "health",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        health_out.status.success(),
+        "HTTPS health failed: {}",
+        String::from_utf8_lossy(&health_out.stderr)
+    );
+    let health: Value = serde_json::from_slice(&health_out.stdout).unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["tls"], true);
+    assert_eq!(health["encryption_at_rest"], true);
+
+    // 5. Register alice via --password-stdin and bob via --password-file over HTTPS.
+    let mut alice_proc = base_cmd()
+        .args([
+            "--json",
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+            "--server",
+            &base_url,
+            "--profile",
+            "alice",
+            "register",
+            "alice",
+            "--password-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    alice_proc
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"alice-tls-secret-pw\n")
+        .await
+        .unwrap();
+    let alice_out = alice_proc.wait_with_output().await.unwrap();
+    assert!(
+        alice_out.status.success(),
+        "alice register failed: {}",
+        String::from_utf8_lossy(&alice_out.stderr)
+    );
+
+    let bob_pw_file = cert_dir.path().join("bob.pw");
+    std::fs::write(&bob_pw_file, "bob-tls-secret-pw\n").unwrap();
+    let bob_out = base_cmd()
+        .args([
+            "--json",
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+            "--server",
+            &base_url,
+            "--profile",
+            "bob",
+            "register",
+            "bob",
+            "--password-file",
+            bob_pw_file.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        bob_out.status.success(),
+        "bob register failed: {}",
+        String::from_utf8_lossy(&bob_out.stderr)
+    );
+
+    // Wrong password login over HTTPS fails with 401.
+    let bad_login = base_cmd()
+        .env("MESSENGER_PASSWORD", "wrong-password-999")
+        .args([
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+            "--server",
+            &base_url,
+            "--profile",
+            "alice-bad",
+            "login",
+            "alice",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad_login.status.success());
+
+    // 6. Test live WSS (`wss://`) via `messenger watch` while Alice sends a message over HTTPS!
+    let mut watch_child = base_cmd()
+        .env("MESSENGER_CA_CERT", &ca_path)
+        .args(["--json", "--profile", "bob", "watch"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut watch_lines = BufReader::new(watch_child.stdout.take().unwrap()).lines();
+
+    let first_line = tokio::time::timeout(Duration::from_secs(5), watch_lines.next_line())
+        .await
+        .expect("timed out waiting for WSS connected frame")
+        .unwrap()
+        .expect("connected line");
+    let first_json: Value = serde_json::from_str(&first_line).unwrap();
+    assert_eq!(first_json["type"], "connected");
+    assert_eq!(first_json["user"]["username"], "bob");
+
+    let send_out = base_cmd()
+        .env("MESSENGER_CA_CERT", &ca_path)
+        .args(["--json", "--profile", "alice", "send", "@bob", "Hello over HTTPS + WSS!"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        send_out.status.success(),
+        "HTTPS send failed: {}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+
+    let msg_line = tokio::time::timeout(Duration::from_secs(5), watch_lines.next_line())
+        .await
+        .expect("timed out waiting for WSS message frame")
+        .unwrap()
+        .expect("message line");
+    let msg_json: Value = serde_json::from_str(&msg_line).unwrap();
+    assert_eq!(msg_json["type"], "message");
+    assert_eq!(msg_json["message"]["body"], "Hello over HTTPS + WSS!");
+
+    let _ = watch_child.kill().await;
+
+    // 7. Run admin audit over HTTPS to confirm 100% 1-to-1 encrypted parity.
+    let audit_out = base_cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .env("MESSENGER_CA_CERT", &ca_path)
+        .args(["--json", "--server", &base_url, "admin", "audit"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        audit_out.status.success(),
+        "HTTPS audit failed: {}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert_eq!(audit["in_sync"], true);
+    assert_eq!(audit["messages_checked"], 1);
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
 }

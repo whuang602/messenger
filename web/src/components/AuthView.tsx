@@ -3,6 +3,7 @@ import { ApiClientError, MessengerApi, validateBaseUrl } from '../api'
 import type { AuthResponse, HealthResponse } from '../types'
 
 const USERNAME_RE = /^[a-zA-Z0-9_.-]{2,32}$/
+const MIN_PASSWORD_LEN = 8
 
 interface AuthViewProps {
   serverUrl: string
@@ -17,9 +18,12 @@ export function AuthView({
 }: AuthViewProps) {
   const [mode, setMode] = useState<'login' | 'register'>('register')
   const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [usernameError, setUsernameError] = useState<string | null>(null)
+  const [passwordError, setPasswordError] = useState<string | null>(null)
   const [serverError, setServerError] = useState<string | null>(null)
   const usernameRef = useRef<HTMLInputElement | null>(null)
 
@@ -72,6 +76,22 @@ export function AuthView({
       return
     }
     setUsernameError(null)
+
+    if (mode === 'register') {
+      if (password.length < MIN_PASSWORD_LEN || password.trim().length === 0) {
+        setPasswordError(`Password must be at least ${MIN_PASSWORD_LEN} characters.`)
+        setError(null)
+        document.getElementById('auth-password')?.focus()
+        return
+      }
+    } else if (password.length === 0) {
+      setPasswordError('Enter your password to sign in.')
+      setError(null)
+      document.getElementById('auth-password')?.focus()
+      return
+    }
+    setPasswordError(null)
+
     setSubmitting(true)
     setError(null)
     const requestUrl = serverUrl
@@ -79,15 +99,16 @@ export function AuthView({
       const api = new MessengerApi(requestUrl)
       const res =
         mode === 'register'
-          ? await api.register(trimmed)
-          : await api.login(trimmed)
+          ? await api.register(trimmed, password)
+          : await api.login(trimmed, password)
+      setPassword('')
       onAuthenticated(res, requestUrl)
     } catch (err) {
       if (err instanceof ApiClientError) {
         if (err.status === 409 && mode === 'register') {
           setError(`"${trimmed}" is already registered. Try signing in instead.`)
-        } else if (err.status === 404 && mode === 'login') {
-          setError(`No account found for "${trimmed}". Create an account first.`)
+        } else if (err.status === 401 && mode === 'login') {
+          setError('Invalid username or password.')
         } else {
           setError(err.message)
         }
@@ -131,8 +152,11 @@ export function AuthView({
             className={mode === 'register' ? 'active' : ''}
             onClick={() => {
               setMode('register')
+              setPassword('')
+              setShowPassword(false)
               setError(null)
               setUsernameError(null)
+              setPasswordError(null)
             }}
           >
             Create account
@@ -144,8 +168,11 @@ export function AuthView({
             className={mode === 'login' ? 'active' : ''}
             onClick={() => {
               setMode('login')
+              setPassword('')
+              setShowPassword(false)
               setError(null)
               setUsernameError(null)
+              setPasswordError(null)
             }}
           >
             Sign in
@@ -183,6 +210,49 @@ export function AuthView({
             )}
             <span id="auth-username-hint" className="field-hint">
               2–32 ASCII letters, digits, <code>_</code>, <code>-</code>, or <code>.</code>
+            </span>
+          </div>
+
+          <div className="field">
+            <label htmlFor="auth-password">Password</label>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              <input
+                id="auth-password"
+                className="input"
+                style={{ flex: 1 }}
+                type={showPassword ? 'text' : 'password'}
+                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                placeholder={mode === 'register' ? 'At least 8 characters' : 'Enter your password'}
+                value={password}
+                onChange={(e) => {
+                  setPassword(e.target.value)
+                  if (passwordError) setPasswordError(null)
+                }}
+                disabled={submitting}
+                aria-invalid={passwordError ? true : undefined}
+                aria-describedby={
+                  passwordError ? 'auth-password-hint auth-password-error' : 'auth-password-hint'
+                }
+              />
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setShowPassword((prev) => !prev)}
+                disabled={submitting}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+              >
+                {showPassword ? 'Hide' : 'Show'}
+              </button>
+            </div>
+            {passwordError && (
+              <span id="auth-password-error" className="field-error" role="alert">
+                {passwordError}
+              </span>
+            )}
+            <span id="auth-password-hint" className="field-hint">
+              {mode === 'register'
+                ? 'At least 8 characters (stored hashed with Argon2id).'
+                : 'Enter the password for your account.'}
             </span>
           </div>
 

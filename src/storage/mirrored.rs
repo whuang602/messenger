@@ -9,9 +9,10 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::crypto::{DataCipher, decrypt_attachment_bytes_opt, decrypt_message_body_opt};
 use crate::models::{
     Attachment, AttachmentMeta, Conversation, ConversationSummary, Message, ReadCursor, Session,
-    User, sha256_hex, utc_now_micros,
+    User, UserCredentials, sha256_hex, utc_now_micros,
 };
 use crate::storage::custom_db::{CustomDbStore, MirrorWrite, ops};
 use crate::storage::postgres::PostgresStore;
@@ -120,6 +121,7 @@ pub struct MirroredStore {
     postgres: PostgresStore,
     custom_db: CustomDbStore,
     mode: MirrorMode,
+    cipher: Option<DataCipher>,
     telemetry: Telemetry,
     audit_permit: Arc<Semaphore>,
 }
@@ -144,9 +146,20 @@ impl MirroredStore {
             postgres,
             custom_db,
             mode,
+            cipher: None,
             telemetry: Arc::new(Mutex::new(TelemetryState::new(max_discrepancies))),
             audit_permit: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    /// Enables or disables AES-256-GCM encryption at rest for message bodies and attachments.
+    pub fn with_cipher(mut self, cipher: Option<DataCipher>) -> Self {
+        self.cipher = cipher;
+        self
+    }
+
+    pub fn encryption_enabled(&self) -> bool {
+        self.cipher.is_some()
     }
 
     pub fn postgres(&self) -> &PostgresStore {
@@ -162,7 +175,32 @@ impl MirroredStore {
     }
 
     pub async fn migrate(&self) -> StorageResult<()> {
-        self.postgres.migrate().await
+        self.postgres.migrate().await?;
+        let now = utc_now_micros();
+        let pg_deleted = self.postgres.delete_expired_sessions(now).await?;
+        if self.mode.mirrors_writes() {
+            let purged = self.custom_db.purge_sessions_for_migration_v4().await?;
+            if purged > 0 {
+                tracing::info!(
+                    purged,
+                    "purged legacy sessions from custom db for auth v4 migration"
+                );
+            }
+            let custom_deleted = self.custom_db.delete_expired_sessions(now).await?;
+            if pg_deleted > 0 || custom_deleted > 0 {
+                tracing::info!(
+                    postgres_deleted = pg_deleted,
+                    custom_db_deleted = custom_deleted,
+                    "cleaned up expired sessions on startup"
+                );
+            }
+        } else if pg_deleted > 0 {
+            tracing::info!(
+                postgres_deleted = pg_deleted,
+                "cleaned up expired sessions on startup"
+            );
+        }
+        Ok(())
     }
 
     pub async fn ping_postgres(&self) -> StorageResult<()> {
@@ -198,7 +236,7 @@ impl MirroredStore {
         }
 
         let mut tx = self.postgres.begin_repeatable_read_tx().await?;
-        let users = PostgresStore::list_users_in_tx(&mut tx).await?;
+        let users = PostgresStore::list_user_credentials_in_tx(&mut tx).await?;
         let sessions = PostgresStore::list_sessions_in_tx(&mut tx).await?;
         let conversations = PostgresStore::list_all_conversations_in_tx(&mut tx).await?;
         let attachment_ids = PostgresStore::list_all_attachment_ids_in_tx(&mut tx).await?;
@@ -228,8 +266,8 @@ impl MirroredStore {
         self.custom_db.set_backfill_state("in_progress").await?;
         self.custom_db.flush().await?;
 
-        for user in &users {
-            self.custom_db.put_user(user.clone()).await?;
+        for creds in &users {
+            self.custom_db.put_user_credentials(creds.clone()).await?;
         }
         for session in &sessions {
             self.custom_db.put_session(session.clone()).await?;
@@ -333,14 +371,33 @@ impl MirroredStore {
     // ---- Users ----
 
     pub async fn create_user(&self, user: &User) -> StorageResult<()> {
+        self.create_user_with_password(user, None).await
+    }
+
+    pub async fn create_user_with_password(
+        &self,
+        user: &User,
+        password_hash: Option<String>,
+    ) -> StorageResult<()> {
         let this = self.clone();
-        let user = user.clone();
+        let creds = UserCredentials {
+            user: user.clone(),
+            password_hash,
+        };
         detached(async move {
             let t0 = Instant::now();
-            this.postgres.create_user(&user).await?;
+            this.postgres
+                .create_user_with_password(&creds.user, creds.password_hash.as_deref())
+                .await?;
             let pg_elapsed = t0.elapsed();
-            this.mirror_write("create_user", user.id.to_string(), pg_elapsed, MirrorWrite::PutUser(user))
-                .await;
+            let id = creds.user.id.to_string();
+            this.mirror_write(
+                "create_user",
+                id,
+                pg_elapsed,
+                MirrorWrite::PutUserCredentials(creds),
+            )
+            .await;
             Ok(())
         })
         .await
@@ -373,6 +430,28 @@ impl MirroredStore {
         Ok(pg_val)
     }
 
+    pub async fn get_user_credentials_by_username(
+        &self,
+        username: &str,
+    ) -> StorageResult<Option<UserCredentials>> {
+        let t0 = Instant::now();
+        let pg_val = self
+            .postgres
+            .get_user_credentials_by_username(username)
+            .await?;
+        let pg_elapsed = t0.elapsed();
+        let name = username.to_string();
+        self.shadow_read(
+            "get_user_credentials_by_username",
+            || username.to_string(),
+            pg_elapsed,
+            &pg_val,
+            move |e| ops::get_user_credentials_by_username(e, &name),
+        )
+        .await;
+        Ok(pg_val)
+    }
+
     pub async fn list_users(&self) -> StorageResult<Vec<User>> {
         let t0 = Instant::now();
         let pg_val = self.postgres.list_users().await?;
@@ -386,7 +465,10 @@ impl MirroredStore {
 
     pub async fn create_session(&self, session: &Session) -> StorageResult<()> {
         let this = self.clone();
-        let session = session.clone();
+        let mut session = session.clone();
+        if session.expires_at.is_none() {
+            session.expires_at = Some(session.created_at + time::Duration::days(30));
+        }
         detached(async move {
             let t0 = Instant::now();
             this.postgres.create_session(&session).await?;
@@ -503,7 +585,7 @@ impl MirroredStore {
             move |e| ops::list_user_conversation_summaries(e, user_id),
         )
         .await;
-        Ok(pg_val)
+        self.decrypt_summaries(pg_val)
     }
 
     /// Monotonically advances `user_id`'s read cursor in `conversation_id` (clamped to
@@ -566,10 +648,17 @@ impl MirroredStore {
 
     pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<Message> {
         let this = self.clone();
-        let new_msg = new_msg.clone();
+        let mut stored_msg = new_msg.clone();
+        if let Some(ref cipher) = this.cipher {
+            stored_msg.body = cipher
+                .encrypt_message_body(stored_msg.id, stored_msg.conversation_id, &stored_msg.body)
+                .map_err(StorageError::Encryption)?;
+        } else {
+            stored_msg.body = crate::crypto::encode_plaintext_body_for_storage(&stored_msg.body);
+        }
         detached(async move {
             let t0 = Instant::now();
-            let canonical = this.postgres.create_message(&new_msg).await?;
+            let canonical = this.postgres.create_message(&stored_msg).await?;
             let pg_elapsed = t0.elapsed();
             this.mirror_write(
                 "create_message",
@@ -578,7 +667,7 @@ impl MirroredStore {
                 MirrorWrite::PutMessage(canonical.clone()),
             )
             .await;
-            Ok(canonical)
+            this.decrypt_message(canonical)
         })
         .await
     }
@@ -591,7 +680,7 @@ impl MirroredStore {
             ops::get_message(e, id)
         })
         .await;
-        Ok(pg_val)
+        pg_val.map(|m| self.decrypt_message(m)).transpose()
     }
 
     pub async fn list_messages(
@@ -614,7 +703,7 @@ impl MirroredStore {
             move |e| ops::list_messages(e, conversation_id, after_seq, limit),
         )
         .await;
-        Ok(pg_val)
+        self.decrypt_messages(pg_val)
     }
 
     /// Returns up to `limit` of the newest messages with `seq < before_seq`,
@@ -639,7 +728,7 @@ impl MirroredStore {
             move |e| ops::list_messages_before(e, conversation_id, before_seq, limit),
         )
         .await;
-        Ok(pg_val)
+        self.decrypt_messages(pg_val)
     }
 
     pub async fn list_undelivered_messages(&self, recipient_id: Uuid) -> StorageResult<Vec<Message>> {
@@ -654,7 +743,7 @@ impl MirroredStore {
             move |e| ops::list_undelivered_messages(e, recipient_id),
         )
         .await;
-        Ok(pg_val)
+        self.decrypt_messages(pg_val)
     }
 
     /// Marks a message delivered. `newly_delivered` is `true` only for the call that
@@ -689,15 +778,26 @@ impl MirroredStore {
                 )
                 .await;
             }
-            Ok(update)
+            match update {
+                Some(mut u) => {
+                    u.message = this.decrypt_message(u.message)?;
+                    Ok(Some(u))
+                }
+                None => Ok(None),
+            }
         })
         .await
     }
 
     // ---- Attachments ----
 
-    pub async fn create_attachment(&self, att: Attachment) -> StorageResult<AttachmentMeta> {
+    pub async fn create_attachment(&self, mut att: Attachment) -> StorageResult<AttachmentMeta> {
         let this = self.clone();
+        if let Some(ref cipher) = this.cipher {
+            att.data = cipher
+                .encrypt_attachment_bytes(att.meta.id, att.meta.conversation_id, &att.data)
+                .map_err(StorageError::Encryption)?;
+        }
         detached(async move {
             let t0 = Instant::now();
             let meta = this.postgres.create_attachment(&att).await?;
@@ -732,8 +832,8 @@ impl MirroredStore {
     }
 
     /// Reads an attachment from PostgreSQL and shadow-verifies both metadata and
-    /// exact byte-for-byte payload equality against `db-engine`. Raw image bytes
-    /// are always redacted in discrepancy telemetry.
+    /// exact byte-for-byte stored payload equality against `db-engine` before
+    /// decrypting for the caller. Raw bytes are always redacted in discrepancy telemetry.
     pub async fn get_attachment(&self, id: Uuid) -> StorageResult<Option<Attachment>> {
         let t0 = Instant::now();
         let pg_val = self.postgres.get_attachment(id).await?;
@@ -746,7 +846,7 @@ impl MirroredStore {
                 .await
             {
                 (Ok(custom_val), custom_elapsed) => {
-                    let mut guard = self.telemetry.lock().expect("telemetry mutex poisoned");
+                    let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
                     guard.reads_checked += 1;
                     guard.total_pg_read_us += pg_elapsed.as_micros();
                     guard.total_custom_read_us += custom_elapsed.as_micros();
@@ -774,7 +874,7 @@ impl MirroredStore {
                     }
                 }
                 (Err(err), custom_elapsed) => {
-                    let mut guard = self.telemetry.lock().expect("telemetry mutex poisoned");
+                    let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
                     guard.reads_checked += 1;
                     guard.read_errors += 1;
                     guard.total_pg_read_us += pg_elapsed.as_micros();
@@ -798,7 +898,49 @@ impl MirroredStore {
             }
         }
 
-        Ok(pg_val)
+        pg_val.map(|att| self.decrypt_attachment(att)).transpose()
+    }
+
+    fn decrypt_message(&self, mut msg: Message) -> StorageResult<Message> {
+        msg.body = decrypt_message_body_opt(
+            self.cipher.as_ref(),
+            msg.id,
+            msg.conversation_id,
+            &msg.body,
+        )
+        .map_err(StorageError::Encryption)?;
+        Ok(msg)
+    }
+
+    fn decrypt_messages(&self, msgs: Vec<Message>) -> StorageResult<Vec<Message>> {
+        msgs.into_iter().map(|m| self.decrypt_message(m)).collect()
+    }
+
+    fn decrypt_summaries(
+        &self,
+        summaries: Vec<ConversationSummary>,
+    ) -> StorageResult<Vec<ConversationSummary>> {
+        summaries
+            .into_iter()
+            .map(|mut s| {
+                s.last_message = s
+                    .last_message
+                    .map(|m| self.decrypt_message(m))
+                    .transpose()?;
+                Ok(s)
+            })
+            .collect()
+    }
+
+    fn decrypt_attachment(&self, mut att: Attachment) -> StorageResult<Attachment> {
+        att.data = decrypt_attachment_bytes_opt(
+            self.cipher.as_ref(),
+            att.meta.id,
+            att.meta.conversation_id,
+            &att.data,
+        )
+        .map_err(StorageError::Encryption)?;
+        Ok(att)
     }
 
     // ---- Full 1-to-1 Parity Audit ----
@@ -829,16 +971,20 @@ impl MirroredStore {
 
         let mut discrepancies = Vec::new();
 
-        // 1. Users
-        let pg_users = self.postgres.list_users().await?;
-        let custom_users = self.custom_db.list_users().await?;
+        // 1. Users (including Argon2id password_hash; redacted in snapshots)
+        let pg_creds = self.postgres.list_user_credentials().await?;
+        let custom_creds = self.custom_db.list_user_credentials().await?;
         compare_maps(
             "user",
-            pg_users.iter().map(|u| (u.id.to_string(), u)).collect(),
-            custom_users.iter().map(|u| (u.id.to_string(), u)).collect(),
+            pg_creds.iter().map(|u| (u.user.id.to_string(), u)).collect(),
+            custom_creds
+                .iter()
+                .map(|u| (u.user.id.to_string(), u))
+                .collect(),
             |id| id.to_string(),
             &mut discrepancies,
         );
+        let pg_users: Vec<User> = pg_creds.iter().map(|c| c.user.clone()).collect();
 
         // 2. Sessions (compared by full token; tokens are redacted in all output)
         let pg_sessions = self.postgres.list_sessions().await?;
@@ -890,7 +1036,7 @@ impl MirroredStore {
             &mut discrepancies,
         );
 
-        // 6. Attachments (metadata + exact raw byte-for-byte payload comparison)
+        // 6. Attachments (metadata + exact raw stored byte-for-byte comparison + decrypted SHA-256)
         let pg_att_metas = self.postgres.list_all_attachment_metas().await?;
         let custom_att_metas = self.custom_db.list_all_attachment_metas().await?;
         compare_maps(
@@ -908,7 +1054,16 @@ impl MirroredStore {
             let custom_att = self.custom_db.get_attachment(meta.id).await;
             match (pg_att, custom_att) {
                 (Some(pg), Ok(Some(custom))) => {
-                    if pg.data != custom.data || sha256_hex(&pg.data) != pg.meta.sha256 {
+                    let decrypted_hash_matches = match decrypt_attachment_bytes_opt(
+                        self.cipher.as_ref(),
+                        pg.meta.id,
+                        pg.meta.conversation_id,
+                        &pg.data,
+                    ) {
+                        Ok(plain) => sha256_hex(&plain) == pg.meta.sha256,
+                        Err(_) => false,
+                    };
+                    if pg.data != custom.data || !decrypted_hash_matches {
                         discrepancies.push(AuditDiscrepancy {
                             entity_type: "attachment".into(),
                             entity_id: meta.id.to_string(),
@@ -1316,7 +1471,7 @@ fn snapshot<T: Serialize + ?Sized>(value: &T) -> Option<serde_json::Value> {
     Some(bound_snapshot(sanitize_value(value)))
 }
 
-/// Recursively redacts sensitive fields (`token`, `body`) from a JSON value.
+/// Recursively redacts sensitive fields (`token`, `body`, `password_hash`) from a JSON value.
 pub fn sanitize_value(value: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match value {
@@ -1328,6 +1483,8 @@ pub fn sanitize_value(value: serde_json::Value) -> serde_json::Value {
                         ("body", Value::String(body)) => {
                             Value::String(format!("<redacted:{} bytes>", body.len()))
                         }
+                        ("password_hash", Value::Null) => Value::Null,
+                        ("password_hash", _) => Value::String("<redacted>".into()),
                         ("token" | "body", Value::Null) => Value::Null,
                         ("token" | "body", _) => Value::String("<redacted>".into()),
                         (_, other) => sanitize_value(other),

@@ -1,13 +1,16 @@
 pub mod ws;
 
+use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY,
-    CONTENT_TYPE, ETAG, HeaderName, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CONTENT_TYPE, ETAG, HeaderName, REFERRER_POLICY, STRICT_TRANSPORT_SECURITY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
@@ -15,12 +18,16 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use time::OffsetDateTime;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::ServeFile;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use crate::crypto;
 use crate::error::AppError;
 use crate::hub::{ConnId, ConnectionHub};
 use crate::models::{
@@ -38,11 +45,55 @@ const MAX_CLIENT_MSG_ID_LEN: usize = 128;
 const DEFAULT_HISTORY_LIMIT: usize = 50;
 const MAX_HISTORY_LIMIT: usize = 200;
 
-#[derive(Debug, Clone)]
+/// Default session lifetime in days.
+pub const SESSION_TTL_DAYS: i64 = 30;
+/// Maximum concurrent Argon2id registration hashing jobs (isolated from login permits).
+const ARGON2_REGISTER_CONCURRENCY: usize = 4;
+/// Maximum concurrent Argon2id login verification jobs.
+const ARGON2_LOGIN_CONCURRENCY: usize = 8;
+const ARGON2_PERMIT_WAIT: Duration = Duration::from_secs(2);
+/// Failed login throttling: max failures per username within the sliding window.
+const LOGIN_MAX_FAILURES_PER_WINDOW: usize = 10;
+const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const LOGIN_FAILURE_MAP_CAP: usize = 10_000;
+/// Single-use WebSocket ticket lifetime and capacities.
+const WS_TICKET_TTL: Duration = Duration::from_secs(30);
+const WS_TICKET_MAP_CAP: usize = 10_000;
+const MAX_WS_TICKETS_PER_USER: usize = 16;
+/// HTTP request timeouts (mitigates slow-body Slowloris).
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct WsTicketEntry {
+    user: User,
+    token_hash: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub store: MirroredStore,
     pub hub: ConnectionHub,
     pub admin_token: Option<String>,
+    pub tls_enabled: bool,
+    argon2_register_permits: Arc<Semaphore>,
+    argon2_login_permits: Arc<Semaphore>,
+    login_failures: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+    ws_tickets: Arc<Mutex<HashMap<String, WsTicketEntry>>>,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("store", &self.store)
+            .field("hub", &self.hub)
+            .field(
+                "admin_token",
+                &self.admin_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("tls_enabled", &self.tls_enabled)
+            .finish()
+    }
 }
 
 impl AppState {
@@ -57,15 +108,41 @@ impl AppState {
             admin_token: admin_token
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty()),
+            tls_enabled: false,
+            argon2_register_permits: Arc::new(Semaphore::new(ARGON2_REGISTER_CONCURRENCY)),
+            argon2_login_permits: Arc::new(Semaphore::new(ARGON2_LOGIN_CONCURRENCY)),
+            login_failures: Arc::new(Mutex::new(HashMap::new())),
+            ws_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub async fn authenticate_token(&self, token: &str) -> Result<User, AppError> {
+    pub fn with_tls_enabled(mut self, enabled: bool) -> Self {
+        self.tls_enabled = enabled;
+        self
+    }
+
+    /// Validates a raw bearer token against its SHA-256 hash stored in `sessions`,
+    /// failing closed when `expires_at` is missing or elapsed, and returning the
+    /// authenticated [`User`], session token hash, and expiration timestamp.
+    pub async fn authenticate_session(
+        &self,
+        raw_token: &str,
+    ) -> Result<(User, String, OffsetDateTime), AppError> {
+        let token_hash = crypto::hash_session_token(raw_token);
         let session = self
             .store
-            .get_session(token)
+            .get_session(&token_hash)
             .await?
             .ok_or_else(|| AppError::Unauthorized("invalid or expired token".into()))?;
+
+        let Some(expires_at) = session.expires_at else {
+            let _ = self.store.delete_session(&token_hash).await;
+            return Err(AppError::Unauthorized("invalid or expired token".into()));
+        };
+        if expires_at <= utc_now_micros() {
+            let _ = self.store.delete_session(&token_hash).await;
+            return Err(AppError::Unauthorized("invalid or expired token".into()));
+        }
 
         let user = self
             .store
@@ -73,7 +150,191 @@ impl AppState {
             .await?
             .ok_or_else(|| AppError::Unauthorized("session user not found".into()))?;
 
-        Ok(user)
+        Ok((user, token_hash, expires_at))
+    }
+
+    pub async fn authenticate_token(&self, token: &str) -> Result<User, AppError> {
+        self.authenticate_session(token)
+            .await
+            .map(|(user, _, _)| user)
+    }
+
+    /// Issues a short-lived (30s), single-use WebSocket ticket bound to an active session
+    /// so browser clients never place long-lived bearer tokens in WebSocket URL query strings.
+    pub fn issue_ws_ticket(&self, user: User, token_hash: String) -> String {
+        let raw_ticket = crypto::generate_session_token();
+        let ticket_hash = crypto::hash_session_token(&raw_ticket);
+        let now = Instant::now();
+        let user_id = user.id;
+
+        let mut guard = self
+            .ws_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| entry.expires_at > now);
+
+        // Enforce per-user ticket quota so one user cannot evict other users' tickets.
+        loop {
+            let user_ticket_count = guard.values().filter(|e| e.user.id == user_id).count();
+            if user_ticket_count < MAX_WS_TICKETS_PER_USER {
+                break;
+            }
+            let Some(oldest_user_key) = guard
+                .iter()
+                .filter(|(_, e)| e.user.id == user_id)
+                .min_by_key(|(_, e)| e.expires_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest_user_key);
+        }
+
+        if guard.len() >= WS_TICKET_MAP_CAP {
+            // Evict oldest entry if global cap is reached.
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, e)| e.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            ticket_hash,
+            WsTicketEntry {
+                user,
+                token_hash,
+                expires_at: now + WS_TICKET_TTL,
+            },
+        );
+        raw_ticket
+    }
+
+    /// Atomically consumes a single-use WebSocket ticket and re-checks that its backing
+    /// session has not been revoked or expired.
+    pub async fn consume_ws_ticket(
+        &self,
+        raw_ticket: &str,
+    ) -> Result<(User, String, OffsetDateTime), AppError> {
+        let ticket_hash = crypto::hash_session_token(raw_ticket);
+        let now = Instant::now();
+
+        let entry = {
+            let mut guard = self
+                .ws_tickets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, e| e.expires_at > now);
+            guard.remove(&ticket_hash)
+        }
+        .ok_or_else(|| AppError::Unauthorized("invalid or expired websocket ticket".into()))?;
+
+        if entry.expires_at <= now {
+            return Err(AppError::Unauthorized(
+                "invalid or expired websocket ticket".into(),
+            ));
+        }
+
+        // Verify the backing session was not revoked or expired since the ticket was minted.
+        let session = self
+            .store
+            .get_session(&entry.token_hash)
+            .await?
+            .ok_or_else(|| AppError::Unauthorized("invalid or expired token".into()))?;
+        let Some(expires_at) = session.expires_at else {
+            let _ = self.store.delete_session(&entry.token_hash).await;
+            return Err(AppError::Unauthorized("invalid or expired token".into()));
+        };
+        if expires_at <= utc_now_micros() {
+            let _ = self.store.delete_session(&entry.token_hash).await;
+            return Err(AppError::Unauthorized("invalid or expired token".into()));
+        }
+
+        Ok((entry.user, entry.token_hash, expires_at))
+    }
+
+    async fn acquire_argon2_permit(
+        semaphore: &Arc<Semaphore>,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, AppError> {
+        tokio::time::timeout(ARGON2_PERMIT_WAIT, Arc::clone(semaphore).acquire_owned())
+            .await
+            .map_err(|_| {
+                AppError::ServiceUnavailable(
+                    "authentication service is busy; please retry shortly".into(),
+                )
+            })?
+            .map_err(|_| AppError::Internal("argon2 concurrency limiter closed".into()))
+    }
+
+    async fn acquire_argon2_register_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, AppError> {
+        Self::acquire_argon2_permit(&self.argon2_register_permits).await
+    }
+
+    async fn acquire_argon2_login_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, AppError> {
+        Self::acquire_argon2_permit(&self.argon2_login_permits).await
+    }
+
+    fn check_login_rate_limit(&self, username: &str) -> Result<(), AppError> {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(LOGIN_FAILURE_WINDOW).unwrap_or(now);
+        let mut guard = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(timestamps) = guard.get_mut(username) {
+            timestamps.retain(|&t| t > cutoff);
+            if timestamps.len() >= LOGIN_MAX_FAILURES_PER_WINDOW {
+                return Err(AppError::TooManyRequests(
+                    "too many failed login attempts; please wait a minute and try again".into(),
+                ));
+            }
+            if timestamps.is_empty() {
+                guard.remove(username);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_login_failure(&self, username: &str) {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(LOGIN_FAILURE_WINDOW).unwrap_or(now);
+        let mut guard = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= LOGIN_FAILURE_MAP_CAP && !guard.contains_key(username) {
+            guard.retain(|_, ts| {
+                ts.retain(|&t| t > cutoff);
+                !ts.is_empty()
+            });
+            // Never fail open: evict the entry with the oldest most-recent timestamp.
+            while guard.len() >= LOGIN_FAILURE_MAP_CAP {
+                let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, ts)| ts.last().copied().unwrap_or(cutoff))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&oldest_key);
+            }
+        }
+        let entry = guard.entry(username.to_string()).or_default();
+        entry.retain(|&t| t > cutoff);
+        entry.push(now);
+    }
+
+    fn clear_login_failures(&self, username: &str) {
+        let mut guard = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(username);
     }
 
     /// Core 1-1 message pipeline shared by both HTTP `POST /api/v1/messages` and
@@ -372,6 +633,7 @@ pub fn build_router_with_options(
         .route("/api/v1/users/register", post(register_user))
         .route("/api/v1/auth/login", post(login_user))
         .route("/api/v1/auth/logout", post(logout_user))
+        .route("/api/v1/auth/ws-ticket", post(create_ws_ticket))
         .route("/api/v1/users/me", get(get_me))
         .route("/api/v1/users", get(list_users))
         .route("/api/v1/conversations", get(list_conversations))
@@ -410,7 +672,11 @@ pub fn build_router_with_options(
     }
 
     router
-        .layer(middleware::from_fn(add_security_headers))
+        .layer(middleware::from_fn(add_request_timeout))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            add_security_headers,
+        ))
         .layer(cors)
         .layer(trace)
         .with_state(state)
@@ -420,9 +686,30 @@ async fn api_not_found() -> AppError {
     AppError::NotFound("endpoint not found".into())
 }
 
-const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+async fn add_request_timeout(req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path();
+    if path == "/ws" {
+        return next.run(req).await;
+    }
+    let timeout = if path.ends_with("/images") {
+        HTTP_UPLOAD_TIMEOUT
+    } else {
+        HTTP_REQUEST_TIMEOUT
+    };
+    match tokio::time::timeout(timeout, next.run(req)).await {
+        Ok(response) => response,
+        Err(_) => AppError::RequestTimeout("request timed out".into()).into_response(),
+    }
+}
 
-async fn add_security_headers(req: Request<Body>, next: Next) -> Response {
+const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+const TLS_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+
+async fn add_security_headers(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
     let path = req.uri().path();
     let is_api = path == "/api" || path.starts_with("/api/");
     let mut response = next.run(req).await;
@@ -438,11 +725,23 @@ async fn add_security_headers(req: Request<Body>, next: Next) -> Response {
         HeaderValue::from_static("strict-origin"),
     );
     insert_header_if_absent(headers, X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    let csp = if state.tls_enabled {
+        TLS_CSP
+    } else {
+        DEFAULT_CSP
+    };
     insert_header_if_absent(
         headers,
         CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(DEFAULT_CSP),
+        HeaderValue::from_static(csp),
     );
+    if state.tls_enabled {
+        insert_header_if_absent(
+            headers,
+            STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     if is_api {
         insert_header_if_absent(
             headers,
@@ -633,22 +932,25 @@ fn validate_client_msg_id(client_msg_id: Option<&str>) -> Result<(), AppError> {
     Ok(())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max_len {
-        let ab = a.get(i).copied().unwrap_or(0);
-        let bb = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(ab ^ bb);
+fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
+}
+
+fn constant_time_token_eq(expected: &str, provided: &str) -> bool {
+    let expected_digest: [u8; 32] = Sha256::digest(expected.as_bytes()).into();
+    let provided_digest: [u8; 32] = Sha256::digest(provided.as_bytes()).into();
+    constant_time_eq(&expected_digest, &provided_digest)
 }
 
 // ---- Auth Extractors ----
 
 pub struct AuthContext {
     pub user: User,
-    pub token: String,
+    pub token_hash: String,
 }
 
 pub struct AdminAuth;
@@ -675,8 +977,8 @@ impl FromRequestParts<AppState> for AuthContext {
     ) -> Result<Self, Self::Rejection> {
         let token = extract_bearer_token(&parts.headers)
             .ok_or_else(|| AppError::Unauthorized("missing Authorization: Bearer <token>".into()))?;
-        let user = state.authenticate_token(&token).await?;
-        Ok(AuthContext { user, token })
+        let (user, token_hash, _expires_at) = state.authenticate_session(&token).await?;
+        Ok(AuthContext { user, token_hash })
     }
 }
 
@@ -694,7 +996,7 @@ impl FromRequestParts<AppState> for AdminAuth {
         })?;
         let provided = extract_bearer_token(&parts.headers)
             .ok_or_else(|| AppError::Unauthorized("missing Authorization: Bearer <token>".into()))?;
-        if !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+        if !constant_time_token_eq(expected, &provided) {
             return Err(AppError::Unauthorized("invalid admin token".into()));
         }
         Ok(AdminAuth)
@@ -709,6 +1011,8 @@ struct HealthResponse {
     postgres: &'static str,
     custom_db_file_bytes: Option<u64>,
     online_users: usize,
+    tls: bool,
+    encryption_at_rest: bool,
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
@@ -725,19 +1029,50 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRespon
             postgres: if pg_ok { "connected" } else { "unreachable" },
             custom_db_file_bytes: state.store.custom_db().file_size_bytes(),
             online_users: state.hub.online_user_count(),
+            tls: state.tls_enabled,
+            encryption_at_rest: state.store.encryption_enabled(),
         }),
     )
 }
 
-#[derive(Debug, Deserialize)]
-struct AuthRequest {
-    username: String,
+fn deserialize_zeroizing_string<'de, D>(
+    deserializer: D,
+) -> Result<zeroize::Zeroizing<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(zeroize::Zeroizing::new)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Deserialize)]
+struct AuthRequest {
+    username: String,
+    #[serde(deserialize_with = "deserialize_zeroizing_string")]
+    password: zeroize::Zeroizing<String>,
+}
+
+impl std::fmt::Debug for AuthRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRequest")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct AuthResponse {
     pub user: User,
     pub token: String,
+}
+
+impl std::fmt::Debug for AuthResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthResponse")
+            .field("user", &self.user)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 async fn register_user(
@@ -745,19 +1080,40 @@ async fn register_user(
     Json(req): Json<AuthRequest>,
 ) -> Result<(StatusCode, Json<AuthResponse>), AppError> {
     let username = normalize_username(&req.username).map_err(AppError::BadRequest)?;
-    let now = utc_now_micros();
+    crypto::validate_password(&req.password).map_err(AppError::BadRequest)?;
 
+    // Reject duplicate usernames before spending Argon2id CPU/RAM permits.
+    if state.store.get_user_by_username(&username).await?.is_some() {
+        return Err(AppError::Conflict("username already taken".into()));
+    }
+
+    let permit = state.acquire_argon2_register_permit().await?;
+    let password = req.password;
+    let password_hash = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crypto::hash_password(&password)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password hashing task failed: {e}")))?
+    .map_err(AppError::Internal)?;
+
+    let now = utc_now_micros();
     let user = User {
         id: Uuid::new_v4(),
         username,
         created_at: now,
     };
-    state.store.create_user(&user).await?;
+    state
+        .store
+        .create_user_with_password(&user, Some(password_hash))
+        .await?;
 
+    let raw_token = crypto::generate_session_token();
     let session = Session {
-        token: Uuid::new_v4().to_string(),
+        token: crypto::hash_session_token(&raw_token),
         user_id: user.id,
         created_at: now,
+        expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
     };
     state.store.create_session(&session).await?;
 
@@ -765,7 +1121,7 @@ async fn register_user(
         StatusCode::CREATED,
         Json(AuthResponse {
             user,
-            token: session.token,
+            token: raw_token,
         }),
     ))
 }
@@ -775,23 +1131,64 @@ async fn login_user(
     Json(req): Json<AuthRequest>,
 ) -> Result<Json<AuthResponse>, AppError> {
     let username = normalize_username(&req.username).map_err(AppError::BadRequest)?;
+    if req.password.is_empty() {
+        return Err(AppError::BadRequest("password is required".into()));
+    }
+    if req.password.len() > crypto::MAX_PASSWORD_LEN {
+        return Err(AppError::BadRequest(format!(
+            "password must be at most {} bytes",
+            crypto::MAX_PASSWORD_LEN
+        )));
+    }
+    state.check_login_rate_limit(&username)?;
 
-    let user = state
+    let maybe_creds = state
         .store
-        .get_user_by_username(&username)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("user '{username}' not found")))?;
+        .get_user_credentials_by_username(&username)
+        .await?;
+    let permit = state.acquire_argon2_login_permit().await?;
+    let password = req.password;
+    let hash_opt = maybe_creds.as_ref().and_then(|c| c.password_hash.clone());
 
+    let verified = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match hash_opt {
+            Some(hash) => crypto::verify_password(&password, &hash),
+            None => {
+                crypto::dummy_verify_password(&password);
+                false
+            }
+        }
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password verification task failed: {e}")))?;
+
+    if !verified {
+        state.record_login_failure(&username);
+        return Err(AppError::Unauthorized(
+            "invalid username or password".into(),
+        ));
+    }
+
+    state.clear_login_failures(&username);
+
+    let user = maybe_creds
+        .expect("verified login implies user credentials exist")
+        .user;
+
+    let now = utc_now_micros();
+    let raw_token = crypto::generate_session_token();
     let session = Session {
-        token: Uuid::new_v4().to_string(),
+        token: crypto::hash_session_token(&raw_token),
         user_id: user.id,
-        created_at: utc_now_micros(),
+        created_at: now,
+        expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
     };
     state.store.create_session(&session).await?;
 
     Ok(Json(AuthResponse {
         user,
-        token: session.token,
+        token: raw_token,
     }))
 }
 
@@ -799,9 +1196,35 @@ async fn logout_user(
     State(state): State<AppState>,
     auth: AuthContext,
 ) -> Result<StatusCode, AppError> {
-    state.store.delete_session(&auth.token).await?;
-    state.hub.disconnect_session(auth.user.id, &auth.token);
+    state.store.delete_session(&auth.token_hash).await?;
+    state.hub.disconnect_session(auth.user.id, &auth.token_hash);
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WsTicketResponse {
+    pub ticket: String,
+    pub expires_in_seconds: u64,
+}
+
+impl std::fmt::Debug for WsTicketResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsTicketResponse")
+            .field("ticket", &"[REDACTED]")
+            .field("expires_in_seconds", &self.expires_in_seconds)
+            .finish()
+    }
+}
+
+async fn create_ws_ticket(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Json<WsTicketResponse> {
+    let ticket = state.issue_ws_ticket(auth.user, auth.token_hash);
+    Json(WsTicketResponse {
+        ticket,
+        expires_in_seconds: WS_TICKET_TTL.as_secs(),
+    })
 }
 
 async fn get_me(auth: AuthContext) -> Json<User> {
@@ -1115,6 +1538,12 @@ async fn download_attachment(
         .await?
         .ok_or_else(|| AppError::NotFound("attachment not found".into()))?;
 
+    if sha256_hex(&attachment.data) != attachment.meta.sha256 {
+        return Err(AppError::Internal(
+            "attachment integrity check failed".into(),
+        ));
+    }
+
     let ascii_name: String = attachment
         .meta
         .filename
@@ -1137,7 +1566,7 @@ async fn download_attachment(
         .header(CONTENT_DISPOSITION, disposition)
         .header(ETAG, etag)
         .header(HEADER_X_CONTENT_SHA256, &attachment.meta.sha256)
-        .header(CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .header(CACHE_CONTROL, "private, no-store")
         .header(CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox")
         .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from(attachment.data))
@@ -1161,4 +1590,49 @@ async fn run_storage_audit(
 ) -> Result<Json<AuditReport>, AppError> {
     let report = state.store.run_full_audit().await?;
     Ok(Json(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_token_eq_compares_sha256_digests() {
+        assert!(constant_time_token_eq("secret-admin-token", "secret-admin-token"));
+        assert!(!constant_time_token_eq("secret-admin-token", "secret-admin-tokeN"));
+        assert!(!constant_time_token_eq("short", "much-longer-token"));
+        assert!(!constant_time_token_eq("", "non-empty"));
+        assert!(constant_time_token_eq("", ""));
+    }
+
+    #[test]
+    fn auth_and_ticket_debug_impls_redact_secrets() {
+        let user = User {
+            id: Uuid::new_v4(),
+            username: "alice".into(),
+            created_at: utc_now_micros(),
+        };
+        let auth_resp = AuthResponse {
+            user,
+            token: "raw-super-secret-bearer-token".into(),
+        };
+        let auth_dbg = format!("{auth_resp:?}");
+        assert!(!auth_dbg.contains("raw-super-secret-bearer-token"));
+        assert!(auth_dbg.contains("[REDACTED]"));
+
+        let ticket_resp = WsTicketResponse {
+            ticket: "raw-super-secret-ws-ticket".into(),
+            expires_in_seconds: 30,
+        };
+        let ticket_dbg = format!("{ticket_resp:?}");
+        assert!(!ticket_dbg.contains("raw-super-secret-ws-ticket"));
+        assert!(ticket_dbg.contains("[REDACTED]"));
+
+        let query = ws::WsQuery {
+            ticket: Some("raw-query-ticket-secret".into()),
+        };
+        let query_dbg = format!("{query:?}");
+        assert!(!query_dbg.contains("raw-query-ticket-secret"));
+        assert!(query_dbg.contains("[REDACTED]"));
+    }
 }
