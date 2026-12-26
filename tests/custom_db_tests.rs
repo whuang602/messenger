@@ -29,6 +29,7 @@ async fn custom_db_roundtrip_and_persistence() {
         token: Uuid::new_v4().to_string(),
         user_id: alice.id,
         created_at: utc_now_micros(),
+        expires_at: None,
     };
 
     let mut members = vec![alice.id, bob.id];

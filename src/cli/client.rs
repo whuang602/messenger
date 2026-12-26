@@ -13,7 +13,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use crate::crypto::{ensure_rustls_provider, load_ca_certs};
+use crate::crypto::ensure_rustls_provider;
 use crate::models::{Conversation, ConversationSummary, Message, ReadCursor, User};
 use crate::routes::{
     AuthResponse, ConversationsListResponse, MessagesListResponse, UsersListResponse,
@@ -189,11 +189,21 @@ impl ApiClient {
                     ca_path.display()
                 )));
             }
+            // Pin HTTPS exclusively to the custom CA bundle (matching the WSS rustls trust store).
+            builder = builder.tls_built_in_root_certs(false);
             for cert in reqwest_certs {
                 builder = builder.add_root_certificate(cert);
             }
 
-            let der_certs = load_ca_certs(ca_path).map_err(ClientError::Network)?;
+            let der_certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+                rustls_pki_types::pem::PemObject::pem_slice_iter(&pem_bytes)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| {
+                        ClientError::Network(format!(
+                            "failed to parse CA cert '{}': {err}",
+                            ca_path.display()
+                        ))
+                    })?;
             let mut roots = rustls::RootCertStore::empty();
             let (added, _) = roots.add_parsable_certificates(der_certs);
             if added == 0 {

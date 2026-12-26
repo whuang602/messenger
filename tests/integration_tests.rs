@@ -307,9 +307,8 @@ impl TestServer {
     }
 
     async fn connect_ws(&self, token: &str) -> WsStream {
-        let (mut ws, _) = connect_async(format!("{}?token={token}", self.ws_url))
-            .await
-            .expect("ws connect");
+        let req = ws_bearer_request(&self.ws_url, token);
+        let (mut ws, _) = connect_async(req).await.expect("ws connect");
         assert!(
             matches!(
                 next_ws_frame(&mut ws).await,
@@ -319,6 +318,21 @@ impl TestServer {
         );
         ws
     }
+}
+
+fn ws_bearer_request(
+    ws_url: &str,
+    token: &str,
+) -> tokio_tungstenite::tungstenite::http::Request<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = ws_url.into_client_request().expect("valid ws url");
+    req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {token}")
+            .parse()
+            .expect("valid auth header"),
+    );
+    req
 }
 
 async fn open_store(db_url: &str, custom_db_path: &std::path::Path) -> MirroredStore {
@@ -1299,7 +1313,7 @@ async fn logout_disconnects_only_the_revoked_sessions_websockets() {
     ));
 
     // The revoked token can no longer open a socket (HTTP 401 during the handshake).
-    let err = connect_async(format!("{}?token={}", server.ws_url, alice.token))
+    let err = connect_async(ws_bearer_request(&server.ws_url, &alice.token))
         .await
         .expect_err("revoked token must be rejected");
     match err {
@@ -1321,10 +1335,12 @@ async fn websocket_rejects_missing_invalid_and_non_ascii_tokens_with_401() {
 
     for url in [
         server.ws_url.clone(),
-        format!("{}?token=", server.ws_url),
-        format!("{}?token=definitely-not-a-session", server.ws_url),
-        // Non-ASCII UTF-8 (percent-encoded `é`) must not panic token handling.
-        format!("{}?token=aaaaaaa%C3%A9x", server.ws_url),
+        // Long-lived bearer token in query string is no longer accepted.
+        format!("{}?token={}", server.ws_url, alice.token),
+        format!("{}?ticket=", server.ws_url),
+        format!("{}?ticket=definitely-not-a-ticket", server.ws_url),
+        // Non-ASCII UTF-8 (percent-encoded `é`) must not panic ticket handling.
+        format!("{}?ticket=aaaaaaa%C3%A9x", server.ws_url),
     ] {
         let err = connect_async(url.as_str())
             .await
@@ -1786,7 +1802,7 @@ async fn restart_reopens_postgres_and_custom_db_and_audit_stays_in_sync() {
     assert!(history.messages[0].delivered_at.is_some());
     assert!(history.messages[1].delivered_at.is_none());
 
-    let (mut ws, _) = connect_async(format!("ws://{addr}/ws?token={}", relogin.token))
+    let (mut ws, _) = connect_async(ws_bearer_request(&format!("ws://{addr}/ws"), &relogin.token))
         .await
         .unwrap();
     assert!(matches!(
@@ -3262,4 +3278,252 @@ async fn native_tls_serves_https_hsts_and_wss_with_end_to_end_messaging() {
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
     store.shutdown().await;
+}
+
+#[tokio::test]
+async fn websocket_single_use_ticket_and_revocation() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+
+    // Mint a single-use WS ticket.
+    let ticket_resp = server
+        .client
+        .post(server.url("/api/v1/auth/ws-ticket"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ticket_resp.status(), StatusCode::OK);
+    let ticket_body: Value = ticket_resp.json().await.unwrap();
+    let ticket = ticket_body["ticket"].as_str().unwrap().to_string();
+    assert!(ticket_body["expires_in_seconds"].as_u64().unwrap() > 0);
+
+    // First use succeeds.
+    let (mut ws, _) = connect_async(format!("{}?ticket={ticket}", server.ws_url))
+        .await
+        .expect("single-use ticket should connect");
+    assert!(matches!(
+        next_ws_frame(&mut ws).await,
+        ServerWsMessage::Connected { .. }
+    ));
+    let _ = ws.close(None).await;
+
+    // Replaying the same ticket is rejected with 401.
+    let err = connect_async(format!("{}?ticket={ticket}", server.ws_url))
+        .await
+        .expect_err("replayed ticket must fail");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 on ticket replay, got {other:?}"),
+    }
+
+    // Mint a second ticket, log out the backing session, and verify the unused ticket fails.
+    let ticket2: Value = server
+        .client
+        .post(server.url("/api/v1/auth/ws-ticket"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket2_str = ticket2["ticket"].as_str().unwrap();
+
+    let logout = server
+        .client
+        .post(server.url("/api/v1/auth/logout"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+
+    let err = connect_async(format!("{}?ticket={ticket2_str}", server.ws_url))
+        .await
+        .expect_err("ticket for logged-out session must fail");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 after logout, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn plaintext_enc_prefix_message_does_not_poison_conversation() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+
+    let conv = server.direct_conversation(&alice.token, "bob").await;
+    let poison_body = "enc:v1:malformed-not-base64!!!";
+    let escape_body = "raw:v1:user-literal";
+
+    let m1 = server
+        .send_message(
+            &alice.token,
+            json!({ "conversation_id": conv.id, "body": poison_body }),
+        )
+        .await;
+    let m2 = server
+        .send_message(
+            &alice.token,
+            json!({ "conversation_id": conv.id, "body": escape_body }),
+        )
+        .await;
+    assert_eq!(m1.body, poison_body);
+    assert_eq!(m2.body, escape_body);
+
+    // Bob can read history and conversation summaries without errors.
+    let history: MessagesListResponse = server
+        .client
+        .get(server.url(&format!("/api/v1/conversations/{}/messages", conv.id)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bodies: Vec<&str> = history.messages.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(bodies, vec![poison_body, escape_body]);
+
+    let summaries: ConversationsListResponse = server
+        .client
+        .get(server.url("/api/v1/conversations"))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        summaries.conversations[0]
+            .last_message
+            .as_ref()
+            .unwrap()
+            .body,
+        escape_body
+    );
+
+    // Audit stays 100% in sync between Postgres and db-engine.
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn expired_session_is_rejected_with_401() {
+    use messenger_server::crypto;
+    use messenger_server::models::{Session, utc_now_micros};
+
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+
+    // Insert an already-expired session directly into both stores.
+    let raw_expired = crypto::generate_session_token();
+    let expired_session = Session {
+        token: crypto::hash_session_token(&raw_expired),
+        user_id: alice.user.id,
+        created_at: utc_now_micros() - chrono::Duration::days(31),
+        expires_at: Some(utc_now_micros() - chrono::Duration::seconds(5)),
+    };
+    server.store.create_session(&expired_session).await.unwrap();
+
+    let resp = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&raw_expired)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid session still works.
+    let ok = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn login_rate_limits_repeated_failures_with_429() {
+    let server = TestServer::start().await;
+    let _alice = server.register("alice").await;
+    let _bob = server.register("bob").await;
+
+    for i in 0..10 {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/auth/login"))
+            .json(&json!({ "username": "alice", "password": "wrong-password-123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "attempt {i}");
+    }
+
+    // 11th attempt within the window is throttled with 429 Too Many Requests.
+    let throttled = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .json(&json!({ "username": "alice", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Another user is unaffected by alice's rate limit.
+    let bob_login = server.login("bob").await;
+    assert_eq!(bob_login.user.username, "bob");
+}
+
+#[tokio::test]
+async fn attachment_download_sets_private_no_store_cache_control() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let _bob = server.register("bob").await;
+    let conv = server.direct_conversation(&alice.token, "bob").await;
+
+    // Minimal valid 1x1 PNG header + body bytes (sniffed by PNG magic header).
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE,
+    ];
+    let upload = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/images", conv.id)))
+        .bearer_auth(&alice.token)
+        .header("content-type", "image/png")
+        .header("x-filename", "pixel.png")
+        .body(png_bytes.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), StatusCode::CREATED);
+    let meta: Value = upload.json().await.unwrap();
+    let att_id = meta["id"].as_str().unwrap();
+
+    let dl = server
+        .client
+        .get(server.url(&format!("/api/v1/attachments/{att_id}")))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(
+        dl.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
 }

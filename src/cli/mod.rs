@@ -1357,11 +1357,16 @@ fn resolve_ca_cert(global: &GlobalOptions) -> Option<PathBuf> {
     })
 }
 
-fn resolve_password(source: PasswordSource, confirm: bool) -> Result<String, CliFailure> {
+fn resolve_password(
+    source: PasswordSource,
+    confirm: bool,
+) -> Result<zeroize::Zeroizing<String>, CliFailure> {
     match source {
         PasswordSource::Stdin => {
-            let raw = read_bounded_secret(io::stdin(), "stdin", "password")?;
-            Ok(strip_trailing_newline(&raw).to_string())
+            let raw = zeroize::Zeroizing::new(read_bounded_secret(io::stdin(), "stdin", "password")?);
+            Ok(zeroize::Zeroizing::new(
+                strip_trailing_newline(&raw).to_string(),
+            ))
         }
         PasswordSource::File(path) => {
             let meta = std::fs::symlink_metadata(&path).map_err(|err| {
@@ -1382,14 +1387,20 @@ fn resolve_password(source: PasswordSource, confirm: bool) -> Result<String, Cli
                     path.display()
                 ))
             })?;
-            let raw = read_bounded_secret(file, &path.display().to_string(), "password")?;
-            Ok(strip_trailing_newline(&raw).to_string())
+            let raw = zeroize::Zeroizing::new(read_bounded_secret(
+                file,
+                &path.display().to_string(),
+                "password",
+            )?);
+            Ok(zeroize::Zeroizing::new(
+                strip_trailing_newline(&raw).to_string(),
+            ))
         }
         PasswordSource::EnvOrPrompt => {
             if let Ok(env_pw) = std::env::var("MESSENGER_PASSWORD")
                 && !env_pw.is_empty()
             {
-                return Ok(env_pw);
+                return Ok(zeroize::Zeroizing::new(env_pw));
             }
             if !io::stdin().is_terminal() {
                 return Err(CliFailure::error(
@@ -1399,7 +1410,7 @@ fn resolve_password(source: PasswordSource, confirm: bool) -> Result<String, Cli
             let first = prompt_hidden_password("Password: ")?;
             if confirm {
                 let second = prompt_hidden_password("Confirm password: ")?;
-                if first != second {
+                if *first != *second {
                     return Err(CliFailure::error("passwords do not match"));
                 }
             }
@@ -1414,10 +1425,7 @@ fn strip_trailing_newline(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-fn prompt_hidden_password(prompt: &str) -> Result<String, CliFailure> {
-    eprint!("{prompt}");
-    let _ = io::stderr().flush();
-
+fn prompt_hidden_password(prompt: &str) -> Result<zeroize::Zeroizing<String>, CliFailure> {
     #[cfg(unix)]
     struct EchoGuard(bool);
 
@@ -1437,14 +1445,24 @@ fn prompt_hidden_password(prompt: &str) -> Result<String, CliFailure> {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        EchoGuard(disabled)
+        if !disabled {
+            return Err(CliFailure::error(
+                "refusing to prompt for password because terminal echo could not be disabled; use --password-stdin or --password-file <PATH>",
+            ));
+        }
+        EchoGuard(true)
     };
 
-    let mut line = String::new();
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+
+    let mut line = zeroize::Zeroizing::new(String::new());
     let res = io::stdin().read_line(&mut line);
     eprintln!();
     res.map_err(|err| CliFailure::error(format!("failed to read password: {err}")))?;
-    Ok(strip_trailing_newline(&line).to_string())
+    Ok(zeroize::Zeroizing::new(
+        strip_trailing_newline(&line).to_string(),
+    ))
 }
 
 fn resolve_admin_token(source: AdminTokenSource) -> Result<String, CliFailure> {

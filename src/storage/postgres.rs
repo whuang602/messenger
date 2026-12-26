@@ -164,25 +164,31 @@ impl PostgresStore {
     }
 
     pub async fn create_session(&self, session: &Session) -> StorageResult<()> {
-        sqlx::query("INSERT INTO sessions (token, user_id, created_at) VALUES ($1, $2, $3)")
-            .bind(&session.token)
-            .bind(session.user_id)
-            .bind(session.created_at)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&session.token)
+        .bind(session.user_id)
+        .bind(session.created_at)
+        .bind(session.expires_at)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn get_session(&self, token: &str) -> StorageResult<Option<Session>> {
-        let row = sqlx::query("SELECT token, user_id, created_at FROM sessions WHERE token = $1")
-            .bind(token)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT token, user_id, created_at, expires_at FROM sessions WHERE token = $1",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
 
         Ok(row.map(|r| Session {
             token: r.get("token"),
             user_id: r.get("user_id"),
             created_at: r.get("created_at"),
+            expires_at: r.get("expires_at"),
         }))
     }
 
@@ -196,7 +202,7 @@ impl PostgresStore {
 
     pub async fn list_sessions(&self) -> StorageResult<Vec<Session>> {
         let rows = sqlx::query(
-            "SELECT token, user_id, created_at FROM sessions ORDER BY created_at ASC, token ASC",
+            "SELECT token, user_id, created_at, expires_at FROM sessions ORDER BY created_at ASC, token ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -207,6 +213,7 @@ impl PostgresStore {
                 token: r.get("token"),
                 user_id: r.get("user_id"),
                 created_at: r.get("created_at"),
+                expires_at: r.get("expires_at"),
             })
             .collect())
     }
@@ -969,7 +976,7 @@ impl PostgresStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> StorageResult<Vec<Session>> {
         let rows = sqlx::query(
-            "SELECT token, user_id, created_at FROM sessions ORDER BY created_at ASC, token ASC",
+            "SELECT token, user_id, created_at, expires_at FROM sessions ORDER BY created_at ASC, token ASC",
         )
         .fetch_all(&mut **tx)
         .await?;
@@ -980,6 +987,7 @@ impl PostgresStore {
                 token: r.get("token"),
                 user_id: r.get("user_id"),
                 created_at: r.get("created_at"),
+                expires_at: r.get("expires_at"),
             })
             .collect())
     }

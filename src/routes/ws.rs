@@ -23,10 +23,11 @@ const MAX_WS_FRAME_BYTES: usize = 32 * 1024;
 const INBOUND_SEND_QUEUE_CAPACITY: usize = 32;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize)]
 pub struct WsQuery {
-    pub token: Option<String>,
+    pub ticket: Option<String>,
 }
 
 struct UnregisterGuard {
@@ -58,14 +59,19 @@ pub async fn ws_handler(
     Query(query): Query<WsQuery>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
-    let token = query
-        .token
+    let (user, token_hash) = if let Some(raw_token) = extract_bearer_token(&headers) {
+        state.authenticate_session(&raw_token).await?
+    } else if let Some(ticket) = query
+        .ticket
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
-        .or_else(|| extract_bearer_token(&headers))
-        .ok_or_else(|| AppError::Unauthorized("missing auth token".into()))?;
-
-    let (user, token_hash) = state.authenticate_session(&token).await?;
+    {
+        state.consume_ws_ticket(&ticket).await?
+    } else {
+        return Err(AppError::Unauthorized(
+            "missing Authorization: Bearer <token> or single-use ?ticket=".into(),
+        ));
+    };
 
     Ok(ws
         .max_message_size(MAX_WS_MESSAGE_BYTES)
@@ -266,7 +272,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
                         tracing::warn!(user_id = %user_id, conn_id, "websocket heartbeat timeout");
                         break;
                     }
-                    if ws_sender.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(
+                            WS_WRITE_TIMEOUT,
+                            ws_sender.send(WsMessage::Ping(Vec::new().into())),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
                 }
@@ -290,8 +303,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
             }
         }
 
-        let _ = ws_sender.send(WsMessage::Close(None)).await;
-        let _ = ws_sender.close().await;
+        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sender.send(WsMessage::Close(None))).await;
+        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sender.close()).await;
         let _ = writer_shutdown_tx.send(true);
     });
 
@@ -434,10 +447,15 @@ async fn send_frame(
     let json = serde_json::to_string(frame).map_err(|err| {
         tracing::error!(error = %err, "failed to serialize websocket frame");
     })?;
-    sender
-        .send(WsMessage::Text(json.into()))
-        .await
-        .map_err(|err| {
+    match tokio::time::timeout(WS_WRITE_TIMEOUT, sender.send(WsMessage::Text(json.into()))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
             tracing::debug!(error = %err, "failed to write websocket frame");
-        })
+            Err(())
+        }
+        Err(_) => {
+            tracing::debug!("timed out writing websocket frame");
+            Err(())
+        }
+    }
 }

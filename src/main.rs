@@ -105,6 +105,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState::with_admin_token(mirrored.clone(), config.admin_token)
         .with_tls_enabled(tls_enabled);
+    let shutdown_hub = state.hub.clone();
+    crypto::warm_up_dummy_hash();
     let app = build_router_with_options(
         state,
         config.allowed_origins.as_deref(),
@@ -123,7 +125,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
     }
 
-    tracing::info!("shutting down mirrored storage and postgres pool");
+    tracing::info!("closing active websocket connections and shutting down storage");
+    let closed_ws = shutdown_hub.shutdown_all();
+    if closed_ws > 0 {
+        tracing::info!(closed_ws, "signaled active websocket connections to close");
+    }
     mirrored.shutdown().await;
     pool.close().await;
     tracing::info!("shutdown complete");

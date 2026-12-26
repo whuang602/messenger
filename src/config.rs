@@ -8,7 +8,7 @@ use crate::crypto::DataCipher;
 use crate::storage::MirrorMode;
 
 /// Runtime configuration for the messenger server, loaded from environment variables.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Address and port to bind the HTTP/WebSocket server to.
     pub bind_addr: SocketAddr,
@@ -39,6 +39,32 @@ pub struct Config {
     pub tls_cert_path: Option<PathBuf>,
     /// Optional PEM private key path (`TLS_KEY_PATH`) for native HTTPS / WSS.
     pub tls_key_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bind_addr", &self.bind_addr)
+            .field("database_url", &"[REDACTED]")
+            .field("custom_db_path", &self.custom_db_path)
+            .field("max_discrepancy_log", &self.max_discrepancy_log)
+            .field(
+                "admin_token",
+                &self.admin_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allowed_origins", &self.allowed_origins)
+            .field("mirror_mode", &self.mirror_mode)
+            .field("pg_max_connections", &self.pg_max_connections)
+            .field("static_dir", &self.static_dir)
+            .field(
+                "backfill_custom_db_on_start",
+                &self.backfill_custom_db_on_start,
+            )
+            .field("data_cipher", &self.data_cipher)
+            .field("tls_cert_path", &self.tls_cert_path)
+            .field("tls_key_path", &self.tls_key_path)
+            .finish()
+    }
 }
 
 impl Config {

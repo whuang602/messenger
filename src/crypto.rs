@@ -24,10 +24,25 @@ pub const MAX_PASSWORD_LEN: usize = 128;
 
 /// Prefix marking an AES-256-GCM encrypted message body stored in PostgreSQL and `db-engine`.
 pub const ENCRYPTED_BODY_PREFIX: &str = "enc:v1:";
+/// Prefix escaping literal plaintext bodies that start with `enc:v1:` or `raw:v1:` when
+/// encryption at rest is disabled, preventing prefix-injection read errors.
+pub const PLAINTEXT_BODY_ESCAPE_PREFIX: &str = "raw:v1:";
 /// 5-byte magic header marking an AES-256-GCM encrypted attachment payload.
 /// Chosen so it never collides with PNG, JPEG, GIF, or WebP magic headers.
 pub const ENCRYPTED_ATTACHMENT_MAGIC: &[u8; 5] = b"MENC\x01";
 const AES_GCM_NONCE_LEN: usize = 12;
+
+/// Escapes plaintext message bodies before storing them unencrypted so user-supplied text
+/// beginning with `enc:v1:` or `raw:v1:` can never be confused with ciphertext.
+pub fn encode_plaintext_body_for_storage(plaintext: &str) -> String {
+    if plaintext.starts_with(ENCRYPTED_BODY_PREFIX)
+        || plaintext.starts_with(PLAINTEXT_BODY_ESCAPE_PREFIX)
+    {
+        format!("{PLAINTEXT_BODY_ESCAPE_PREFIX}{plaintext}")
+    } else {
+        plaintext.to_string()
+    }
+}
 
 /// Validates user password constraints before hashing.
 pub fn validate_password(password: &str) -> Result<(), String> {
@@ -68,7 +83,8 @@ pub fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|e| format!("password hashing failed: {e}"))
 }
 
-/// Verifies `password` against an Argon2id PHC hash string in constant time.
+/// Verifies `password` against an Argon2id PHC hash string in constant time, rejecting
+/// tampered/non-Argon2id/out-of-bounds PHC parameter sets before invoking the KDF.
 ///
 /// Call this inside `tokio::task::spawn_blocking` from async handlers.
 pub fn verify_password(password: &str, phc_hash: &str) -> bool {
@@ -78,19 +94,44 @@ pub fn verify_password(password: &str, phc_hash: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(phc_hash) else {
         return false;
     };
+    if parsed.algorithm != Algorithm::Argon2id.ident() {
+        return false;
+    }
+    if parsed.version != Some(Version::V0x13 as u32) {
+        return false;
+    }
+    let Ok(params) = Params::try_from(&parsed) else {
+        return false;
+    };
+    if !(8_192..=65_536).contains(&params.m_cost())
+        || !(1..=10).contains(&params.t_cost())
+        || !(1..=4).contains(&params.p_cost())
+    {
+        return false;
+    }
     argon2_instance()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok()
 }
 
+static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+
+fn dummy_hash() -> &'static str {
+    DUMMY_HASH.get_or_init(|| {
+        hash_password("messenger-dummy-timing-shield").expect("hash dummy password")
+    })
+}
+
+/// Pre-computes the dummy Argon2id timing-shield hash at server startup so the very first
+/// unknown-user login has the same latency as subsequent ones.
+pub fn warm_up_dummy_hash() {
+    let _ = dummy_hash();
+}
+
 /// Runs a dummy Argon2id verification so login latency is uniform even when the
 /// requested username does not exist (mitigates timing-based user enumeration).
 pub fn dummy_verify_password(password: &str) {
-    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
-    let dummy = DUMMY_HASH.get_or_init(|| {
-        hash_password("messenger-dummy-timing-shield").expect("hash dummy password")
-    });
-    let _ = verify_password(password, dummy);
+    let _ = verify_password(password, dummy_hash());
 }
 
 /// Generates a 256-bit cryptographically random URL-safe bearer session token.
@@ -107,9 +148,13 @@ pub fn hash_session_token(raw_token: &str) -> String {
 }
 
 /// Symmetric AES-256-GCM cipher for encrypting message bodies and image attachments at rest.
+///
+/// The expanded AES key schedule is held inside an `Arc<Aes256Gcm>` compiled with the
+/// `aes-gcm/zeroize` feature so key material is wiped on drop and not re-expanded on the
+/// stack per call.
 #[derive(Clone)]
 pub struct DataCipher {
-    key: Arc<Zeroizing<[u8; 32]>>,
+    cipher: Arc<Aes256Gcm>,
 }
 
 impl fmt::Debug for DataCipher {
@@ -119,10 +164,12 @@ impl fmt::Debug for DataCipher {
 }
 
 impl DataCipher {
-    /// Constructs a `DataCipher` from a 32-byte key.
+    /// Constructs a `DataCipher` from a 32-byte key (zeroizing the input buffer).
     pub fn from_bytes(key: [u8; 32]) -> Self {
+        let key = Zeroizing::new(key);
+        let cipher = Aes256Gcm::new_from_slice(&key[..]).expect("32-byte AES-256 key");
         Self {
-            key: Arc::new(Zeroizing::new(key)),
+            cipher: Arc::new(cipher),
         }
     }
 
@@ -130,29 +177,29 @@ impl DataCipher {
     pub fn from_encoded(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let mut key = [0u8; 32];
+            let mut key = Zeroizing::new([0u8; 32]);
             for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
                 let s = std::str::from_utf8(chunk).map_err(|_| "invalid UTF-8 in hex key")?;
                 key[idx] = u8::from_str_radix(s, 16)
                     .map_err(|_| "DATA_ENCRYPTION_KEY contains invalid hex")?;
             }
-            return Ok(Self::from_bytes(key));
+            return Ok(Self::from_bytes(*key));
         }
-        let decoded = BASE64_STD
-            .decode(trimmed)
-            .or_else(|_| BASE64_URL.decode(trimmed))
-            .map_err(|_| {
-                "DATA_ENCRYPTION_KEY must be a 32-byte key encoded as 64 hex chars or base64"
-                    .to_string()
-            })?;
-        let key: [u8; 32] = decoded.try_into().map_err(|_| {
-            "DATA_ENCRYPTION_KEY must decode to exactly 32 bytes (256 bits)".to_string()
-        })?;
-        Ok(Self::from_bytes(key))
-    }
-
-    fn cipher(&self) -> Aes256Gcm {
-        Aes256Gcm::new_from_slice(&self.key[..]).expect("32-byte AES-256 key")
+        let decoded = Zeroizing::new(
+            BASE64_STD
+                .decode(trimmed)
+                .or_else(|_| BASE64_URL.decode(trimmed))
+                .map_err(|_| {
+                    "DATA_ENCRYPTION_KEY must be a 32-byte key encoded as 64 hex chars or base64"
+                        .to_string()
+                })?,
+        );
+        if decoded.len() != 32 {
+            return Err("DATA_ENCRYPTION_KEY must decode to exactly 32 bytes (256 bits)".into());
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&decoded);
+        Ok(Self::from_bytes(*key))
     }
 
     /// Encrypts a message body using AES-256-GCM with AAD bound to `(message_id, conversation_id)`.
@@ -166,7 +213,7 @@ impl DataCipher {
         OsRng.fill_bytes(&mut nonce_bytes);
         let aad = format!("msg:v1:{message_id}:{conversation_id}");
         let ciphertext = self
-            .cipher()
+            .cipher
             .encrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -184,13 +231,16 @@ impl DataCipher {
         ))
     }
 
-    /// Decrypts a stored message body. Legacy unencrypted strings without `enc:v1:` pass through.
+    /// Decrypts a stored message body. Escaped `raw:v1:` and legacy unencrypted strings pass through.
     pub fn decrypt_message_body(
         &self,
         message_id: Uuid,
         conversation_id: Uuid,
         stored: &str,
     ) -> Result<String, String> {
+        if let Some(raw) = stored.strip_prefix(PLAINTEXT_BODY_ESCAPE_PREFIX) {
+            return Ok(raw.to_string());
+        }
         let Some(encoded) = stored.strip_prefix(ENCRYPTED_BODY_PREFIX) else {
             return Ok(stored.to_string());
         };
@@ -203,7 +253,7 @@ impl DataCipher {
         let (nonce_bytes, ciphertext) = combined.split_at(AES_GCM_NONCE_LEN);
         let aad = format!("msg:v1:{message_id}:{conversation_id}");
         let plaintext = self
-            .cipher()
+            .cipher
             .decrypt(
                 Nonce::from_slice(nonce_bytes),
                 Payload {
@@ -230,7 +280,7 @@ impl DataCipher {
         OsRng.fill_bytes(&mut nonce_bytes);
         let aad = format!("att:v1:{attachment_id}:{conversation_id}");
         let ciphertext = self
-            .cipher()
+            .cipher
             .encrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -262,7 +312,7 @@ impl DataCipher {
         }
         let (nonce_bytes, ciphertext) = rest.split_at(AES_GCM_NONCE_LEN);
         let aad = format!("att:v1:{attachment_id}:{conversation_id}");
-        self.cipher()
+        self.cipher
             .decrypt(
                 Nonce::from_slice(nonce_bytes),
                 Payload {
@@ -277,14 +327,18 @@ impl DataCipher {
     }
 }
 
-/// Helper that decrypts a message body when a cipher is configured, or errors clearly if
-/// encrypted data is encountered without `DATA_ENCRYPTION_KEY`.
+/// Helper that decrypts a message body when a cipher is configured, unwraps `raw:v1:`
+/// escaped plaintext bodies, or errors clearly if ciphertext is encountered without
+/// `DATA_ENCRYPTION_KEY`.
 pub fn decrypt_message_body_opt(
     cipher: Option<&DataCipher>,
     message_id: Uuid,
     conversation_id: Uuid,
     stored: &str,
 ) -> Result<String, String> {
+    if let Some(raw) = stored.strip_prefix(PLAINTEXT_BODY_ESCAPE_PREFIX) {
+        return Ok(raw.to_string());
+    }
     if let Some(c) = cipher {
         c.decrypt_message_body(message_id, conversation_id, stored)
     } else if stored.starts_with(ENCRYPTED_BODY_PREFIX) {
@@ -452,5 +506,61 @@ mod tests {
         tampered[last] ^= 0x01;
         assert!(cipher.decrypt_attachment_bytes(att_id, conv_id, &tampered).is_err());
         assert!(decrypt_attachment_bytes_opt(None, att_id, conv_id, &enc_att).is_err());
+    }
+
+    #[test]
+    fn plaintext_body_escaping_prevents_enc_prefix_poisoning() {
+        let cipher = DataCipher::from_bytes([0x42; 32]);
+        let msg_id = Uuid::new_v4();
+        let conv_id = Uuid::new_v4();
+
+        for body in [
+            "enc:v1:not-valid-base64!!!",
+            "raw:v1:literal-user-text",
+            "raw:v1:enc:v1:nested",
+            "ordinary message",
+        ] {
+            let stored = encode_plaintext_body_for_storage(body);
+            if body.starts_with(ENCRYPTED_BODY_PREFIX)
+                || body.starts_with(PLAINTEXT_BODY_ESCAPE_PREFIX)
+            {
+                assert!(stored.starts_with(PLAINTEXT_BODY_ESCAPE_PREFIX));
+            } else {
+                assert_eq!(stored, body);
+            }
+            // Readable both without a cipher and after enabling at-rest encryption later.
+            assert_eq!(
+                decrypt_message_body_opt(None, msg_id, conv_id, &stored).unwrap(),
+                body
+            );
+            assert_eq!(
+                decrypt_message_body_opt(Some(&cipher), msg_id, conv_id, &stored).unwrap(),
+                body
+            );
+        }
+    }
+
+    #[test]
+    fn verify_password_rejects_downgraded_or_excessive_phc_parameters() {
+        // Non-Argon2id algorithm rejected
+        assert!(!verify_password(
+            "password123",
+            "$argon2i$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAA"
+        ));
+        // Weak m_cost (< 8192 KiB) rejected
+        assert!(!verify_password(
+            "password123",
+            "$argon2id$v=19$m=8,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAA"
+        ));
+        // Excessive m_cost (> 65536 KiB) rejected before Argon2 allocates memory
+        assert!(!verify_password(
+            "password123",
+            "$argon2id$v=19$m=4000000,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAA"
+        ));
+        // Excessive t_cost rejected
+        assert!(!verify_password(
+            "password123",
+            "$argon2id$v=19$m=19456,t=100,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAA"
+        ));
     }
 }

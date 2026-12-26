@@ -44,10 +44,16 @@ class MockWebSocket {
 const g = globalThis as unknown as { WebSocket?: unknown }
 let realWebSocket: unknown
 
-function makeSocket(opts: { random?: () => number } = {}) {
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+function makeSocket(opts: { random?: () => number; fetchTicket?: () => Promise<string> } = {}) {
   const statuses: SocketStatus[] = []
   const frames: unknown[] = []
   const disconnects: Array<[boolean, number]> = []
+  let ticketCounter = 0
   const sock = new MessengerSocket(
     'http://h:8080',
     'tok',
@@ -56,7 +62,10 @@ function makeSocket(opts: { random?: () => number } = {}) {
       onFrame: (f) => frames.push(f),
       onDisconnect: (manual, attempt) => disconnects.push([manual, attempt]),
     },
-    { random: opts.random ?? (() => 0.5) },
+    {
+      random: opts.random ?? (() => 0.5),
+      fetchTicket: opts.fetchTicket ?? (async () => `tkt-${++ticketCounter}`),
+    },
   )
   return { sock, statuses, frames, disconnects }
 }
@@ -89,21 +98,24 @@ describe('reconnectDelay', () => {
 })
 
 describe('MessengerSocket', () => {
-  it('connects once, ignoring duplicate connect() calls', () => {
+  it('connects once using a single-use ticket, ignoring duplicate connect() calls', async () => {
     const { sock, statuses } = makeSocket()
     sock.connect()
     sock.connect()
+    await flushMicrotasks()
     assert.equal(MockWebSocket.instances.length, 1)
-    assert.equal(MockWebSocket.instances[0].url, 'ws://h:8080/ws?token=tok')
+    assert.equal(MockWebSocket.instances[0].url, 'ws://h:8080/ws?ticket=tkt-1')
     MockWebSocket.instances[0].open()
     sock.connect()
+    await flushMicrotasks()
     assert.equal(MockWebSocket.instances.length, 1)
     assert.deepEqual(statuses, ['connecting', 'connected'])
   })
 
-  it('delivers parsed frames and ignores malformed ones', () => {
+  it('delivers parsed frames and ignores malformed ones', async () => {
     const { sock, frames } = makeSocket()
     sock.connect()
+    await flushMicrotasks()
     const ws = MockWebSocket.instances[0]
     ws.open()
     ws.receive({ type: 'pong' })
@@ -111,10 +123,11 @@ describe('MessengerSocket', () => {
     assert.deepEqual(frames, [{ type: 'pong' }])
   })
 
-  it('returns false from sendMessage when closed or when send throws', () => {
+  it('returns false from sendMessage when closed or when send throws', async () => {
     const { sock } = makeSocket()
     assert.equal(sock.sendMessage({ client_msg_id: 'x', body: 'hi' }), false)
     sock.connect()
+    await flushMicrotasks()
     const ws = MockWebSocket.instances[0]
     ws.open()
     assert.equal(sock.sendMessage({ client_msg_id: 'x', body: 'hi' }), true)
@@ -123,23 +136,29 @@ describe('MessengerSocket', () => {
     assert.equal(sock.sendMessage({ client_msg_id: 'y', body: 'hi' }), false)
   })
 
-  it('reconnects with backoff and reports attempts via onDisconnect', () => {
+  it('reconnects with fresh tickets, backoff, and reports attempts via onDisconnect', async () => {
     const { sock, statuses, disconnects } = makeSocket()
     sock.connect()
+    await flushMicrotasks()
     MockWebSocket.instances[0].open()
     MockWebSocket.instances[0].drop()
     assert.deepEqual(disconnects, [[false, 1]])
     assert.equal(statuses.at(-1), 'reconnecting')
 
     mock.timers.tick(999)
+    await flushMicrotasks()
     assert.equal(MockWebSocket.instances.length, 1)
     mock.timers.tick(1)
+    await flushMicrotasks()
     assert.equal(MockWebSocket.instances.length, 2)
+    assert.equal(MockWebSocket.instances[1].url, 'ws://h:8080/ws?ticket=tkt-2')
 
     MockWebSocket.instances[1].drop()
     assert.deepEqual(disconnects.at(-1), [false, 2])
     mock.timers.tick(2000)
+    await flushMicrotasks()
     assert.equal(MockWebSocket.instances.length, 3)
+    assert.equal(MockWebSocket.instances[2].url, 'ws://h:8080/ws?ticket=tkt-3')
 
     // A successful open resets the attempt counter.
     MockWebSocket.instances[2].open()
@@ -147,7 +166,7 @@ describe('MessengerSocket', () => {
     assert.deepEqual(disconnects.at(-1), [false, 1])
   })
 
-  it('stops reconnecting when onDisconnect closes the socket', () => {
+  it('stops reconnecting when onDisconnect closes the socket', async () => {
     const statuses: SocketStatus[] = []
     const sock: MessengerSocket = new MessengerSocket(
       'http://h',
@@ -159,18 +178,21 @@ describe('MessengerSocket', () => {
           if (!manual) sock.close('session_invalid')
         },
       },
-      { random: () => 0.5 },
+      { random: () => 0.5, fetchTicket: async () => 'tkt-1' },
     )
     sock.connect()
+    await flushMicrotasks()
     MockWebSocket.instances[0].drop()
     mock.timers.tick(60_000)
+    await flushMicrotasks()
     assert.equal(MockWebSocket.instances.length, 1)
     assert.equal(statuses.at(-1), 'disconnected')
   })
 
-  it('close(reason) sends the reason and prevents reconnects', () => {
+  it('close(reason) sends the reason and prevents reconnects', async () => {
     const { sock, disconnects, statuses } = makeSocket()
     sock.connect()
+    await flushMicrotasks()
     const ws = MockWebSocket.instances[0]
     ws.open()
     sock.close('client_logout')
@@ -178,20 +200,23 @@ describe('MessengerSocket', () => {
     assert.deepEqual(disconnects, [[true, 0]])
     assert.equal(statuses.at(-1), 'disconnected')
     mock.timers.tick(60_000)
+    await flushMicrotasks()
     assert.equal(MockWebSocket.instances.length, 1)
   })
 
-  it('defaults the close reason to client_close', () => {
+  it('defaults the close reason to client_close', async () => {
     const { sock } = makeSocket()
     sock.connect()
+    await flushMicrotasks()
     const ws = MockWebSocket.instances[0]
     sock.close()
     assert.deepEqual(ws.closedWith, { code: 1000, reason: 'client_close' })
   })
 
-  it('pings every 25s and drops a silent socket after 60s', () => {
+  it('pings every 25s and drops a silent socket after 60s', async () => {
     const { sock, disconnects } = makeSocket()
     sock.connect()
+    await flushMicrotasks()
     const ws = MockWebSocket.instances[0]
     ws.open()
     mock.timers.tick(25_000)
@@ -203,10 +228,11 @@ describe('MessengerSocket', () => {
     assert.deepEqual(ws.closedWith, { code: 4000, reason: 'activity_timeout' })
     assert.deepEqual(disconnects, [[false, 1]])
     mock.timers.tick(1000)
+    await flushMicrotasks()
     assert.equal(MockWebSocket.instances.length, 2)
   })
 
-  it('survives a throwing WebSocket constructor by scheduling a retry', () => {
+  it('survives a throwing WebSocket constructor by scheduling a retry', async () => {
     g.WebSocket = class {
       constructor() {
         throw new Error('SecurityError')
@@ -214,7 +240,28 @@ describe('MessengerSocket', () => {
     }
     const { sock, disconnects } = makeSocket()
     assert.doesNotThrow(() => sock.connect())
+    await flushMicrotasks()
     assert.deepEqual(disconnects, [[false, 1]])
+    sock.close()
+  })
+
+  it('triggers onDisconnect and reconnect backoff when ticket fetch fails', async () => {
+    let calls = 0
+    const { sock, disconnects } = makeSocket({
+      fetchTicket: async () => {
+        calls += 1
+        if (calls === 1) throw new Error('network error')
+        return 'tkt-recovered'
+      },
+    })
+    sock.connect()
+    await flushMicrotasks()
+    assert.deepEqual(disconnects, [[false, 1]])
+    assert.equal(MockWebSocket.instances.length, 0)
+    mock.timers.tick(1000)
+    await flushMicrotasks()
+    assert.equal(MockWebSocket.instances.length, 1)
+    assert.equal(MockWebSocket.instances[0].url, 'ws://h:8080/ws?ticket=tkt-recovered')
     sock.close()
   })
 })

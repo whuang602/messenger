@@ -15,7 +15,7 @@ name = "messenger"
 path = "src/bin/messenger.rs"
 
 [dependencies]
-aes-gcm = "=0.10.3"
+aes-gcm = { version = "=0.10.3", features = ["zeroize"] }
 argon2 = "=0.5.3"
 axum = { version = "=0.8.9", features = ["ws"] }
 base64 = "=0.22.1"

@@ -346,8 +346,7 @@ fn parse_auth(cmd: &str, args: &[String]) -> Result<(String, PasswordSource), St
     }
     if positional.len() > 1 {
         return Err(format!(
-            "unexpected extra argument '{}' for `{cmd}`",
-            positional[1]
+            "unexpected extra argument for `{cmd}` (pass passwords via interactive prompt, --password-stdin, or --password-file — never as a CLI argument)"
         ));
     }
     Ok((
@@ -749,7 +748,7 @@ Options:
 
 Examples:
   messenger register alice
-  MESSENGER_PASSWORD='...' messenger login alice
+  messenger login alice --password-stdin < ~/.config/messenger/alice.pw
   messenger login alice --password-file ~/.config/messenger/alice.pw
 "
         .to_string(),

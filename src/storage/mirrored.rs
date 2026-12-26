@@ -625,6 +625,8 @@ impl MirroredStore {
             stored_msg.body = cipher
                 .encrypt_message_body(stored_msg.id, stored_msg.conversation_id, &stored_msg.body)
                 .map_err(StorageError::Encryption)?;
+        } else {
+            stored_msg.body = crate::crypto::encode_plaintext_body_for_storage(&stored_msg.body);
         }
         detached(async move {
             let t0 = Instant::now();

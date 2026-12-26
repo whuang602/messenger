@@ -1,4 +1,4 @@
-import { buildWsUrl } from './api.ts'
+import { MessengerApi, buildWsUrl } from './api.ts'
 import type { ServerWsMessage, SocketStatus } from './types.ts'
 
 export interface SocketCallbacks {
@@ -25,6 +25,8 @@ export interface SocketOptions {
   activityTimeoutMs?: number
   /** Random source in [0, 1) for jitter; injectable for tests. */
   random?: () => number
+  /** Fetches a short-lived single-use WS ticket; defaults to POST /api/v1/auth/ws-ticket. */
+  fetchTicket?: (signal?: AbortSignal) => Promise<string>
 }
 
 const WS_CONNECTING = 0
@@ -51,7 +53,6 @@ export function reconnectDelay(
  */
 export class MessengerSocket {
   private readonly baseUrl: string
-  private readonly token: string
   private readonly callbacks: SocketCallbacks
   private readonly opts: Required<SocketOptions>
   private ws: WebSocket | null = null
@@ -60,6 +61,8 @@ export class MessengerSocket {
   private reconnectTimer: Timer | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private activityTimer: Timer | null = null
+  private openSeq = 0
+  private ticketAbort: AbortController | null = null
 
   constructor(
     baseUrl: string,
@@ -68,8 +71,8 @@ export class MessengerSocket {
     options: SocketOptions = {},
   ) {
     this.baseUrl = baseUrl
-    this.token = token
     this.callbacks = callbacks
+    const api = new MessengerApi(baseUrl)
     this.opts = {
       baseDelayMs: options.baseDelayMs ?? 1000,
       maxDelayMs: options.maxDelayMs ?? 15_000,
@@ -77,14 +80,21 @@ export class MessengerSocket {
       pingIntervalMs: options.pingIntervalMs ?? 25_000,
       activityTimeoutMs: options.activityTimeoutMs ?? 60_000,
       random: options.random ?? Math.random,
+      fetchTicket:
+        options.fetchTicket ??
+        (async (signal?: AbortSignal) => {
+          const res = await api.createWsTicket(token, signal)
+          return res.ticket
+        }),
     }
   }
 
   /** Opens the socket. No-op while already open or connecting; skips any pending backoff wait. */
   connect(): void {
     if (
-      this.ws &&
-      (this.ws.readyState === WS_CONNECTING || this.ws.readyState === WS_OPEN)
+      this.ticketAbort !== null ||
+      (this.ws &&
+        (this.ws.readyState === WS_CONNECTING || this.ws.readyState === WS_OPEN))
     ) {
       return
     }
@@ -94,8 +104,11 @@ export class MessengerSocket {
 
   /** Closes permanently (until `connect()`), sending `reason` in the close frame. */
   close(reason = 'client_close'): void {
-    const hadSocket = this.ws !== null || this.reconnectTimer !== null
+    const hadSocket =
+      this.ws !== null || this.reconnectTimer !== null || this.ticketAbort !== null
     this.closedManually = true
+    this.openSeq += 1
+    this.abortTicketFetch()
     this.clearTimers()
     this.detachAndClose(1000, reason)
     this.callbacks.onStatus('disconnected')
@@ -151,11 +164,38 @@ export class MessengerSocket {
 
   private openSocket(): void {
     this.clearTimers()
+    this.abortTicketFetch()
+    const seq = ++this.openSeq
     this.callbacks.onStatus(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting')
 
+    const ctrl = new AbortController()
+    this.ticketAbort = ctrl
+
+    void this.opts
+      .fetchTicket(ctrl.signal)
+      .then(
+        (ticket) => {
+          if (this.ticketAbort === ctrl) {
+            this.ticketAbort = null
+          }
+          if (this.closedManually || seq !== this.openSeq) return
+          this.openWebSocketWithTicket(ticket)
+        },
+        () => {
+          if (this.ticketAbort === ctrl) {
+            this.ticketAbort = null
+          }
+          if (this.closedManually || seq !== this.openSeq) return
+          this.ws = null
+          this.handleUnexpectedClose()
+        },
+      )
+  }
+
+  private openWebSocketWithTicket(ticket: string): void {
     let ws: WebSocket
     try {
-      ws = new WebSocket(buildWsUrl(this.baseUrl, this.token))
+      ws = new WebSocket(buildWsUrl(this.baseUrl, ticket))
     } catch {
       // Invalid URL / mixed-content SecurityError: treat like a failed connection attempt.
       this.ws = null
@@ -203,6 +243,13 @@ export class MessengerSocket {
       if (this.ws !== ws) return
       this.ws = null
       this.handleUnexpectedClose()
+    }
+  }
+
+  private abortTicketFetch(): void {
+    if (this.ticketAbort !== null) {
+      this.ticketAbort.abort()
+      this.ticketAbort = null
     }
   }
 

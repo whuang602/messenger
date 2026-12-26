@@ -35,7 +35,7 @@ export function isAbortError(err: unknown): boolean {
 
 export type BaseUrlValidation = { ok: true; url: string } | { ok: false; error: string }
 
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1'])
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
 
 /**
  * Validates a user-supplied server base URL.
@@ -90,22 +90,22 @@ export function normalizeBaseUrl(raw: string): string {
   return result.ok ? result.url : ''
 }
 
-/** Builds the `/ws` URL for a base URL. Throws when the base URL is invalid. */
-export function buildWsUrl(baseUrl: string, token: string): string {
+/** Builds the `/ws` URL using a single-use ticket. Throws when the base URL is invalid. */
+export function buildWsUrl(baseUrl: string, ticket: string): string {
   const result = validateBaseUrl(baseUrl)
   if (!result.ok) {
     throw new Error(`Invalid server URL: ${result.error}`)
   }
-  const encodedToken = encodeURIComponent(token)
+  const encodedTicket = encodeURIComponent(ticket)
   if (!result.url) {
     if (typeof window === 'undefined' || !window.location) {
       throw new Error('A server URL is required outside a browser context.')
     }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${proto}//${window.location.host}/ws?token=${encodedToken}`
+    return `${proto}//${window.location.host}/ws?ticket=${encodedTicket}`
   }
   const wsBase = result.url.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://')
-  return `${wsBase}/ws?token=${encodedToken}`
+  return `${wsBase}/ws?ticket=${encodedTicket}`
 }
 
 interface RequestOptions {
@@ -221,6 +221,17 @@ export class MessengerApi {
 
   async logout(token: string, signal?: AbortSignal): Promise<void> {
     await this.request<void>('/api/v1/auth/logout', {
+      method: 'POST',
+      token,
+      signal,
+    })
+  }
+
+  async createWsTicket(
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<{ ticket: string; expires_in_seconds: number }> {
+    return this.request<{ ticket: string; expires_in_seconds: number }>('/api/v1/auth/ws-ticket', {
       method: 'POST',
       token,
       signal,

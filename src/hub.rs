@@ -11,11 +11,18 @@ use crate::models::ServerWsMessage;
 pub type ConnId = u64;
 pub const HUB_CHANNEL_CAPACITY: usize = 256;
 
-#[derive(Debug)]
 struct ConnectionEntry {
     session_token: String,
     tx: mpsc::Sender<ServerWsMessage>,
     shutdown: watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for ConnectionEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionEntry")
+            .field("session_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 type UserConnections = HashMap<ConnId, ConnectionEntry>;
@@ -87,6 +94,21 @@ impl ConnectionHub {
     pub fn online_user_count(&self) -> usize {
         let map = self.connections.read().unwrap_or_else(|e| e.into_inner());
         map.len()
+    }
+
+    /// Signals every active WebSocket connection to shut down gracefully.
+    pub fn shutdown_all(&self) -> usize {
+        let all_entries: Vec<ConnectionEntry> = {
+            let mut map = self.connections.write().unwrap_or_else(|e| e.into_inner());
+            map.drain()
+                .flat_map(|(_, conns)| conns.into_values())
+                .collect()
+        };
+        let count = all_entries.len();
+        for entry in all_entries {
+            let _ = entry.shutdown.send(true);
+        }
+        count
     }
 
     /// Disconnects all active connections belonging to `user_id` and `session_token`.
