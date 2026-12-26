@@ -15,11 +15,14 @@ import {
   formatBytes,
   formatDateDivider,
   formatTimeShort,
+  groupNameFor,
   initialsFor,
+  isGroupConversation,
   isSameCalendarDay,
   peerNameFor,
   shouldGroupWithPrevious,
   shouldShowMessageMeta,
+  usernameFor,
   utf8ByteLength,
 } from '../utils'
 
@@ -121,8 +124,10 @@ interface ChatPaneProps {
   loadingHistory: boolean
   loadingOlder: boolean
   historyError: string | null
+  groupInfoOpen: boolean
   onDraftChange: (value: string) => void
   onBackMobile: () => void
+  onOpenGroupInfo: () => void
   onLoadOlder: () => Promise<void>
   onRefresh: () => Promise<void>
   onSendMessage: (body: string) => Promise<void>
@@ -143,8 +148,10 @@ export function ChatPane({
   loadingHistory,
   loadingOlder,
   historyError,
+  groupInfoOpen,
   onDraftChange,
   onBackMobile,
+  onOpenGroupInfo,
   onLoadOlder,
   onRefresh,
   onSendMessage,
@@ -408,23 +415,26 @@ export function ChatPane({
           />
           <h1>Pick a conversation</h1>
           <p>
-            Select a thread on the left or click <strong>+ New</strong> to start a 1-1 message
-            with another registered user.
+            Select a thread on the left, click <strong>+ New</strong> for a 1-1 message, or click{' '}
+            <strong>+ New Group</strong> to start a group chat.
           </p>
         </div>
       </main>
     )
   }
 
-  const peerName = peerNameFor(conversation, me.id, usersById)
-  const peerTone = avatarTone(peerName)
+  const isGroup = isGroupConversation(conversation)
+  const peerName = isGroup ? groupNameFor(conversation) : peerNameFor(conversation, me.id, usersById)
+  const displayTitle = isGroup ? peerName : `@${peerName}`
+  const peerTone = avatarTone(isGroup ? `group:${conversation.id}:${peerName}` : peerName)
+  const memberCount = conversation.members.length
   const totalSeq = Math.max(
     conversation.last_seq,
     messages.reduce((m, x) => Math.max(m, x.seq), 0),
   )
 
   return (
-    <main className="chat-stage" aria-label={`Chat with ${peerName}`}>
+    <main className="chat-stage" aria-label={isGroup ? `Group chat ${peerName}` : `Chat with ${peerName}`}>
       <header className="chat-header">
         <div className="chat-header-left">
           <button
@@ -440,47 +450,108 @@ export function ChatPane({
           </button>
 
           <div
-            className="avatar avatar-md"
+            className={`avatar avatar-md ${isGroup ? 'avatar-group' : ''}`}
             style={{ background: peerTone.bg, color: peerTone.fg }}
             aria-hidden="true"
           >
             {initialsFor(peerName)}
+            {isGroup && (
+              <span className="avatar-group-pip">
+                <svg
+                  width="9"
+                  height="9"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                  <circle cx="9" cy="7" r="4" />
+                  <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                </svg>
+              </span>
+            )}
           </div>
           <div style={{ minWidth: 0 }}>
-            <h1 className="chat-peer-title">@{peerName}</h1>
-            <div className="chat-peer-meta">
-              Direct message
-              {totalSeq > 0 ? ` · ${totalSeq} ${totalSeq === 1 ? 'message' : 'messages'}` : ''}
-            </div>
+            <h1 className="chat-peer-title">{displayTitle}</h1>
+            {isGroup ? (
+              <button
+                id="chat-group-subtitle-btn"
+                type="button"
+                className="chat-peer-meta chat-peer-meta-btn"
+                onClick={onOpenGroupInfo}
+              >
+                {memberCount} {memberCount === 1 ? 'member' : 'members'}
+                {totalSeq > 0 ? ` · ${totalSeq} ${totalSeq === 1 ? 'message' : 'messages'}` : ''}
+              </button>
+            ) : (
+              <div className="chat-peer-meta">
+                Direct message
+                {totalSeq > 0 ? ` · ${totalSeq} ${totalSeq === 1 ? 'message' : 'messages'}` : ''}
+              </div>
+            )}
           </div>
         </div>
 
-        <button
-          id="refresh-messages-btn"
-          type="button"
-          className="btn btn-ghost chat-refresh-btn"
-          title="Reload latest messages from the server"
-          aria-label={loadingHistory ? 'Refreshing messages' : 'Refresh messages'}
-          disabled={loadingHistory}
-          onClick={() => void onRefresh()}
-        >
-          <svg
-            className={loadingHistory ? 'spin' : undefined}
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
+        <div className="chat-header-actions">
+          {isGroup && (
+            <button
+              id="open-group-info-btn"
+              type="button"
+              className="btn btn-ghost chat-info-btn"
+              aria-label="Open group info"
+              aria-expanded={groupInfoOpen}
+              onClick={onOpenGroupInfo}
+            >
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                <circle cx="9" cy="7" r="4" />
+                <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+              </svg>
+              <span>Info</span>
+            </button>
+          )}
+          <button
+            id="refresh-messages-btn"
+            type="button"
+            className="btn btn-ghost chat-refresh-btn"
+            title="Reload latest messages from the server"
+            aria-label={loadingHistory ? 'Refreshing messages' : 'Refresh messages'}
+            disabled={loadingHistory}
+            onClick={() => void onRefresh()}
           >
-            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-            <path d="M21 3v6h-6" />
-          </svg>
-          <span>{loadingHistory ? 'Refreshing…' : 'Refresh'}</span>
-        </button>
+            <svg
+              className={loadingHistory ? 'spin' : undefined}
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <path d="M21 3v6h-6" />
+            </svg>
+            <span>{loadingHistory ? 'Refreshing…' : 'Refresh'}</span>
+          </button>
+        </div>
       </header>
 
       <div className="messages-region">
@@ -493,7 +564,7 @@ export function ChatPane({
           ref={scrollRef}
           onScroll={handleScroll}
           role="region"
-          aria-label={`Messages with @${peerName}`}
+          aria-label={isGroup ? `Messages in ${peerName}` : `Messages with @${peerName}`}
           tabIndex={0}
         >
           {hasMore && (
@@ -540,7 +611,7 @@ export function ChatPane({
             historyError ? null : (
               <div className="chat-empty-state">
                 <p>
-                  No messages yet. Say hello to <strong>@{peerName}</strong> to start the
+                  No messages yet. Say hello to <strong>{displayTitle}</strong> to start the
                   conversation.
                 </p>
               </div>
@@ -564,6 +635,9 @@ export function ChatPane({
               const showMeta = shouldShowMessageMeta(msg, next)
               const groupGap = !showDateDivider && prev !== null && !groupedPrev
               const failed = msg.local_status === 'failed'
+              const senderName = usernameFor(msg.sender_id, usersById)
+              const showSenderHeader = isGroup && !outgoing && !groupedPrev
+              const senderTone = showSenderHeader ? avatarTone(senderName) : null
 
               const clusterClass =
                 groupedPrev && groupedNext
@@ -582,14 +656,14 @@ export function ChatPane({
                   receiptClass += ' failed'
                 } else if (msg.local_status === 'sending') {
                   receipt = 'Sending…'
-                } else if (msg.delivered_at) {
+                } else if (!isGroup && msg.delivered_at) {
                   receipt = (
                     <>
                       <span aria-hidden="true">✓✓ </span>Delivered
                     </>
                   )
                   receiptClass += ' delivered'
-                } else {
+                } else if (!isGroup) {
                   receipt = (
                     <>
                       <span aria-hidden="true">✓ </span>Sent
@@ -621,12 +695,23 @@ export function ChatPane({
                       .filter(Boolean)
                       .join(' ')}
                   >
+                    {showSenderHeader && senderTone && (
+                      <div className="msg-sender-header" aria-hidden="true">
+                        <span
+                          className="avatar avatar-xs"
+                          style={{ background: senderTone.bg, color: senderTone.fg }}
+                        >
+                          {initialsFor(senderName)}
+                        </span>
+                        <span className="msg-sender-name">@{senderName}</span>
+                      </div>
+                    )}
                     <div
                       className={`msg-bubble${msg.attachment ? ' has-attachment' : ''}`}
                       title={bubbleTitle}
                     >
                       <span className="sr-only">
-                        {outgoing ? 'You: ' : `@${peerName}: `}
+                        {outgoing ? 'You: ' : `@${senderName}: `}
                       </span>
                       {msg.attachment && (
                         <AttachmentImage
@@ -643,7 +728,7 @@ export function ChatPane({
                       <div className="msg-meta">
                         <time dateTime={msg.created_at}>{timeLabel}</time>
                         {msg.seq > 0 && <span className="mono">#{msg.seq}</span>}
-                        {outgoing && <span className={receiptClass}>{receipt}</span>}
+                        {outgoing && receipt && <span className={receiptClass}>{receipt}</span>}
                         {outgoing && failed && (
                           <span className="msg-actions">
                             <button
@@ -760,12 +845,12 @@ export function ChatPane({
             rows={1}
             placeholder={
               pendingAttachment
-                ? `Add a caption for @${peerName} (optional)…`
-                : `Message @${peerName}…`
+                ? `Add a caption for ${displayTitle} (optional)…`
+                : `Message ${displayTitle}…`
             }
             value={draft}
             enterKeyHint="send"
-            aria-label={`Message @${peerName}`}
+            aria-label={`Message ${displayTitle}`}
             aria-invalid={overLimit ? true : undefined}
             onChange={(e) => {
               onDraftChange(e.target.value)

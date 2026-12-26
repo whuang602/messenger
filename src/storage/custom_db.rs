@@ -110,6 +110,10 @@ pub enum MirrorWrite {
     PutSession(Session),
     DeleteSession(String),
     PutConversation(Conversation),
+    RemoveConversationMember {
+        conversation: Conversation,
+        removed_user_id: Uuid,
+    },
     PutMessage(Message),
     MarkDelivered {
         message_id: Uuid,
@@ -127,6 +131,10 @@ impl MirrorWrite {
             MirrorWrite::PutSession(session) => ops::put_session(engine, &session),
             MirrorWrite::DeleteSession(token) => ops::delete_session(engine, &token),
             MirrorWrite::PutConversation(conv) => ops::put_conversation(engine, conv),
+            MirrorWrite::RemoveConversationMember {
+                conversation,
+                removed_user_id,
+            } => ops::remove_conversation_member(engine, conversation, removed_user_id),
             MirrorWrite::PutMessage(msg) => ops::put_message(engine, msg),
             MirrorWrite::MarkDelivered {
                 message_id,
@@ -162,6 +170,21 @@ impl PendingWrite {
     /// Whether the write was enqueued immediately at submission time.
     pub fn is_enqueued(&self) -> bool {
         matches!(self.state, PendingState::Enqueued(_))
+    }
+
+    /// Ensures the write is placed into the worker's FIFO channel without
+    /// waiting for the worker to apply it to disk. Returns immediately when the
+    /// channel had capacity at submission time; otherwise awaits queue space so
+    /// callers holding a per-conversation ordering lock preserve strict FIFO order.
+    pub async fn ensure_enqueued(&mut self) {
+        if matches!(self.state, PendingState::Waiting { .. }) {
+            let prev = std::mem::replace(&mut self.state, PendingState::Failed(worker_gone()));
+            if let PendingState::Waiting { tx, cmd, rx } = prev
+                && tx.send(cmd).await.is_ok()
+            {
+                self.state = PendingState::Enqueued(rx);
+            }
+        }
     }
 
     /// Waits for the write to be applied, returning its result and the time it
@@ -385,6 +408,20 @@ impl CustomDbStore {
     /// Stores a conversation, never regressing an already-stored `last_seq`.
     pub async fn put_conversation(&self, conv: Conversation) -> StorageResult<()> {
         self.write(MirrorWrite::PutConversation(conv)).await
+    }
+
+    /// Updates a conversation after removing a member and cleans up their secondary
+    /// indexes (`user_convs`, `read_cursor`, and `conv_unread_seqs`).
+    pub async fn remove_conversation_member(
+        &self,
+        conversation: Conversation,
+        removed_user_id: Uuid,
+    ) -> StorageResult<()> {
+        self.write(MirrorWrite::RemoveConversationMember {
+            conversation,
+            removed_user_id,
+        })
+        .await
     }
 
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
@@ -838,6 +875,33 @@ pub(crate) mod ops {
         index_conversation(engine, &conv)
     }
 
+    pub(crate) fn remove_conversation_member(
+        engine: &mut Engine,
+        mut conv: Conversation,
+        removed_user_id: Uuid,
+    ) -> StorageResult<()> {
+        conv.members.sort();
+        if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
+            conv.last_seq = existing.last_seq.max(conv.last_seq);
+        }
+        put_json(engine, &conv_key(conv.id), &conv)?;
+        index_conversation(engine, &conv)?;
+        remove_item(engine, &user_convs_key(removed_user_id), &conv.id)?;
+        let rc_key = read_cursor_key(conv.id, removed_user_id);
+        if get_bytes(engine, &rc_key)?.is_some() {
+            engine
+                .delete(rc_key.as_bytes())
+                .map_err(|e| StorageError::CustomDb(e.to_string()))?;
+        }
+        let unread_key = conv_unread_seqs_key(conv.id, removed_user_id);
+        if get_bytes(engine, &unread_key)?.is_some() {
+            engine
+                .delete(unread_key.as_bytes())
+                .map_err(|e| StorageError::CustomDb(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn index_conversation(engine: &mut Engine, conv: &Conversation) -> StorageResult<()> {
         if let Some(ref direct_key) = conv.direct_key {
             let key = conv_direct_key(direct_key);
@@ -850,7 +914,20 @@ pub(crate) mod ops {
             append_unique(engine, &user_convs_key(member_id), conv.id)?;
             let unread_key = conv_unread_seqs_key(conv.id, member_id);
             if get_bytes(engine, &unread_key)?.is_none() {
-                put_json(engine, &unread_key, &Vec::<i64>::new())?;
+                let last_read_seq =
+                    get_json::<ReadCursor>(engine, &read_cursor_key(conv.id, member_id))?
+                        .map(|c| c.last_read_seq)
+                        .unwrap_or(0);
+                let mut unread_seqs = Vec::new();
+                let start_seq = last_read_seq.max(0).saturating_add(1);
+                for seq in start_seq..=conv.last_seq {
+                    if let Some(msg) = message_at_seq(engine, conv.id, seq)?
+                        && msg.sender_id != member_id
+                    {
+                        unread_seqs.push(seq);
+                    }
+                }
+                put_json(engine, &unread_key, &unread_seqs)?;
             }
         }
         Ok(())
@@ -1095,6 +1172,13 @@ pub(crate) mod ops {
         engine: &mut Engine,
         mut cursor: ReadCursor,
     ) -> StorageResult<()> {
+        let Some(conv) = get_json::<Conversation>(engine, &conv_key(cursor.conversation_id))?
+        else {
+            return Ok(());
+        };
+        if !conv.has_member(cursor.user_id) {
+            return Ok(());
+        }
         let key = read_cursor_key(cursor.conversation_id, cursor.user_id);
         let unchanged = if let Some(existing) = get_json::<ReadCursor>(engine, &key)? {
             cursor.last_read_seq = existing.last_read_seq.max(cursor.last_read_seq);
