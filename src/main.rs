@@ -62,13 +62,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             && (summary.users > 0
                 || summary.sessions > 0
                 || summary.conversations > 0
-                || summary.messages > 0)
+                || summary.messages > 0
+                || summary.read_cursors > 0)
         {
             tracing::info!(
                 users = summary.users,
                 sessions = summary.sessions,
                 conversations = summary.conversations,
                 messages = summary.messages,
+                read_cursors = summary.read_cursors,
                 "backfilled empty custom db from postgres"
             );
         }

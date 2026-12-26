@@ -163,11 +163,25 @@ impl ConnectionHub {
     ///
     /// Returns the number of live connections that accepted the message.
     pub fn send_to_user(&self, user_id: Uuid, msg: ServerWsMessage) -> usize {
+        self.send_to_user_except(user_id, None, msg)
+    }
+
+    /// Sends a message to all active connections for `user_id` except `exclude_conn_id`.
+    ///
+    /// Used to fan out a user's own sent messages to their other open devices/tabs
+    /// without duplicating the `MessageAck` already delivered to the originating socket.
+    pub fn send_to_user_except(
+        &self,
+        user_id: Uuid,
+        exclude_conn_id: Option<ConnId>,
+        msg: ServerWsMessage,
+    ) -> usize {
         let senders: Vec<(ConnId, mpsc::Sender<ServerWsMessage>)> = {
             let map = self.connections.read().unwrap_or_else(|e| e.into_inner());
             match map.get(&user_id) {
                 Some(conns) => conns
                     .iter()
+                    .filter(|&(&id, _)| Some(id) != exclude_conn_id)
                     .map(|(&id, entry)| (id, entry.tx.clone()))
                     .collect(),
                 None => return 0,

@@ -109,6 +109,15 @@ pub struct DeliveryUpdate {
     pub newly_delivered: bool,
 }
 
+/// Result of advancing a member's conversation read cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadCursorUpdate {
+    /// Authoritative read cursor after clamping to `conversation.last_seq` and taking the max.
+    pub cursor: crate::models::ReadCursor,
+    /// `true` only when `last_read_seq` strictly increased.
+    pub advanced: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscrepancyKind {

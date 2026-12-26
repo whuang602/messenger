@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::models::{Conversation, Message, Session, User};
+use crate::models::{Conversation, ConversationSummary, Message, ReadCursor, Session, User};
 use crate::storage::{StorageError, StorageResult};
 
 const USERS_INDEX_KEY: &str = "users:index";
@@ -109,6 +109,7 @@ pub enum MirrorWrite {
         message_id: Uuid,
         delivered_at: DateTime<Utc>,
     },
+    PutReadCursor(ReadCursor),
 }
 
 impl MirrorWrite {
@@ -123,6 +124,7 @@ impl MirrorWrite {
                 message_id,
                 delivered_at,
             } => ops::mark_message_delivered(engine, message_id, delivered_at).map(|_| ()),
+            MirrorWrite::PutReadCursor(cursor) => ops::put_read_cursor(engine, cursor),
         }
     }
 }
@@ -416,6 +418,31 @@ impl CustomDbStore {
             .map(Some)
     }
 
+    pub async fn put_read_cursor(&self, cursor: ReadCursor) -> StorageResult<()> {
+        self.write(MirrorWrite::PutReadCursor(cursor)).await
+    }
+
+    pub async fn get_read_cursor(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> StorageResult<Option<ReadCursor>> {
+        self.exec(move |engine| ops::get_read_cursor(engine, conversation_id, user_id))
+            .await
+    }
+
+    pub async fn list_all_read_cursors(&self) -> StorageResult<Vec<ReadCursor>> {
+        self.exec(ops::list_all_read_cursors).await
+    }
+
+    pub async fn list_user_conversation_summaries(
+        &self,
+        user_id: Uuid,
+    ) -> StorageResult<Vec<ConversationSummary>> {
+        self.exec(move |engine| ops::list_user_conversation_summaries(engine, user_id))
+            .await
+    }
+
     // ---- Secondary-index audit helpers (used by `MirroredStore::run_full_audit`) ----
 
     /// Resolves each username through the raw `user_by_name:{username}` index,
@@ -674,6 +701,10 @@ pub(crate) mod ops {
         append_unique(engine, CONVS_INDEX_KEY, conv.id)?;
         for &member_id in &conv.members {
             append_unique(engine, &user_convs_key(member_id), conv.id)?;
+            let unread_key = conv_unread_seqs_key(conv.id, member_id);
+            if get_bytes(engine, &unread_key)?.is_none() {
+                put_json(engine, &unread_key, &Vec::<i64>::new())?;
+            }
         }
         Ok(())
     }
@@ -728,11 +759,50 @@ pub(crate) mod ops {
             msg.id.to_string().as_bytes(),
         )?;
 
-        if let Some(mut conv) = get_json::<Conversation>(engine, &conv_key(msg.conversation_id))?
-            && msg.seq > conv.last_seq
+        let conv = get_json::<Conversation>(engine, &conv_key(msg.conversation_id))?;
+        if let Some(mut conv_val) = conv.clone()
+            && msg.seq > conv_val.last_seq
         {
-            conv.last_seq = msg.seq;
-            put_json(engine, &conv_key(conv.id), &conv)?;
+            conv_val.last_seq = msg.seq;
+            put_json(engine, &conv_key(conv_val.id), &conv_val)?;
+        }
+
+        // Maintain O(1) latest-message summary pointer for this conversation.
+        let latest_key = conv_latest_msg_key(msg.conversation_id);
+        let should_update_latest = match get_json::<Message>(engine, &latest_key)? {
+            Some(cur) => msg.seq > cur.seq || (msg.seq == cur.seq && cur != msg),
+            None => true,
+        };
+        if should_update_latest {
+            put_json(engine, &latest_key, &msg)?;
+        }
+
+        // Maintain O(1) per-member unread sequence list for non-sender members.
+        let recipients: Vec<Uuid> = match conv {
+            Some(c) => c
+                .members
+                .into_iter()
+                .filter(|&member_id| member_id != msg.sender_id)
+                .collect(),
+            None => msg
+                .recipient_id
+                .into_iter()
+                .filter(|&r| r != msg.sender_id)
+                .collect(),
+        };
+        for member_id in recipients {
+            let last_read_seq =
+                get_json::<ReadCursor>(engine, &read_cursor_key(msg.conversation_id, member_id))?
+                    .map(|c| c.last_read_seq)
+                    .unwrap_or(0);
+            if msg.seq > last_read_seq {
+                let unread_key = conv_unread_seqs_key(msg.conversation_id, member_id);
+                let mut seqs: Vec<i64> = get_json(engine, &unread_key)?.unwrap_or_default();
+                if let Err(pos) = seqs.binary_search(&msg.seq) {
+                    seqs.insert(pos, msg.seq);
+                    put_json(engine, &unread_key, &seqs)?;
+                }
+            }
         }
 
         if let Some(recipient_id) = msg.recipient_id
@@ -860,11 +930,151 @@ pub(crate) mod ops {
         if msg.delivered_at.is_none() {
             msg.delivered_at = Some(delivered_at);
             put_json(engine, &msg_key(msg.id), &msg)?;
+            let latest_key = conv_latest_msg_key(msg.conversation_id);
+            if let Some(latest) = get_json::<Message>(engine, &latest_key)?
+                && latest.id == msg.id
+                && latest.delivered_at != msg.delivered_at
+            {
+                put_json(engine, &latest_key, &msg)?;
+            }
         }
         if let Some(recipient_id) = msg.recipient_id {
             remove_item(engine, &user_undelivered_key(recipient_id), &msg.id)?;
         }
         Ok(msg)
+    }
+
+    pub(crate) fn put_read_cursor(
+        engine: &mut Engine,
+        mut cursor: ReadCursor,
+    ) -> StorageResult<()> {
+        let key = read_cursor_key(cursor.conversation_id, cursor.user_id);
+        let unchanged = if let Some(existing) = get_json::<ReadCursor>(engine, &key)? {
+            cursor.last_read_seq = existing.last_read_seq.max(cursor.last_read_seq);
+            existing == cursor
+        } else {
+            false
+        };
+        if !unchanged {
+            put_json(engine, &key, &cursor)?;
+        }
+
+        // Prune newly read sequence numbers from the per-member unread index.
+        let unread_key = conv_unread_seqs_key(cursor.conversation_id, cursor.user_id);
+        if let Some(mut seqs) = get_json::<Vec<i64>>(engine, &unread_key)? {
+            let before = seqs.len();
+            seqs.retain(|&s| s > cursor.last_read_seq);
+            if seqs.len() != before {
+                put_json(engine, &unread_key, &seqs)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_read_cursor(
+        engine: &mut Engine,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> StorageResult<Option<ReadCursor>> {
+        let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+            return Ok(None);
+        };
+        if !conv.has_member(user_id) {
+            return Ok(None);
+        }
+        let last_read_seq = get_json::<ReadCursor>(engine, &read_cursor_key(conversation_id, user_id))?
+            .map(|c| c.last_read_seq)
+            .unwrap_or(0);
+        Ok(Some(ReadCursor {
+            conversation_id,
+            user_id,
+            last_read_seq,
+        }))
+    }
+
+    pub(crate) fn list_all_read_cursors(engine: &mut Engine) -> StorageResult<Vec<ReadCursor>> {
+        let convs = list_all_conversations(engine)?;
+        let mut cursors = Vec::new();
+        for conv in convs {
+            for member_id in conv.members {
+                let last_read_seq =
+                    get_json::<ReadCursor>(engine, &read_cursor_key(conv.id, member_id))?
+                        .map(|c| c.last_read_seq)
+                        .unwrap_or(0);
+                cursors.push(ReadCursor {
+                    conversation_id: conv.id,
+                    user_id: member_id,
+                    last_read_seq,
+                });
+            }
+        }
+        cursors.sort_by(|a, b| {
+            a.conversation_id
+                .cmp(&b.conversation_id)
+                .then(a.user_id.cmp(&b.user_id))
+        });
+        Ok(cursors)
+    }
+
+    pub(crate) fn list_user_conversation_summaries(
+        engine: &mut Engine,
+        user_id: Uuid,
+    ) -> StorageResult<Vec<ConversationSummary>> {
+        let convs = list_user_conversations(engine, user_id)?;
+        let mut summaries = Vec::with_capacity(convs.len());
+        for conv in convs {
+            let last_read_seq =
+                get_json::<ReadCursor>(engine, &read_cursor_key(conv.id, user_id))?
+                    .map(|c| c.last_read_seq)
+                    .unwrap_or(0);
+
+            let last_message = match get_json::<Message>(engine, &conv_latest_msg_key(conv.id))? {
+                Some(msg) => Some(msg),
+                None if conv.last_seq > 0 => message_at_seq(engine, conv.id, conv.last_seq)?,
+                None => None,
+            };
+
+            let unread_count = match get_json::<Vec<i64>>(
+                engine,
+                &conv_unread_seqs_key(conv.id, user_id),
+            )? {
+                Some(seqs) => seqs.iter().filter(|&&s| s > last_read_seq).count() as i64,
+                None => {
+                    // Backwards-compatibility fallback for pre-index DB files.
+                    let mut count = 0i64;
+                    let start_seq = last_read_seq.max(0).saturating_add(1);
+                    for seq in start_seq..=conv.last_seq {
+                        if let Some(msg) = message_at_seq(engine, conv.id, seq)?
+                            && msg.sender_id != user_id
+                        {
+                            count += 1;
+                        }
+                    }
+                    count
+                }
+            };
+
+            summaries.push(ConversationSummary {
+                conversation: conv,
+                last_read_seq,
+                unread_count,
+                last_message,
+            });
+        }
+        summaries.sort_by(|a, b| {
+            let a_ts = a
+                .last_message
+                .as_ref()
+                .map(|m| m.created_at)
+                .unwrap_or(a.conversation.created_at);
+            let b_ts = b
+                .last_message
+                .as_ref()
+                .map(|m| m.created_at)
+                .unwrap_or(b.conversation.created_at);
+            b_ts.cmp(&a_ts).then(a.conversation.id.cmp(&b.conversation.id))
+        });
+        Ok(summaries)
     }
 }
 
@@ -900,8 +1110,20 @@ fn conv_msg_key(conv_id: Uuid, seq: i64) -> String {
     format!("conv_msg:{conv_id}:{seq}")
 }
 
+fn conv_latest_msg_key(conv_id: Uuid) -> String {
+    format!("conv_latest_msg:{conv_id}")
+}
+
+fn conv_unread_seqs_key(conv_id: Uuid, user_id: Uuid) -> String {
+    format!("conv_unread_seqs:{conv_id}:{user_id}")
+}
+
 fn user_undelivered_key(user_id: Uuid) -> String {
     format!("user_undelivered:{user_id}")
+}
+
+fn read_cursor_key(conv_id: Uuid, user_id: Uuid) -> String {
+    format!("read_cursor:{conv_id}:{user_id}")
 }
 
 fn set_bytes(engine: &mut Engine, key: &str, value: &[u8]) -> StorageResult<()> {

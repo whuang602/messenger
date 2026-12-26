@@ -9,12 +9,14 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::models::{Conversation, Message, Session, User, utc_now_micros};
+use crate::models::{
+    Conversation, ConversationSummary, Message, ReadCursor, Session, User, utc_now_micros,
+};
 use crate::storage::custom_db::{CustomDbStore, MirrorWrite, ops};
 use crate::storage::postgres::PostgresStore;
 use crate::storage::{
     AuditDiscrepancy, AuditReport, DeliveryUpdate, DiscrepancyEvent, DiscrepancyKind, MirrorMode,
-    NewMessage, StorageError, StorageResult, ValidationStats,
+    NewMessage, ReadCursorUpdate, StorageError, StorageResult, ValidationStats,
 };
 
 /// Maximum serialized size of a single value snapshot kept in telemetry or audit
@@ -94,6 +96,7 @@ pub struct BackfillSummary {
     pub sessions: usize,
     pub conversations: usize,
     pub messages: usize,
+    pub read_cursors: usize,
 }
 
 impl BackfillSummary {
@@ -104,6 +107,7 @@ impl BackfillSummary {
             sessions: 0,
             conversations: 0,
             messages: 0,
+            read_cursors: 0,
         }
     }
 }
@@ -194,6 +198,7 @@ impl MirroredStore {
         let users = PostgresStore::list_users_in_tx(&mut tx).await?;
         let sessions = PostgresStore::list_sessions_in_tx(&mut tx).await?;
         let conversations = PostgresStore::list_all_conversations_in_tx(&mut tx).await?;
+        let read_cursors = PostgresStore::list_all_read_cursors_in_tx(&mut tx).await?;
         let first_msg_batch =
             PostgresStore::list_messages_batch_in_tx(&mut tx, None, MESSAGE_BATCH_SIZE).await?;
 
@@ -201,6 +206,7 @@ impl MirroredStore {
             && sessions.is_empty()
             && conversations.is_empty()
             && first_msg_batch.is_empty()
+            && read_cursors.is_empty()
         {
             tx.commit().await?;
             return Ok(BackfillSummary {
@@ -209,6 +215,7 @@ impl MirroredStore {
                 sessions: 0,
                 conversations: 0,
                 messages: 0,
+                read_cursors: 0,
             });
         }
 
@@ -245,6 +252,12 @@ impl MirroredStore {
             .await?;
         }
 
+        // Apply read cursors after messages so per-member unread sequence indexes
+        // in db-engine are pruned to match PostgreSQL.
+        for cursor in &read_cursors {
+            self.custom_db.put_read_cursor(cursor.clone()).await?;
+        }
+
         tx.commit().await?;
         self.custom_db.flush().await?;
         self.custom_db.set_backfill_state("complete").await?;
@@ -256,6 +269,7 @@ impl MirroredStore {
             sessions: sessions.len(),
             conversations: conversations.len(),
             messages: messages_count,
+            read_cursors: read_cursors.len(),
         })
     }
 
@@ -456,6 +470,83 @@ impl MirroredStore {
         Ok(pg_val)
     }
 
+    pub async fn list_user_conversation_summaries(
+        &self,
+        user_id: Uuid,
+    ) -> StorageResult<Vec<ConversationSummary>> {
+        let t0 = Instant::now();
+        let pg_val = self
+            .postgres
+            .list_user_conversation_summaries(user_id)
+            .await?;
+        let pg_elapsed = t0.elapsed();
+        self.shadow_read(
+            "list_user_conversation_summaries",
+            || user_id.to_string(),
+            pg_elapsed,
+            &pg_val,
+            move |e| ops::list_user_conversation_summaries(e, user_id),
+        )
+        .await;
+        Ok(pg_val)
+    }
+
+    /// Monotonically advances `user_id`'s read cursor in `conversation_id` (clamped to
+    /// `conversation.last_seq`). Only strictly advancing updates are mirrored into `db-engine`.
+    pub async fn mark_conversation_read(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+        seq: i64,
+    ) -> StorageResult<Option<ReadCursorUpdate>> {
+        let this = self.clone();
+        detached(async move {
+            let t0 = Instant::now();
+            let update = this
+                .postgres
+                .mark_conversation_read(conversation_id, user_id, seq)
+                .await?;
+            let pg_elapsed = t0.elapsed();
+
+            if let Some(ref update) = update
+                && update.advanced
+            {
+                let cursor = update.cursor.clone();
+                this.mirror_write(
+                    "mark_conversation_read",
+                    format!("{conversation_id}:{user_id}"),
+                    pg_elapsed,
+                    MirrorWrite::PutReadCursor(cursor),
+                )
+                .await;
+            }
+            Ok(update)
+        })
+        .await
+    }
+
+    pub async fn get_read_cursor(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> StorageResult<Option<ReadCursor>> {
+        let t0 = Instant::now();
+        let pg_val = self
+            .postgres
+            .get_read_cursor(conversation_id, user_id)
+            .await?;
+        let pg_elapsed = t0.elapsed();
+        self.shadow_read(
+            "get_read_cursor",
+            || format!("{conversation_id}:{user_id}"),
+            pg_elapsed,
+            &pg_val,
+            move |e| ops::get_read_cursor(e, conversation_id, user_id),
+        )
+        .await;
+        Ok(pg_val)
+    }
+
     // ---- Messages ----
 
     pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<Message> {
@@ -591,7 +682,7 @@ impl MirroredStore {
     // ---- Full 1-to-1 Parity Audit ----
 
     /// Performs an exhaustive 1-to-1 comparison of every user, session,
-    /// conversation, and message — plus the custom DB secondary indexes
+    /// conversation, message, and read cursor — plus the custom DB secondary indexes
     /// (`user_by_name`, `user_convs`, `user_undelivered`) — between PostgreSQL and
     /// `db-engine`.
     ///
@@ -660,7 +751,24 @@ impl MirroredStore {
             &mut discrepancies,
         );
 
-        // 5. Secondary indexes
+        // 5. Read cursors
+        let pg_cursors = self.postgres.list_all_read_cursors().await?;
+        let custom_cursors = self.custom_db.list_all_read_cursors().await?;
+        compare_maps(
+            "read_cursor",
+            pg_cursors
+                .iter()
+                .map(|c| (format!("{}:{}", c.conversation_id, c.user_id), c))
+                .collect(),
+            custom_cursors
+                .iter()
+                .map(|c| (format!("{}:{}", c.conversation_id, c.user_id), c))
+                .collect(),
+            |id| id.to_string(),
+            &mut discrepancies,
+        );
+
+        // 6. Secondary indexes
         self.audit_secondary_indexes(&pg_users, &pg_convs, &pg_msgs, &mut discrepancies)
             .await?;
 
@@ -1103,6 +1211,44 @@ mod tests {
         assert_eq!(s[1]["body"], format!("<redacted:{} bytes>", "hello 🌍".len()));
         assert_eq!(s[1]["nested"]["body"], "<redacted:1 bytes>");
         assert_eq!(s[1]["seq"], 1);
+    }
+
+    #[test]
+    fn sanitize_redacts_conversation_summary_last_message_body() {
+        use crate::models::{ConversationKind, ConversationSummary};
+
+        let conv_id = Uuid::new_v4();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let secret_body = "TOP-SECRET-SUMMARY-PREVIEW-42";
+        let summary = ConversationSummary {
+            conversation: Conversation {
+                id: conv_id,
+                kind: ConversationKind::Direct,
+                direct_key: Some(format!("{alice}:{bob}")),
+                members: vec![alice, bob],
+                last_seq: 1,
+                created_at: utc_now_micros(),
+            },
+            last_read_seq: 0,
+            unread_count: 1,
+            last_message: Some(Message {
+                id: Uuid::new_v4(),
+                conversation_id: conv_id,
+                seq: 1,
+                sender_id: alice,
+                recipient_id: Some(bob),
+                content_type: "text/plain".into(),
+                body: secret_body.into(),
+                created_at: utc_now_micros(),
+                delivered_at: None,
+            }),
+        };
+
+        let snap = snapshot(&vec![summary]).unwrap();
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized.contains(secret_body));
+        assert!(serialized.contains(&format!("<redacted:{} bytes>", secret_body.len())));
     }
 
     #[test]

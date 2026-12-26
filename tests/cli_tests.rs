@@ -600,3 +600,99 @@ async fn cli_security_hardening_admin_isolation_and_terminal_sanitization() {
         .await;
     assert_eq!(json_hist["messages"][0]["body"], evil_body);
 }
+
+#[tokio::test]
+async fn cli_cross_surface_read_sync_and_own_message_echo() {
+    let srv = CliTestServer::start().await;
+
+    srv.run_ok(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice",
+        "register",
+        "alice",
+    ])
+    .await;
+    srv.run_ok(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "bob",
+        "register",
+        "bob",
+    ])
+    .await;
+
+    // Alice opens a live `watch --json` stream (simulating a second open surface).
+    let mut alice_watch = srv
+        .cmd()
+        .args(["--json", "--profile", "alice", "watch"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn alice watch");
+    let mut alice_lines = BufReader::new(alice_watch.stdout.take().unwrap()).lines();
+
+    let first = tokio::time::timeout(Duration::from_secs(5), alice_lines.next_line())
+        .await
+        .expect("timeout waiting for alice connected")
+        .unwrap()
+        .unwrap();
+    let conn_frame: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(conn_frame["type"], "connected");
+
+    // Alice sends a message from a separate CLI process -> her watch surface sees it live!
+    srv.run_ok(&[
+        "--profile",
+        "alice",
+        "send",
+        "@bob",
+        "Synced across surfaces!",
+    ])
+    .await;
+
+    let echo_line = tokio::time::timeout(Duration::from_secs(5), alice_lines.next_line())
+        .await
+        .expect("timeout waiting for own-message echo")
+        .unwrap()
+        .unwrap();
+    let echo_frame: Value = serde_json::from_str(&echo_line).unwrap();
+    assert_eq!(echo_frame["type"], "message");
+    assert_eq!(echo_frame["message"]["body"], "Synced across surfaces!");
+
+    let _ = alice_watch.kill().await;
+    let _ = alice_watch.wait().await;
+
+    // Bob's `chats --json` shows unread_count == 1 and last_message snippet.
+    let bob_chats = srv.run_json(&["--profile", "bob", "chats"]).await;
+    assert_eq!(bob_chats["conversations"][0]["unread_count"], 1);
+    assert_eq!(bob_chats["conversations"][0]["last_read_seq"], 0);
+    assert_eq!(
+        bob_chats["conversations"][0]["last_message"]["body"],
+        "Synced across surfaces!"
+    );
+
+    // Bob marks the conversation read via `messenger read @alice`.
+    let read_cursor = srv.run_json(&["--profile", "bob", "read", "@alice"]).await;
+    assert_eq!(read_cursor["last_read_seq"], 1);
+
+    let bob_chats_after = srv.run_json(&["--profile", "bob", "chats"]).await;
+    assert_eq!(bob_chats_after["conversations"][0]["unread_count"], 0);
+    assert_eq!(bob_chats_after["conversations"][0]["last_read_seq"], 1);
+
+    let audit_out = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--json", "--server", &srv.base_url, "admin", "audit"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        audit_out.status.success(),
+        "admin audit failed: {}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert_eq!(audit["in_sync"], true);
+}

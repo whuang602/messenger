@@ -125,12 +125,20 @@ function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
   return next
 }
 
-function bumpLastSeq(list: Conversation[], convId: string, seq: number): Conversation[] {
+function applyLatestMessage(list: Conversation[], msg: Message): Conversation[] {
   let changed = false
   const next = list.map((c) => {
-    if (c.id !== convId || c.last_seq >= seq) return c
+    if (c.id !== msg.conversation_id) return c
+    const nextSeq = Math.max(c.last_seq, msg.seq)
+    const shouldReplaceLast =
+      !c.last_message || msg.seq >= c.last_message.seq
+    if (nextSeq === c.last_seq && !shouldReplaceLast) return c
     changed = true
-    return { ...c, last_seq: seq }
+    return {
+      ...c,
+      last_seq: nextSeq,
+      last_message: shouldReplaceLast ? msg : c.last_message,
+    }
   })
   return changed ? next : list
 }
@@ -192,6 +200,8 @@ export function App() {
   /** Recently seen incoming WS message ids, for unread de-duplication before state commits. */
   const seenMessageIdsRef = useRef<Set<string>>(new Set())
   const newConvRefreshRequestedRef = useRef<Set<string>>(new Set())
+  /** Highest read-cursor seq already sent to or confirmed by the server per conversation. */
+  const lastSentReadSeqRef = useRef<Map<string, number>>(new Map())
   const probeInFlightRef = useRef(false)
   const lastResyncAtRef = useRef(0)
   /** Per-conversation sync ticket so only the newest overlapping sync clears the loading flag. */
@@ -261,6 +271,7 @@ export function App() {
     seenMessageIdsRef.current.clear()
     newConvRefreshRequestedRef.current.clear()
     historySyncTicketRef.current.clear()
+    lastSentReadSeqRef.current.clear()
     hasConnectedOnceRef.current = false
     selectedConvRef.current = null
     mobileChatOpenRef.current = false
@@ -508,6 +519,51 @@ export function App() {
   // Data loading
   // ---------------------------------------------------------------------------
 
+  const markRead = useCallback(
+    (convId: string, seq: number) => {
+      if (seq <= 0) return
+      const alreadySent = lastSentReadSeqRef.current.get(convId) ?? 0
+      if (seq <= alreadySent) return
+      const current = sessionRef.current
+      if (!current) return
+
+      lastSentReadSeqRef.current.set(convId, seq)
+      if (socketRef.current?.sendMarkRead(convId, seq)) return
+
+      const epoch = sessionEpochRef.current
+      void api
+        .markConversationRead(current.token, convId, seq, sessionAbortRef.current.signal)
+        .catch((err: unknown) => {
+          if (handleAuthError(err, epoch)) return
+          // Allow a later attempt to retry if the network dropped.
+          if (lastSentReadSeqRef.current.get(convId) === seq) {
+            lastSentReadSeqRef.current.set(convId, alreadySent)
+          }
+        })
+    },
+    [api, handleAuthError],
+  )
+
+  const isConversationVisible = useCallback((convId: string): boolean => {
+    return (
+      selectedConvRef.current === convId &&
+      (!isMobileLayout() || mobileChatOpenRef.current) &&
+      document.visibilityState === 'visible' &&
+      !parityOpenRef.current
+    )
+  }, [])
+
+  const markVisibleConversationRead = useCallback(() => {
+    const convId = selectedConvRef.current
+    if (!convId || !isConversationVisible(convId)) return
+    const conv = conversationsRef.current.find((c) => c.id === convId)
+    const loadedBounds = persistedSeqBounds(messagesByConvRef.current[convId] ?? [])
+    const maxKnownSeq = Math.max(conv?.last_seq ?? 0, loadedBounds?.newest ?? 0)
+    if (maxKnownSeq > 0) {
+      markRead(convId, maxKnownSeq)
+    }
+  }, [isConversationVisible, markRead])
+
   const refreshDirectoryAndConversations = useCallback(
     async (token: string, signal?: AbortSignal): Promise<boolean> => {
       const epoch = sessionEpochRef.current
@@ -523,13 +579,30 @@ export function App() {
         setUsers(allUsers)
         conversationsRef.current = convs
         setConversations(convs)
+
+        const nextUnread: Record<string, number> = {}
+        for (const c of convs) {
+          const serverRead = c.last_read_seq ?? 0
+          const prevSent = lastSentReadSeqRef.current.get(c.id) ?? 0
+          if (serverRead > prevSent) {
+            lastSentReadSeqRef.current.set(c.id, serverRead)
+          }
+          if (isConversationVisible(c.id)) {
+            if (c.last_seq > serverRead) {
+              markRead(c.id, c.last_seq)
+            }
+          } else if ((c.unread_count ?? 0) > 0) {
+            nextUnread[c.id] = c.unread_count ?? 0
+          }
+        }
+        setUnreadByConv(nextUnread)
         return true
       } catch (err) {
         handleAuthError(err, epoch)
         return false
       }
     },
-    [api, handleAuthError],
+    [api, handleAuthError, isConversationVisible, markRead],
   )
 
   /** Replaces the persisted part of a conversation with its newest page (keeps optimistic rows). */
@@ -551,8 +624,12 @@ export function App() {
         setHistoryFloorByConv((prev) => omitKey(prev, convId))
       }
       recordBackwardPage(convId, res.messages, res.has_more, Number.MAX_SAFE_INTEGER)
+      const pageBounds = persistedSeqBounds(res.messages)
+      if (pageBounds && isConversationVisible(convId)) {
+        markRead(convId, pageBounds.newest)
+      }
     },
-    [api, applyPendingDelivered, recordBackwardPage],
+    [api, applyPendingDelivered, isConversationVisible, markRead, recordBackwardPage],
   )
 
   /**
@@ -612,6 +689,10 @@ export function App() {
             await loadLatestPage(convId, token, epoch, sig, true)
           } else {
             mergeIntoConversation(convId, collected)
+            const newest = Math.max(bounds.newest, persistedSeqBounds(collected)?.newest ?? 0)
+            if (newest > 0 && isConversationVisible(convId)) {
+              markRead(convId, newest)
+            }
           }
         }
         if (epoch !== sessionEpochRef.current || sig.aborted) return
@@ -628,7 +709,16 @@ export function App() {
         }
       }
     },
-    [api, handleAuthError, loadLatestPage, mergeIntoConversation, setHistoryError, setLoadingHistory],
+    [
+      api,
+      handleAuthError,
+      isConversationVisible,
+      loadLatestPage,
+      markRead,
+      mergeIntoConversation,
+      setHistoryError,
+      setLoadingHistory,
+    ],
   )
 
   /** Reconnect / foreground catch-up: directory, conversation list and the open conversation. */
@@ -696,29 +786,26 @@ export function App() {
           mergeIntoConversation(convId, [msg])
 
           if (conversationsRef.current.some((c) => c.id === convId)) {
-            setConversations((prev) => bumpLastSeq(prev, convId, msg.seq))
+            setConversations((prev) => applyLatestMessage(prev, msg))
           } else {
             // Newly created conversation from a peer — refresh list + users (outside any updater).
             requestNewConversationRefresh(convId)
           }
 
           const isOwn = msg.sender_id === current.user.id
-          const isOpen =
-            selectedConvRef.current === convId && (!isMobileLayout() || mobileChatOpenRef.current)
-          const isViewing =
-            isOpen && document.visibilityState === 'visible' && !parityOpenRef.current
           if (!alreadyKnown && !isOwn) {
-            if (!isOpen) {
-              setUnreadByConv((prev) => ({
-                ...prev,
-                [convId]: (prev[convId] ?? 0) + 1,
-              }))
-            } else if (isViewing) {
+            if (isConversationVisible(convId)) {
+              markRead(convId, msg.seq)
               const senderName = usersByIdRef.current[msg.sender_id]?.username ?? 'peer'
               announcementFlipRef.current = !announcementFlipRef.current
               setLiveAnnouncement(
                 `New message from @${senderName}: ${msg.body}${announcementFlipRef.current ? '' : '\u200B'}`,
               )
+            } else {
+              setUnreadByConv((prev) => ({
+                ...prev,
+                [convId]: (prev[convId] ?? 0) + 1,
+              }))
             }
           }
           break
@@ -731,7 +818,7 @@ export function App() {
           }
           mergeIntoConversation(msg.conversation_id, [msg])
           if (conversationsRef.current.some((c) => c.id === msg.conversation_id)) {
-            setConversations((prev) => bumpLastSeq(prev, msg.conversation_id, msg.seq))
+            setConversations((prev) => applyLatestMessage(prev, msg))
           } else {
             requestNewConversationRefresh(msg.conversation_id)
           }
@@ -763,6 +850,39 @@ export function App() {
           })
           break
         }
+        case 'read_updated': {
+          if (frame.user_id !== current.user.id) break
+          if (!Number.isFinite(frame.last_read_seq) || frame.last_read_seq < 0) break
+          const cid = frame.conversation_id
+          const conv = conversationsRef.current.find((c) => c.id === cid)
+          const prevSent = lastSentReadSeqRef.current.get(cid) ?? 0
+          const effectiveReadSeq = Math.max(prevSent, conv?.last_read_seq ?? 0, frame.last_read_seq)
+          lastSentReadSeqRef.current.set(cid, effectiveReadSeq)
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === cid
+                ? { ...c, last_read_seq: Math.max(c.last_read_seq ?? 0, effectiveReadSeq) }
+                : c,
+            ),
+          )
+          if (!conv || effectiveReadSeq >= conv.last_seq) {
+            setUnreadByConv((prev) => omitKey(prev, cid))
+          } else {
+            const loaded = messagesByConvRef.current[cid] ?? []
+            const bounds = persistedSeqBounds(loaded)
+            if (bounds && bounds.oldest <= effectiveReadSeq + 1 && bounds.newest >= conv.last_seq) {
+              const remaining = loaded.filter(
+                (m) => m.seq > effectiveReadSeq && m.sender_id !== current.user.id,
+              ).length
+              setUnreadByConv((prev) =>
+                remaining > 0 ? { ...prev, [cid]: remaining } : omitKey(prev, cid),
+              )
+            } else {
+              void refreshDirectoryAndConversations(current.token)
+            }
+          }
+          break
+        }
         case 'error': {
           if (frame.client_msg_id) {
             clearAckTimer(frame.client_msg_id)
@@ -776,7 +896,9 @@ export function App() {
     },
     [
       clearAckTimer,
+      isConversationVisible,
       markFailed,
+      markRead,
       mergeIntoConversation,
       refreshDirectoryAndConversations,
       requestNewConversationRefresh,
@@ -877,11 +999,13 @@ export function App() {
     return () => controller.abort()
   }, [selectedConvId, sessionToken, syncConversation])
 
-  // Returning to the foreground (mobile background, sleeping laptop): kick the socket and catch up.
+  // Returning to the foreground (mobile background, sleeping laptop): kick the socket, catch up,
+  // and advance the read cursor for the visible conversation.
   useEffect(() => {
     if (!sessionToken) return
     const onVisibility = () => {
       if (document.visibilityState !== 'visible') return
+      markVisibleConversationRead()
       socketRef.current?.connect()
       if (!hasConnectedOnceRef.current) return
       if (Date.now() - lastResyncAtRef.current < VISIBILITY_RESYNC_MIN_INTERVAL_MS) return
@@ -889,7 +1013,7 @@ export function App() {
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => document.removeEventListener('visibilitychange', onVisibility)
-  }, [sessionToken, resync])
+  }, [sessionToken, markVisibleConversationRead, resync])
 
   // Track visualViewport height so mobile software keyboards (especially iOS Safari)
   // keep the composer pinned cleanly above the keyboard without bottom-inset bloat.
@@ -955,6 +1079,7 @@ export function App() {
         pushedParityHistoryRef.current = false
         parityOpenRef.current = false
         setParityOpen(false)
+        markVisibleConversationRead()
         return
       }
       if (mobileChatOpenRef.current) {
@@ -967,7 +1092,7 @@ export function App() {
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [focusConversationInSidebar])
+  }, [focusConversationInSidebar, markVisibleConversationRead])
 
   // Global Cmd/Ctrl+K shortcut focuses conversation search (returning to sidebar on mobile).
   useEffect(() => {
@@ -1028,7 +1153,15 @@ export function App() {
       setLoadingHistory(convId, true)
       setLiveAnnouncement('')
     }
-    setUnreadByConv((prev) => omitKey(prev, convId))
+    if (isConversationVisible(convId)) {
+      setUnreadByConv((prev) => omitKey(prev, convId))
+      const conv = conversationsRef.current.find((c) => c.id === convId)
+      const loadedBounds = persistedSeqBounds(messagesByConvRef.current[convId] ?? [])
+      const maxKnownSeq = Math.max(conv?.last_seq ?? 0, loadedBounds?.newest ?? 0)
+      if (maxKnownSeq > 0) {
+        markRead(convId, maxKnownSeq)
+      }
+    }
     setSelectedConvId(convId)
     setMobileChatOpen(true)
   }
@@ -1100,6 +1233,7 @@ export function App() {
         ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
       }
     }
+    markVisibleConversationRead()
   }
 
   function handleDraftChange(convId: string, value: string) {
@@ -1206,7 +1340,7 @@ export function App() {
       )
       if (epoch !== sessionEpochRef.current) return
       mergeIntoConversation(conv.id, [{ ...persisted, client_msg_id: clientMsgId }])
-      setConversations((prev) => bumpLastSeq(prev, conv.id, persisted.seq))
+      setConversations((prev) => applyLatestMessage(prev, persisted))
     } catch (err) {
       if (handleAuthError(err, epoch)) return
       markFailed(new Set([clientMsgId]), errorMessage(err, 'Send failed'))

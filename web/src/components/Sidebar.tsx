@@ -65,10 +65,10 @@ export function Sidebar({
 
   const sortedConversations = useMemo(() => {
     return [...conversations].sort((a, b) => {
-      const aMsgs = messagesByConv[a.id]
-      const bMsgs = messagesByConv[b.id]
-      const aTs = aMsgs?.at(-1)?.created_at ?? a.created_at
-      const bTs = bMsgs?.at(-1)?.created_at ?? b.created_at
+      const aLast = messagesByConv[a.id]?.at(-1) ?? a.last_message ?? null
+      const bLast = messagesByConv[b.id]?.at(-1) ?? b.last_message ?? null
+      const aTs = aLast?.created_at ?? a.created_at
+      const bTs = bLast?.created_at ?? b.created_at
       return bTs.localeCompare(aTs)
     })
   }, [conversations, messagesByConv])
@@ -79,7 +79,8 @@ export function Sidebar({
     return sortedConversations.filter((conv) => {
       const peerName = peerNameFor(conv, me.id, usersById).toLowerCase()
       if (peerName.includes(q)) return true
-      const lastBody = messagesByConv[conv.id]?.at(-1)?.body.toLowerCase() ?? ''
+      const lastBody =
+        (messagesByConv[conv.id]?.at(-1) ?? conv.last_message)?.body.toLowerCase() ?? ''
       if (lastBody.includes(q)) return true
       const draft = draftsByConv[conv.id]?.toLowerCase() ?? ''
       return draft.includes(q)
@@ -354,7 +355,7 @@ export function Sidebar({
             const peerName = peerNameFor(conv, me.id, usersById)
             const tone = avatarTone(peerName)
             const msgs = messagesByConv[conv.id] ?? []
-            const last = msgs.length > 0 ? msgs[msgs.length - 1] : null
+            const last = msgs.length > 0 ? msgs[msgs.length - 1] : (conv.last_message ?? null)
             const unread = unreadByConv[conv.id] ?? 0
             const active = conv.id === selectedConvId
             const preview = formatConversationPreview(

@@ -5,6 +5,7 @@ import type {
   HealthResponse,
   Message,
   MessagesListResponse,
+  ReadCursor,
   User,
   ValidationStats,
 } from './types'
@@ -294,6 +295,23 @@ export class MessengerApi {
       body: payload,
       signal,
     })
+  }
+
+  async markConversationRead(
+    token: string,
+    conversationId: string,
+    seq: number,
+    signal?: AbortSignal,
+  ): Promise<ReadCursor> {
+    return this.request<ReadCursor>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/read`,
+      {
+        method: 'POST',
+        token,
+        body: { seq },
+        signal,
+      },
+    )
   }
 
   async getStorageValidation(adminToken: string, signal?: AbortSignal): Promise<ValidationStats> {
