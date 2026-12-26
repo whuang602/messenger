@@ -1,6 +1,11 @@
 use std::process::ExitCode;
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    messenger_server::cli::run_from_env().await
+fn main() -> ExitCode {
+    // Capture local timezone offset while single-threaded before Tokio spawns worker threads.
+    messenger_server::cli::format::init_local_offset();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime")
+        .block_on(messenger_server::cli::run_from_env())
 }

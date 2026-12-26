@@ -1,11 +1,24 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
-use chrono::{DateTime, Local, Utc};
+use time::{OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use crate::cli::client::HealthStatus;
 use crate::models::{ConversationSummary, Message, User};
 use crate::storage::{AuditReport, ValidationStats};
+
+static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+
+/// Captures the process's local UTC offset while still single-threaded (before spawning
+/// the Tokio runtime) so Unix `localtime_r` never races with concurrent `setenv`/`getenv`.
+pub fn init_local_offset() {
+    let _ = LOCAL_OFFSET.get_or_init(|| UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC));
+}
+
+fn local_offset() -> UtcOffset {
+    *LOCAL_OFFSET.get_or_init(|| UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC))
+}
 
 /// Strips ANSI CSI/OSC/DCS/2-byte escape sequences, C0/C1 control characters,
 /// DEL, and Unicode BiDi override/isolate formatting characters so untrusted
@@ -113,12 +126,19 @@ fn is_unsafe_terminal_char(c: char) -> bool {
     )
 }
 
-pub fn format_local_time(ts: DateTime<Utc>) -> String {
-    ts.with_timezone(&Local).format("%H:%M").to_string()
+pub fn format_local_time(ts: OffsetDateTime) -> String {
+    let local = ts.to_offset(local_offset());
+    format!("{:02}:{:02}", local.hour(), local.minute())
 }
 
-pub fn format_local_date(ts: DateTime<Utc>) -> String {
-    ts.with_timezone(&Local).format("%Y-%m-%d").to_string()
+pub fn format_local_date(ts: OffsetDateTime) -> String {
+    let local = ts.to_offset(local_offset());
+    format!(
+        "{:04}-{:02}-{:02}",
+        local.year(),
+        u8::from(local.month()),
+        local.day()
+    )
 }
 
 pub fn format_bytes(bytes: Option<u64>) -> String {
@@ -156,10 +176,11 @@ pub fn format_users(users: &[User], me_id: Uuid) -> String {
         let clean_name = sanitize_terminal_text(&u.username, false);
         let name = format!("@{clean_name}{marker}");
         lines.push(format!(
-            "{:<24} {:<38} {}",
+            "{:<24} {:<38} {} {}",
             name,
             u.id,
-            u.created_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+            format_local_date(u.created_at),
+            format_local_time(u.created_at)
         ));
     }
     lines.join("\n")
@@ -456,7 +477,7 @@ pub fn format_validation_stats(stats: &ValidationStats) -> String {
         for ev in &stats.recent_discrepancies {
             out.push_str(&format!(
                 "\n  - [{}] {:?} on {} ({}): {}",
-                ev.timestamp.to_rfc3339(),
+                format_rfc3339(ev.timestamp),
                 ev.kind,
                 sanitize_terminal_text(&ev.operation, false),
                 sanitize_terminal_text(&ev.key_or_id, false),
@@ -465,6 +486,11 @@ pub fn format_validation_stats(stats: &ValidationStats) -> String {
         }
     }
     out
+}
+
+fn format_rfc3339(ts: OffsetDateTime) -> String {
+    ts.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| ts.to_string())
 }
 
 pub fn format_audit_report(report: &AuditReport) -> String {
@@ -477,7 +503,7 @@ pub fn format_audit_report(report: &AuditReport) -> String {
         "Audit status:  {status}\n\
          Checked at:    {}\n\
          Counts:        users={} sessions={} conversations={} messages={} attachments={}",
-        report.checked_at.to_rfc3339(),
+        format_rfc3339(report.checked_at),
         report.users_checked,
         report.sessions_checked,
         report.conversations_checked,

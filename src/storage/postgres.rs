@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -498,7 +498,7 @@ impl PostgresStore {
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
-        delivered_at: DateTime<Utc>,
+        delivered_at: OffsetDateTime,
     ) -> StorageResult<Option<DeliveryUpdate>> {
         let updated = sqlx::query(
             "WITH updated AS (
