@@ -15,34 +15,33 @@ name = "messenger"
 path = "src/bin/messenger.rs"
 
 [dependencies]
-aes-gcm = "0.10"
-argon2 = "0.5"
-axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
+aes-gcm = "=0.10.3"
+argon2 = "=0.5.3"
+axum = { version = "=0.8.9", features = ["ws"] }
+base64 = "=0.22.1"
+chrono = { version = "=0.4.46", features = ["serde"] }
 db-engine = { git = "https://github.com/whuang602/database.git", branch = "main" }
-futures-util = "0.3"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio", "http1", "server-auto"] }
-rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = { version = "1", features = ["std"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "migrate"] }
-thiserror = "2"
-tokio = { version = "1", features = ["full"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
-tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v4", "serde"] }
-zeroize = "1"
+futures-util = "=0.3.34"
+hyper = { version = "=1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+sqlx = { version = "=0.8.6", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "migrate"] }
+thiserror = "=2.0.24"
+tokio = { version = "=1.55.0", features = ["full"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "=0.26.2", features = ["rustls-tls-webpki-roots"] }
+tower = { version = "=0.5.3", default-features = false }
+tower-http = { version = "=0.6.11", features = ["cors", "fs", "trace"] }
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
+uuid = { version = "=1.30.0", features = ["v4", "serde"] }
+zeroize = "=1.9.2"
 
 [dev-dependencies]
-rcgen = "0.13"
-tempfile = "3"
+rcgen = "=0.13.2"
+tempfile = "=3.27.0"

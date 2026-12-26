@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::Request;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as HyperBuilder;
+use hyper::server::conn::http1::Builder as Http1Builder;
+use hyper_util::rt::TokioIo;
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -59,9 +59,9 @@ where
                 async move { svc.call(request).await }
             });
 
-            let builder = HyperBuilder::new(TokioExecutor::new());
-            if let Err(err) = builder
-                .serve_connection_with_upgrades(io, hyper_service)
+            if let Err(err) = Http1Builder::new()
+                .serve_connection(io, hyper_service)
+                .with_upgrades()
                 .await
             {
                 tracing::debug!(peer = %remote_addr, error = %err, "HTTPS connection ended with error");

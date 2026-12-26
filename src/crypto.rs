@@ -4,12 +4,11 @@ use std::sync::{Arc, OnceLock};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use argon2::password_hash::rand_core::OsRng as ArgonOsRng;
+use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
-use rand::RngCore;
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -62,7 +61,7 @@ fn argon2_instance() -> Argon2<'static> {
 /// Call this inside `tokio::task::spawn_blocking` from async handlers.
 pub fn hash_password(password: &str) -> Result<String, String> {
     validate_password(password)?;
-    let salt = SaltString::generate(&mut ArgonOsRng);
+    let salt = SaltString::generate(&mut OsRng);
     argon2_instance()
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
@@ -97,7 +96,7 @@ pub fn dummy_verify_password(password: &str) {
 /// Generates a 256-bit cryptographically random URL-safe bearer session token.
 pub fn generate_session_token() -> String {
     let mut raw = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
+    OsRng.fill_bytes(&mut raw);
     BASE64_URL.encode(raw)
 }
 
@@ -164,7 +163,7 @@ impl DataCipher {
         plaintext: &str,
     ) -> Result<String, String> {
         let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        OsRng.fill_bytes(&mut nonce_bytes);
         let aad = format!("msg:v1:{message_id}:{conversation_id}");
         let ciphertext = self
             .cipher()
@@ -228,7 +227,7 @@ impl DataCipher {
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
         let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        OsRng.fill_bytes(&mut nonce_bytes);
         let aad = format!("att:v1:{attachment_id}:{conversation_id}");
         let ciphertext = self
             .cipher()
