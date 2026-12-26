@@ -977,11 +977,23 @@ fn handle_chat_frame(
                     .get(&message.sender_id)
                     .map(|n| format!("@{}", sanitize_terminal_text(n, false)))
                     .unwrap_or_else(|| message.sender_id.to_string()[..8].to_string());
-                println!(
-                    "[other chat {sender} #{}]: {}",
-                    message.seq,
-                    sanitize_terminal_text(&message.body, false)
-                );
+                let safe_body = sanitize_terminal_text(&message.body, false);
+                let rendered = match &message.attachment {
+                    Some(att) => {
+                        let name = sanitize_terminal_text(&att.filename, false);
+                        let size = crate::cli::format::format_bytes(
+                            u64::try_from(att.byte_size).ok(),
+                        );
+                        let tag = format!("[image: {name} ({size}) id={}]", att.id);
+                        if safe_body.is_empty() {
+                            tag
+                        } else {
+                            format!("{tag} {safe_body}")
+                        }
+                    }
+                    None => safe_body,
+                };
+                println!("[other chat {sender} #{}]: {rendered}", message.seq);
                 let _ = io::stdout().flush();
             }
         }
