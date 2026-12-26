@@ -293,24 +293,108 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             Ok(0)
         }
 
-        Command::Send { target, body } => {
+        Command::Send {
+            target,
+            body,
+            image,
+            read_stdin,
+        } => {
+            use crate::models::{MAX_IMAGE_BYTES, detect_image_content_type, sha256_hex};
+
             let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
-            let body = match body {
-                Some(text) => text,
-                None => read_message_from_stdin()?,
+
+            // Validate and load the local image before reading stdin or making network requests.
+            let prepared_image = if let Some(file) = image {
+                let meta = std::fs::metadata(&file).map_err(|err| {
+                    CliFailure::error(format!("failed to read '{}': {err}", file.display()))
+                })?;
+                if meta.len() == 0 {
+                    return Err(CliFailure::error("image file is empty"));
+                }
+                if meta.len() > MAX_IMAGE_BYTES as u64 {
+                    return Err(CliFailure::error(format!(
+                        "image file exceeds maximum size of {MAX_IMAGE_BYTES} bytes"
+                    )));
+                }
+                let bytes = std::fs::read(&file).map_err(|err| {
+                    CliFailure::error(format!("failed to read '{}': {err}", file.display()))
+                })?;
+                let content_type = detect_image_content_type(&bytes).ok_or_else(|| {
+                    CliFailure::error(
+                        "unsupported or invalid image format; supported formats: PNG, JPEG, GIF, WebP",
+                    )
+                })?;
+                let local_sha256 = sha256_hex(&bytes);
+                let local_len = bytes.len();
+                let filename = file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image")
+                    .to_string();
+                Some((filename, content_type, bytes, local_sha256, local_len))
+            } else {
+                None
             };
-            validate_message_body(&body)?;
+
+            let body = if let Some(text) = body {
+                text
+            } else if read_stdin {
+                read_message_from_stdin()?
+            } else {
+                String::new()
+            };
+
+            if prepared_image.is_none() || !body.is_empty() {
+                validate_message_body(&body)?;
+            }
 
             let resolved = resolve_target(&api, &saved, &target).await?;
             let client_msg_id = Uuid::new_v4().to_string();
-            let msg = api
-                .send_message(
-                    &saved.token,
-                    resolved.conversation.id,
-                    &body,
-                    Some(&client_msg_id),
-                )
-                .await?;
+
+            let (msg, uploaded_meta) = if let Some((
+                filename,
+                content_type,
+                bytes,
+                local_sha256,
+                local_len,
+            )) = prepared_image
+            {
+                let uploaded = api
+                    .upload_image(
+                        &saved.token,
+                        resolved.conversation.id,
+                        &filename,
+                        content_type,
+                        bytes,
+                    )
+                    .await?;
+                if uploaded.sha256 != local_sha256 || uploaded.byte_size as usize != local_len {
+                    return Err(CliFailure::error(format!(
+                        "uploaded image verification failed (expected {local_len} B / {local_sha256}, server stored {} B / {})",
+                        uploaded.byte_size, uploaded.sha256
+                    )));
+                }
+                let msg = api
+                    .send_message_with_attachment(
+                        &saved.token,
+                        resolved.conversation.id,
+                        &body,
+                        Some(uploaded.id),
+                        Some(&client_msg_id),
+                    )
+                    .await?;
+                (msg, Some(uploaded))
+            } else {
+                let msg = api
+                    .send_message(
+                        &saved.token,
+                        resolved.conversation.id,
+                        &body,
+                        Some(&client_msg_id),
+                    )
+                    .await?;
+                (msg, None)
+            };
 
             if json_output {
                 print_json(&msg)?;
@@ -320,10 +404,53 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                 } else {
                     "✓ sent"
                 };
+                if let Some(uploaded) = uploaded_meta {
+                    println!(
+                        "Sent image {} ({} · sha256:{}) to {} (#{} · {status})",
+                        sanitize_terminal_text(&uploaded.filename, false),
+                        crate::cli::format::format_bytes(u64::try_from(uploaded.byte_size).ok()),
+                        &uploaded.sha256[..12],
+                        sanitize_terminal_text(&resolved.peer_label, false),
+                        msg.seq
+                    );
+                } else {
+                    println!(
+                        "Sent to {} (#{} · {status})",
+                        sanitize_terminal_text(&resolved.peer_label, false),
+                        msg.seq
+                    );
+                }
+            }
+            Ok(0)
+        }
+
+        Command::Download {
+            attachment_id,
+            output,
+        } => {
+            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let att_uuid = Uuid::parse_str(attachment_id.trim())
+                .map_err(|_| CliFailure::error(format!("invalid attachment UUID '{attachment_id}'")))?;
+            let downloaded = api.download_attachment(&saved.token, att_uuid).await?;
+            std::fs::write(&output, &downloaded.data).map_err(|err| {
+                CliFailure::error(format!("failed to write '{}': {err}", output.display()))
+            })?;
+
+            if json_output {
+                print_json(&json!({
+                    "attachment_id": att_uuid,
+                    "output": output.display().to_string(),
+                    "content_type": downloaded.content_type,
+                    "byte_size": downloaded.data.len(),
+                    "sha256": downloaded.sha256,
+                }))?;
+            } else {
                 println!(
-                    "Sent to {} (#{} · {status})",
-                    sanitize_terminal_text(&resolved.peer_label, false),
-                    msg.seq
+                    "Downloaded {} ({} · sha256:{}) to {}",
+                    att_uuid,
+                    crate::cli::format::format_bytes(Some(downloaded.data.len() as u64)),
+                    &downloaded.sha256[..12],
+                    sanitize_terminal_text(&output.display().to_string(), false)
                 );
             }
             Ok(0)
@@ -666,6 +793,7 @@ async fn run_interactive_chat(
                             conversation_id: Some(conv_id),
                             body: line.to_string(),
                             content_type: None,
+                            attachment_id: None,
                         };
                         let encoded = serde_json::to_string(&frame)
                             .map_err(|err| CliFailure::error(err.to_string()))?;
@@ -849,11 +977,23 @@ fn handle_chat_frame(
                     .get(&message.sender_id)
                     .map(|n| format!("@{}", sanitize_terminal_text(n, false)))
                     .unwrap_or_else(|| message.sender_id.to_string()[..8].to_string());
-                println!(
-                    "[other chat {sender} #{}]: {}",
-                    message.seq,
-                    sanitize_terminal_text(&message.body, false)
-                );
+                let safe_body = sanitize_terminal_text(&message.body, false);
+                let rendered = match &message.attachment {
+                    Some(att) => {
+                        let name = sanitize_terminal_text(&att.filename, false);
+                        let size = crate::cli::format::format_bytes(
+                            u64::try_from(att.byte_size).ok(),
+                        );
+                        let tag = format!("[image: {name} ({size}) id={}]", att.id);
+                        if safe_body.is_empty() {
+                            tag
+                        } else {
+                            format!("{tag} {safe_body}")
+                        }
+                    }
+                    None => safe_body,
+                };
+                println!("[other chat {sender} #{}]: {rendered}", message.seq);
                 let _ = io::stdout().flush();
             }
         }

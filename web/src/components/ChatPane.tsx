@@ -3,13 +3,16 @@ import {
   useEffect,
   useRef,
   useState,
+  type ChangeEvent,
+  type ClipboardEvent,
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
-import type { Conversation, UiMessage, User } from '../types'
+import type { AttachmentMeta, Conversation, UiMessage, User } from '../types'
 import {
   avatarTone,
+  formatBytes,
   formatDateDivider,
   formatTimeShort,
   initialsFor,
@@ -21,7 +24,85 @@ import {
 } from '../utils'
 
 const MAX_MESSAGE_BYTES = 16 * 1024
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+const ACCEPTED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 const NEAR_BOTTOM_PX = 80
+
+type FetchAttachmentFn = (
+  attachmentId: string,
+  signal?: AbortSignal,
+) => Promise<{ blob: Blob; sha256: string | null; contentType: string }>
+
+function AttachmentImage({
+  attachment,
+  fetchAttachment,
+}: {
+  attachment: AttachmentMeta
+  fetchAttachment: FetchAttachmentFn
+}) {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let objectUrl: string | null = null
+    let cancelled = false
+
+    void fetchAttachment(attachment.id, controller.signal)
+      .then(({ blob }) => {
+        if (cancelled) return
+        objectUrl = URL.createObjectURL(blob)
+        setBlobUrl(objectUrl)
+        setError(null)
+      })
+      .catch((err) => {
+        if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) return
+        setError(err instanceof Error ? err.message : 'Could not load image')
+      })
+
+    return () => {
+      cancelled = true
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [attachment.id, fetchAttachment])
+
+  return (
+    <div className="msg-attachment">
+      {error ? (
+        <div className="msg-attachment-error">{error}</div>
+      ) : blobUrl ? (
+        <a
+          href={blobUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="msg-image-link"
+          title={`Open ${attachment.filename}`}
+        >
+          <img src={blobUrl} alt={attachment.filename} className="msg-image" loading="lazy" />
+        </a>
+      ) : (
+        <div className="msg-attachment-loading">Loading {attachment.filename}…</div>
+      )}
+      <div className="msg-attachment-meta">
+        <span className="msg-attachment-name" title={attachment.filename}>
+          {attachment.filename}
+        </span>
+        <span className="msg-attachment-size">{formatBytes(attachment.byte_size)}</span>
+        {blobUrl && (
+          <a
+            href={blobUrl}
+            download={attachment.filename}
+            className="msg-attachment-dl"
+            title={`Download original (${attachment.byte_size} B, SHA-256 ${attachment.sha256.slice(0, 12)})`}
+          >
+            Download
+          </a>
+        )}
+      </div>
+    </div>
+  )
+}
 
 interface ChatPaneProps {
   me: User
@@ -39,6 +120,8 @@ interface ChatPaneProps {
   onLoadOlder: () => Promise<void>
   onRefresh: () => Promise<void>
   onSendMessage: (body: string) => Promise<void>
+  onSendImage: (file: File, caption: string) => Promise<void>
+  fetchAttachment: FetchAttachmentFn
   onRetryMessage: (msg: UiMessage) => Promise<void>
   onDiscardMessage: (msgId: string) => void
 }
@@ -59,6 +142,8 @@ export function ChatPane({
   onLoadOlder,
   onRefresh,
   onSendMessage,
+  onSendImage,
+  fetchAttachment,
   onRetryMessage,
   onDiscardMessage,
 }: ChatPaneProps) {
@@ -66,8 +151,15 @@ export function ChatPane({
   const [olderError, setOlderError] = useState<string | null>(null)
   const [retryingId, setRetryingId] = useState<string | null>(null)
   const [showJump, setShowJump] = useState(false)
+  const [pendingAttachment, setPendingAttachment] = useState<{
+    file: File
+    previewUrl: string
+  } | null>(null)
+  const [uploadingImage, setUploadingImage] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const pendingPreviewUrlRef = useRef<string | null>(null)
   const prevTailIdRef = useRef<string | null>(null)
   const prevConvIdRef = useRef<string | null>(null)
   const isNearBottomRef = useRef(true)
@@ -75,6 +167,29 @@ export function ChatPane({
   const byteLen = utf8ByteLength(draft)
   const overLimit = byteLen > MAX_MESSAGE_BYTES
   const convId = conversation?.id ?? null
+
+  function setPendingFile(file: File | null) {
+    if (pendingPreviewUrlRef.current) {
+      URL.revokeObjectURL(pendingPreviewUrlRef.current)
+      pendingPreviewUrlRef.current = null
+    }
+    if (!file) {
+      setPendingAttachment(null)
+      return
+    }
+    const previewUrl = URL.createObjectURL(file)
+    pendingPreviewUrlRef.current = previewUrl
+    setPendingAttachment({ file, previewUrl })
+  }
+
+  useEffect(() => {
+    return () => {
+      if (pendingPreviewUrlRef.current) {
+        URL.revokeObjectURL(pendingPreviewUrlRef.current)
+        pendingPreviewUrlRef.current = null
+      }
+    }
+  }, [])
 
   function scrollToBottom() {
     const el = scrollRef.current
@@ -138,10 +253,48 @@ export function ChatPane({
     ta.style.height = `${Math.min(ta.scrollHeight, 148)}px`
   }, [draft])
 
+  function selectImageFile(file: File | null) {
+    if (!file) return
+    if (file.size === 0) {
+      setSendError('Selected image file is empty.')
+      return
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      setSendError(`Image exceeds maximum size of ${formatBytes(MAX_IMAGE_BYTES)}.`)
+      return
+    }
+    if (file.type && !ACCEPTED_IMAGE_TYPES.has(file.type)) {
+      setSendError('Supported image formats: PNG, JPEG, GIF, and WebP.')
+      return
+    }
+    setSendError(null)
+    setPendingFile(file)
+  }
+
+  function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0] ?? null
+    e.target.value = ''
+    selectImageFile(file)
+  }
+
+  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const items = e.clipboardData?.items
+    if (!items) return
+    for (const item of items) {
+      if (item.kind === 'file' && ACCEPTED_IMAGE_TYPES.has(item.type)) {
+        const file = item.getAsFile()
+        if (file) {
+          e.preventDefault()
+          selectImageFile(file)
+          return
+        }
+      }
+    }
+  }
+
   async function submitDraft() {
-    if (!conversation) return
+    if (!conversation || uploadingImage) return
     const body = draft
-    if (!body.trim()) return
     if (body.includes('\0')) {
       setSendError('Messages cannot contain NUL (\\0) characters. Remove them and try again.')
       return
@@ -150,6 +303,27 @@ export function ChatPane({
       setSendError(`Message exceeds maximum ${MAX_MESSAGE_BYTES} bytes.`)
       return
     }
+
+    if (pendingAttachment) {
+      const fileToSend = pendingAttachment.file
+      const caption = body.trim() ? body : ''
+      setSendError(null)
+      setUploadingImage(true)
+      try {
+        await onSendImage(fileToSend, caption)
+        setPendingFile(null)
+        if (caption) onDraftChange('')
+      } catch (err) {
+        setSendError(
+          err instanceof Error && err.message ? err.message : 'Failed to send image.',
+        )
+      } finally {
+        setUploadingImage(false)
+      }
+      return
+    }
+
+    if (!body.trim()) return
     setSendError(null)
     onDraftChange('')
     try {
@@ -441,11 +615,20 @@ export function ChatPane({
                       .filter(Boolean)
                       .join(' ')}
                   >
-                    <div className="msg-bubble" title={bubbleTitle}>
+                    <div
+                      className={`msg-bubble${msg.attachment ? ' has-attachment' : ''}`}
+                      title={bubbleTitle}
+                    >
                       <span className="sr-only">
                         {outgoing ? 'You: ' : `@${peerName}: `}
                       </span>
-                      {msg.body}
+                      {msg.attachment && (
+                        <AttachmentImage
+                          attachment={msg.attachment}
+                          fetchAttachment={fetchAttachment}
+                        />
+                      )}
+                      {msg.body && <div className="msg-text">{msg.body}</div>}
                       {!showMeta && timeLabel && (
                         <span className="sr-only"> ({timeLabel})</span>
                       )}
@@ -506,13 +689,74 @@ export function ChatPane({
             {sendError}
           </div>
         )}
+        {pendingAttachment && (
+          <div className="composer-attachment-bar">
+            <img
+              src={pendingAttachment.previewUrl}
+              alt={pendingAttachment.file.name}
+              className="composer-attachment-thumb"
+            />
+            <div className="composer-attachment-info">
+              <span className="composer-attachment-name">{pendingAttachment.file.name}</span>
+              <span className="composer-attachment-size">
+                {formatBytes(pendingAttachment.file.size)}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="composer-attachment-remove"
+              aria-label="Remove attached image"
+              disabled={uploadingImage}
+              onClick={() => setPendingFile(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
         <form className="composer-box" onSubmit={handleFormSubmit}>
+          <input
+            ref={fileInputRef}
+            id="image-upload-input"
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp"
+            className="sr-only"
+            onChange={handleFileChange}
+          />
+          <button
+            id="attach-image-btn"
+            type="button"
+            className="composer-attach"
+            aria-label="Attach image"
+            title="Attach image (PNG, JPEG, GIF, WebP up to 10 MB)"
+            disabled={uploadingImage}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+              <circle cx="8.5" cy="8.5" r="1.5" />
+              <polyline points="21 15 16 10 5 21" />
+            </svg>
+          </button>
           <textarea
             id="message-composer-input"
             ref={textareaRef}
             className="composer-input"
             rows={1}
-            placeholder={`Message @${peerName}…`}
+            placeholder={
+              pendingAttachment
+                ? `Add a caption for @${peerName} (optional)…`
+                : `Message @${peerName}…`
+            }
             value={draft}
             enterKeyHint="send"
             aria-label={`Message @${peerName}`}
@@ -522,13 +766,14 @@ export function ChatPane({
               if (sendError) setSendError(null)
             }}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
           />
           <button
             id="send-message-btn"
             type="submit"
             className="composer-send"
-            aria-label="Send message"
-            disabled={!draft.trim() || overLimit}
+            aria-label={uploadingImage ? 'Sending image' : 'Send message'}
+            disabled={uploadingImage || (!draft.trim() && !pendingAttachment) || overLimit}
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M22 2L11 13" />

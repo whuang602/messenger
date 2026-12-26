@@ -50,6 +50,7 @@ async fn custom_db_roundtrip_and_persistence() {
         recipient_id: Some(bob.id),
         content_type: "text/plain".into(),
         body: "Hello Bob!".into(),
+        attachment: None,
         created_at: utc_now_micros(),
         delivered_at: None,
     };
@@ -61,6 +62,7 @@ async fn custom_db_roundtrip_and_persistence() {
         recipient_id: Some(bob.id),
         content_type: "text/plain".into(),
         body: "Second message".into(),
+        attachment: None,
         created_at: utc_now_micros(),
         delivered_at: None,
     };
@@ -216,6 +218,7 @@ fn make_message(conv: &Conversation, sender: Uuid, recipient: Uuid, seq: i64) ->
         recipient_id: Some(recipient),
         content_type: "text/plain".into(),
         body: format!("message #{seq}"),
+        attachment: None,
         created_at: utc_now_micros(),
         delivered_at: None,
     }
@@ -592,4 +595,87 @@ fn full_outbound_queue_evicts_slow_consumer_on_broadcast() {
     );
     assert!(*slow_shutdown.borrow());
     assert!(hub.is_online(user_id));
+}
+
+#[tokio::test]
+async fn custom_db_image_attachment_byte_for_byte_persistence() {
+    use messenger_server::models::{Attachment, AttachmentMeta, sha256_hex};
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("attachments_test.db");
+
+    // Build a PNG-headed binary payload containing every byte value 0x00..=0xFF
+    // plus a 1.5 MiB pseudo-random binary payload to stress raw db-engine storage.
+    let mut all_bytes_png = Vec::with_capacity(8 + 256 * 16);
+    all_bytes_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    for _ in 0..16 {
+        for b in 0u8..=255 {
+            all_bytes_png.push(b);
+        }
+    }
+
+    let mut large_jpeg = Vec::with_capacity(1_500_000);
+    large_jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+    let mut x: u32 = 0x1234_5678;
+    while large_jpeg.len() < 1_500_000 - 2 {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        large_jpeg.push((x >> 24) as u8);
+    }
+    large_jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+    let conv_id = Uuid::new_v4();
+    let uploader_id = Uuid::new_v4();
+
+    let att_png = Attachment {
+        meta: AttachmentMeta {
+            id: Uuid::new_v4(),
+            conversation_id: conv_id,
+            uploader_id,
+            content_type: "image/png".into(),
+            filename: "all_bytes.png".into(),
+            byte_size: all_bytes_png.len() as i64,
+            sha256: sha256_hex(&all_bytes_png),
+            created_at: utc_now_micros(),
+        },
+        data: all_bytes_png.clone(),
+    };
+    let att_jpg = Attachment {
+        meta: AttachmentMeta {
+            id: Uuid::new_v4(),
+            conversation_id: conv_id,
+            uploader_id,
+            content_type: "image/jpeg".into(),
+            filename: "large_photo.jpg".into(),
+            byte_size: large_jpeg.len() as i64,
+            sha256: sha256_hex(&large_jpeg),
+            created_at: utc_now_micros(),
+        },
+        data: large_jpeg.clone(),
+    };
+
+    {
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+        store.put_attachment(att_png.clone()).await.unwrap();
+        store.put_attachment(att_jpg.clone()).await.unwrap();
+        store.shutdown().await;
+    }
+
+    // Reopen from disk and verify exact byte-for-byte equality and SHA-256 integrity.
+    let reopened = CustomDbStore::open(&db_path).expect("reopen custom db");
+    let got_png = reopened.get_attachment(att_png.meta.id).await.unwrap().expect("png");
+    let got_jpg = reopened.get_attachment(att_jpg.meta.id).await.unwrap().expect("jpg");
+
+    assert_eq!(got_png.meta, att_png.meta);
+    assert_eq!(got_png.data.len(), all_bytes_png.len());
+    assert_eq!(got_png.data, all_bytes_png, "PNG bytes must match byte-for-byte");
+    assert_eq!(sha256_hex(&got_png.data), att_png.meta.sha256);
+
+    assert_eq!(got_jpg.meta, att_jpg.meta);
+    assert_eq!(got_jpg.data.len(), large_jpeg.len());
+    assert_eq!(got_jpg.data, large_jpeg, "1.5 MiB JPEG must match byte-for-byte");
+    assert_eq!(sha256_hex(&got_jpg.data), att_jpg.meta.sha256);
+
+    let metas = reopened.list_all_attachment_metas().await.unwrap();
+    assert_eq!(metas.len(), 2);
+    reopened.shutdown().await;
 }

@@ -1,4 +1,5 @@
 import type {
+  AttachmentMeta,
   AuditReport,
   AuthResponse,
   Conversation,
@@ -286,6 +287,7 @@ export class MessengerApi {
       body: string
       content_type?: string
       client_msg_id?: string
+      attachment_id?: string
     },
     signal?: AbortSignal,
   ): Promise<Message> {
@@ -295,6 +297,102 @@ export class MessengerApi {
       body: payload,
       signal,
     })
+  }
+
+  /**
+   * Uploads raw, unmodified image bytes (`File`/`Blob`) directly to the server
+   * without canvas re-encoding so the image is stored byte-for-byte.
+   */
+  async uploadImage(
+    token: string,
+    conversationId: string,
+    file: File,
+    signal?: AbortSignal,
+  ): Promise<AttachmentMeta> {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': file.type || 'application/octet-stream',
+    }
+    const safeAsciiName = file.name.replace(/[^\x20-\x7E]/g, '_')
+    if (safeAsciiName) {
+      headers['X-Filename'] = safeAsciiName
+    }
+
+    let resp: Response
+    try {
+      resp = await fetch(
+        `${this.baseUrl}/api/v1/conversations/${encodeURIComponent(conversationId)}/images`,
+        {
+          method: 'POST',
+          headers,
+          body: file,
+          signal,
+        },
+      )
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err
+      }
+      throw new ApiClientError(
+        0,
+        'network_error',
+        err instanceof Error ? err.message : 'Network request failed',
+      )
+    }
+
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => '')
+      let code = 'request_failed'
+      let message = `Image upload failed (${resp.status})`
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } }
+          if (parsed?.error?.code) code = parsed.error.code
+          if (parsed?.error?.message) message = parsed.error.message
+        } catch {
+          message = text.slice(0, 200)
+        }
+      }
+      throw new ApiClientError(resp.status, code, message)
+    }
+
+    return (await resp.json()) as AttachmentMeta
+  }
+
+  /** Downloads exact stored image bytes with bearer auth for inline rendering & lossless saving. */
+  async downloadAttachment(
+    token: string,
+    attachmentId: string,
+    signal?: AbortSignal,
+  ): Promise<{ blob: Blob; sha256: string | null; contentType: string }> {
+    let resp: Response
+    try {
+      resp = await fetch(`${this.baseUrl}/api/v1/attachments/${encodeURIComponent(attachmentId)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+        signal,
+      })
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err
+      }
+      throw new ApiClientError(
+        0,
+        'network_error',
+        err instanceof Error ? err.message : 'Failed to load image',
+      )
+    }
+
+    if (!resp.ok) {
+      throw new ApiClientError(resp.status, 'request_failed', `Failed to load image (${resp.status})`)
+    }
+
+    const blob = await resp.blob()
+    return {
+      blob,
+      sha256: resp.headers.get('X-Content-SHA256'),
+      contentType: resp.headers.get('Content-Type') ?? 'application/octet-stream',
+    }
   }
 
   async markConversationRead(

@@ -5,7 +5,8 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::models::{
-    Conversation, ConversationKind, ConversationSummary, Message, ReadCursor, Session, User,
+    Attachment, AttachmentMeta, Conversation, ConversationKind, ConversationSummary, Message,
+    ReadCursor, Session, User,
 };
 use crate::storage::{
     DeliveryUpdate, NewMessage, ReadCursorUpdate, StorageError, StorageResult,
@@ -297,6 +298,25 @@ impl PostgresStore {
     pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<Message> {
         let mut tx = self.pool.begin().await?;
 
+        let attachment_meta = if let Some(att_id) = new_msg.attachment_id {
+            let row = sqlx::query(
+                "SELECT id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, created_at
+                 FROM attachments
+                 WHERE id = $1",
+            )
+            .bind(att_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                return Err(StorageError::NotFound(format!(
+                    "attachment '{att_id}' not found"
+                )));
+            };
+            Some(row_to_attachment_meta(&row))
+        } else {
+            None
+        };
+
         let seq_row = sqlx::query(
             "UPDATE conversations
              SET last_seq = last_seq + 1
@@ -318,8 +338,8 @@ impl PostgresStore {
 
         sqlx::query(
             "INSERT INTO messages (
-                id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)",
+                id, conversation_id, seq, sender_id, recipient_id, content_type, body, attachment_id, created_at, delivered_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)",
         )
         .bind(new_msg.id)
         .bind(new_msg.conversation_id)
@@ -328,6 +348,7 @@ impl PostgresStore {
         .bind(new_msg.recipient_id)
         .bind(&new_msg.content_type)
         .bind(&new_msg.body)
+        .bind(new_msg.attachment_id)
         .bind(new_msg.created_at)
         .execute(&mut *tx)
         .await?;
@@ -342,6 +363,7 @@ impl PostgresStore {
             recipient_id: new_msg.recipient_id,
             content_type: new_msg.content_type.clone(),
             body: new_msg.body.clone(),
+            attachment: attachment_meta,
             created_at: new_msg.created_at,
             delivered_at: None,
         })
@@ -349,9 +371,15 @@ impl PostgresStore {
 
     pub async fn get_message(&self, id: Uuid) -> StorageResult<Option<Message>> {
         let row = sqlx::query(
-            "SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
-             FROM messages
-             WHERE id = $1",
+            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                    m.content_type, m.body, m.created_at, m.delivered_at,
+                    a.id AS att_id, a.conversation_id AS att_conversation_id,
+                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                    a.filename AS att_filename, a.byte_size AS att_byte_size,
+                    a.sha256 AS att_sha256, a.created_at AS att_created_at
+             FROM messages m
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             WHERE m.id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -367,10 +395,16 @@ impl PostgresStore {
         limit: usize,
     ) -> StorageResult<Vec<Message>> {
         let rows = sqlx::query(
-            "SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
-             FROM messages
-             WHERE conversation_id = $1 AND seq > $2
-             ORDER BY seq ASC
+            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                    m.content_type, m.body, m.created_at, m.delivered_at,
+                    a.id AS att_id, a.conversation_id AS att_conversation_id,
+                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                    a.filename AS att_filename, a.byte_size AS att_byte_size,
+                    a.sha256 AS att_sha256, a.created_at AS att_created_at
+             FROM messages m
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             WHERE m.conversation_id = $1 AND m.seq > $2
+             ORDER BY m.seq ASC
              LIMIT $3",
         )
         .bind(conversation_id)
@@ -391,14 +425,21 @@ impl PostgresStore {
         limit: usize,
     ) -> StorageResult<Vec<Message>> {
         let rows = sqlx::query(
-            "SELECT * FROM (
-                SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
+            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                    m.content_type, m.body, m.created_at, m.delivered_at,
+                    a.id AS att_id, a.conversation_id AS att_conversation_id,
+                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                    a.filename AS att_filename, a.byte_size AS att_byte_size,
+                    a.sha256 AS att_sha256, a.created_at AS att_created_at
+             FROM (
+                SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, attachment_id, created_at, delivered_at
                 FROM messages
                 WHERE conversation_id = $1 AND seq < $2
                 ORDER BY seq DESC
                 LIMIT $3
-             ) newest
-             ORDER BY seq ASC",
+             ) m
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             ORDER BY m.seq ASC",
         )
         .bind(conversation_id)
         .bind(before_seq)
@@ -411,9 +452,15 @@ impl PostgresStore {
 
     pub async fn list_all_messages(&self) -> StorageResult<Vec<Message>> {
         let rows = sqlx::query(
-            "SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
-             FROM messages
-             ORDER BY conversation_id ASC, seq ASC",
+            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                    m.content_type, m.body, m.created_at, m.delivered_at,
+                    a.id AS att_id, a.conversation_id AS att_conversation_id,
+                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                    a.filename AS att_filename, a.byte_size AS att_byte_size,
+                    a.sha256 AS att_sha256, a.created_at AS att_created_at
+             FROM messages m
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             ORDER BY m.conversation_id ASC, m.seq ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -423,10 +470,16 @@ impl PostgresStore {
 
     pub async fn list_undelivered_messages(&self, recipient_id: Uuid) -> StorageResult<Vec<Message>> {
         let rows = sqlx::query(
-            "SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
-             FROM messages
-             WHERE recipient_id = $1 AND delivered_at IS NULL
-             ORDER BY created_at ASC, seq ASC, id ASC",
+            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                    m.content_type, m.body, m.created_at, m.delivered_at,
+                    a.id AS att_id, a.conversation_id AS att_conversation_id,
+                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                    a.filename AS att_filename, a.byte_size AS att_byte_size,
+                    a.sha256 AS att_sha256, a.created_at AS att_created_at
+             FROM messages m
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             WHERE m.recipient_id = $1 AND m.delivered_at IS NULL
+             ORDER BY m.created_at ASC, m.seq ASC, m.id ASC",
         )
         .bind(recipient_id)
         .fetch_all(&self.pool)
@@ -448,10 +501,20 @@ impl PostgresStore {
         delivered_at: DateTime<Utc>,
     ) -> StorageResult<Option<DeliveryUpdate>> {
         let updated = sqlx::query(
-            "UPDATE messages
-             SET delivered_at = $2
-             WHERE id = $1 AND delivered_at IS NULL
-             RETURNING id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at",
+            "WITH updated AS (
+                UPDATE messages
+                SET delivered_at = $2
+                WHERE id = $1 AND delivered_at IS NULL
+                RETURNING id, conversation_id, seq, sender_id, recipient_id, content_type, body, attachment_id, created_at, delivered_at
+             )
+             SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                    m.content_type, m.body, m.created_at, m.delivered_at,
+                    a.id AS att_id, a.conversation_id AS att_conversation_id,
+                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                    a.filename AS att_filename, a.byte_size AS att_byte_size,
+                    a.sha256 AS att_sha256, a.created_at AS att_created_at
+             FROM updated m
+             LEFT JOIN attachments a ON a.id = m.attachment_id",
         )
         .bind(message_id)
         .bind(delivered_at)
@@ -568,16 +631,21 @@ impl PostgresStore {
         // Index-backed LATERAL lookup fetches at most 1 row per conversation.
         let last_msg_rows = sqlx::query(
             "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
-                    m.content_type, m.body, m.created_at, m.delivered_at
+                    m.content_type, m.body, m.created_at, m.delivered_at,
+                    a.id AS att_id, a.conversation_id AS att_conversation_id,
+                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                    a.filename AS att_filename, a.byte_size AS att_byte_size,
+                    a.sha256 AS att_sha256, a.created_at AS att_created_at
              FROM unnest($1::uuid[]) AS cid(id)
              JOIN LATERAL (
                  SELECT id, conversation_id, seq, sender_id, recipient_id,
-                        content_type, body, created_at, delivered_at
+                        content_type, body, attachment_id, created_at, delivered_at
                  FROM messages
                  WHERE conversation_id = cid.id
                  ORDER BY seq DESC
                  LIMIT 1
-             ) m ON TRUE",
+             ) m ON TRUE
+             LEFT JOIN attachments a ON a.id = m.attachment_id",
         )
         .bind(&ids)
         .fetch_all(&mut *tx)
@@ -897,6 +965,99 @@ impl PostgresStore {
         Ok(conversations)
     }
 
+    pub async fn create_attachment(&self, att: &Attachment) -> StorageResult<AttachmentMeta> {
+        sqlx::query(
+            "INSERT INTO attachments (
+                id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, data, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(att.meta.id)
+        .bind(att.meta.conversation_id)
+        .bind(att.meta.uploader_id)
+        .bind(&att.meta.content_type)
+        .bind(&att.meta.filename)
+        .bind(att.meta.byte_size)
+        .bind(&att.meta.sha256)
+        .bind(&att.data)
+        .bind(att.meta.created_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(att.meta.clone())
+    }
+
+    pub async fn get_attachment(&self, id: Uuid) -> StorageResult<Option<Attachment>> {
+        let row = sqlx::query(
+            "SELECT id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, data, created_at
+             FROM attachments
+             WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| Attachment {
+            meta: row_to_attachment_meta(&r),
+            data: r.get("data"),
+        }))
+    }
+
+    pub async fn get_attachment_meta(&self, id: Uuid) -> StorageResult<Option<AttachmentMeta>> {
+        let row = sqlx::query(
+            "SELECT id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, created_at
+             FROM attachments
+             WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| row_to_attachment_meta(&r)))
+    }
+
+    pub async fn list_all_attachment_metas(&self) -> StorageResult<Vec<AttachmentMeta>> {
+        let rows = sqlx::query(
+            "SELECT id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, created_at
+             FROM attachments
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.iter().map(row_to_attachment_meta).collect())
+    }
+
+    pub async fn list_all_attachment_ids_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> StorageResult<Vec<Uuid>> {
+        let rows = sqlx::query(
+            "SELECT id FROM attachments ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+
+        Ok(rows.into_iter().map(|r| r.get("id")).collect())
+    }
+
+    pub async fn get_attachment_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+    ) -> StorageResult<Option<Attachment>> {
+        let row = sqlx::query(
+            "SELECT id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, data, created_at
+             FROM attachments
+             WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        Ok(row.map(|r| Attachment {
+            meta: row_to_attachment_meta(&r),
+            data: r.get("data"),
+        }))
+    }
+
     pub async fn list_messages_batch_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         after: Option<(Uuid, i64)>,
@@ -906,9 +1067,15 @@ impl PostgresStore {
         let rows = match after {
             None => {
                 sqlx::query(
-                    "SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
-                     FROM messages
-                     ORDER BY conversation_id ASC, seq ASC
+                    "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                            m.content_type, m.body, m.created_at, m.delivered_at,
+                            a.id AS att_id, a.conversation_id AS att_conversation_id,
+                            a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                            a.filename AS att_filename, a.byte_size AS att_byte_size,
+                            a.sha256 AS att_sha256, a.created_at AS att_created_at
+                     FROM messages m
+                     LEFT JOIN attachments a ON a.id = m.attachment_id
+                     ORDER BY m.conversation_id ASC, m.seq ASC
                      LIMIT $1",
                 )
                 .bind(limit_i64)
@@ -917,10 +1084,16 @@ impl PostgresStore {
             }
             Some((after_conv, after_seq)) => {
                 sqlx::query(
-                    "SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
-                     FROM messages
-                     WHERE (conversation_id, seq) > ($1, $2)
-                     ORDER BY conversation_id ASC, seq ASC
+                    "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                            m.content_type, m.body, m.created_at, m.delivered_at,
+                            a.id AS att_id, a.conversation_id AS att_conversation_id,
+                            a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                            a.filename AS att_filename, a.byte_size AS att_byte_size,
+                            a.sha256 AS att_sha256, a.created_at AS att_created_at
+                     FROM messages m
+                     LEFT JOIN attachments a ON a.id = m.attachment_id
+                     WHERE (m.conversation_id, m.seq) > ($1, $2)
+                     ORDER BY m.conversation_id ASC, m.seq ASC
                      LIMIT $3",
                 )
                 .bind(after_conv)
@@ -948,7 +1121,31 @@ impl PostgresStore {
     }
 }
 
+fn row_to_attachment_meta(r: &sqlx::postgres::PgRow) -> AttachmentMeta {
+    AttachmentMeta {
+        id: r.get("id"),
+        conversation_id: r.get("conversation_id"),
+        uploader_id: r.get("uploader_id"),
+        content_type: r.get("content_type"),
+        filename: r.get("filename"),
+        byte_size: r.get("byte_size"),
+        sha256: r.get("sha256"),
+        created_at: r.get("created_at"),
+    }
+}
+
 fn row_to_message(r: sqlx::postgres::PgRow) -> Message {
+    let att_id: Option<Uuid> = r.get("att_id");
+    let attachment = att_id.map(|id| AttachmentMeta {
+        id,
+        conversation_id: r.get("att_conversation_id"),
+        uploader_id: r.get("att_uploader_id"),
+        content_type: r.get("att_content_type"),
+        filename: r.get("att_filename"),
+        byte_size: r.get("att_byte_size"),
+        sha256: r.get("att_sha256"),
+        created_at: r.get("att_created_at"),
+    });
     Message {
         id: r.get("id"),
         conversation_id: r.get("conversation_id"),
@@ -957,6 +1154,7 @@ fn row_to_message(r: sqlx::postgres::PgRow) -> Message {
         recipient_id: r.get("recipient_id"),
         content_type: r.get("content_type"),
         body: r.get("body"),
+        attachment,
         created_at: r.get("created_at"),
         delivered_at: r.get("delivered_at"),
     }

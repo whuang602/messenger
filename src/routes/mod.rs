@@ -3,11 +3,11 @@ pub mod ws;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName,
-    REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE, ETAG, HeaderName, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
@@ -24,9 +24,10 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::hub::{ConnId, ConnectionHub};
 use crate::models::{
-    Conversation, ConversationKind, ConversationSummary, Message, ReadCursor, ServerWsMessage,
-    Session, User, direct_conversation_key, has_visible_message_content, normalize_username,
-    utc_now_micros,
+    Attachment, AttachmentMeta, Conversation, ConversationKind, ConversationSummary,
+    MAX_IMAGE_BYTES, Message, ReadCursor, ServerWsMessage, Session, User,
+    detect_image_content_type, direct_conversation_key, has_visible_message_content,
+    normalize_username, sanitize_attachment_filename, sha256_hex, utc_now_micros,
 };
 use crate::storage::mirrored::MirroredStore;
 use crate::storage::{AuditReport, NewMessage, ValidationStats};
@@ -102,28 +103,18 @@ impl AppState {
                 "message body must not contain NUL bytes".into(),
             ));
         }
-        if !has_visible_message_content(&input.body) {
+        if input.attachment_id.is_none() && !has_visible_message_content(&input.body) {
             return Err(AppError::BadRequest("message body cannot be empty".into()));
+        }
+        if !input.body.is_empty() && !has_visible_message_content(&input.body) {
+            return Err(AppError::BadRequest(
+                "message caption cannot be whitespace or invisible characters only".into(),
+            ));
         }
         if input.body.len() > MAX_MESSAGE_BYTES {
             return Err(AppError::BadRequest(format!(
                 "message body exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
             )));
-        }
-
-        let content_type = input
-            .content_type
-            .as_deref()
-            .unwrap_or("text/plain")
-            .trim()
-            .to_string();
-        if content_type.is_empty()
-            || content_type.len() > MAX_CONTENT_TYPE_LEN
-            || !content_type
-                .bytes()
-                .all(|b| (0x20..=0x7E).contains(&b))
-        {
-            return Err(AppError::BadRequest("invalid content_type".into()));
         }
 
         let (conversation, recipient_id) = match (input.conversation_id, input.recipient_id) {
@@ -171,6 +162,41 @@ impl AppState {
             }
         };
 
+        let attachment_meta = if let Some(att_id) = input.attachment_id {
+            let meta = self
+                .store
+                .get_attachment_meta(att_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("attachment not found".into()))?;
+            if meta.conversation_id != conversation.id || meta.uploader_id != sender_id {
+                return Err(AppError::Forbidden(
+                    "you do not have permission to attach this image to this conversation".into(),
+                ));
+            }
+            Some(meta)
+        } else {
+            None
+        };
+
+        let default_ct = attachment_meta
+            .as_ref()
+            .map(|a| a.content_type.as_str())
+            .unwrap_or("text/plain");
+        let content_type = input
+            .content_type
+            .as_deref()
+            .unwrap_or(default_ct)
+            .trim()
+            .to_string();
+        if content_type.is_empty()
+            || content_type.len() > MAX_CONTENT_TYPE_LEN
+            || !content_type
+                .bytes()
+                .all(|b| (0x20..=0x7E).contains(&b))
+        {
+            return Err(AppError::BadRequest("invalid content_type".into()));
+        }
+
         let mut msg = self
             .store
             .create_message(&NewMessage {
@@ -180,6 +206,7 @@ impl AppState {
                 recipient_id: Some(recipient_id),
                 content_type,
                 body: input.body,
+                attachment_id: input.attachment_id,
                 created_at: utc_now_micros(),
             })
             .await?;
@@ -360,6 +387,11 @@ pub fn build_router_with_options(
             "/api/v1/conversations/{id}/read",
             post(mark_conversation_read_http),
         )
+        .route(
+            "/api/v1/conversations/{id}/images",
+            post(upload_conversation_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES + 1)),
+        )
+        .route("/api/v1/attachments/{id}", get(download_attachment))
         .route("/api/v1/messages", post(send_message_http))
         .route("/api/v1/storage/validation", get(get_storage_validation))
         .route("/api/v1/storage/audit", post(run_storage_audit));
@@ -388,7 +420,7 @@ async fn api_not_found() -> AppError {
     AppError::NotFound("endpoint not found".into())
 }
 
-const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 
 async fn add_security_headers(req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path();
@@ -558,10 +590,14 @@ fn insert_header_if_absent(headers: &mut HeaderMap, name: HeaderName, value: Hea
     }
 }
 
+const HEADER_X_FILENAME: HeaderName = HeaderName::from_static("x-filename");
+const HEADER_X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-sha256");
+
 fn build_cors_layer(allowed_origins: Option<&[String]>) -> CorsLayer {
     let base = CorsLayer::new()
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([AUTHORIZATION, CONTENT_TYPE]);
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE, HEADER_X_FILENAME])
+        .expose_headers([HEADER_X_CONTENT_SHA256, ETAG, CONTENT_DISPOSITION]);
 
     match allowed_origins {
         Some(origins) if !origins.is_empty() => {
@@ -968,11 +1004,14 @@ pub struct SendMessageInput {
     pub recipient_id: Option<Uuid>,
     #[serde(default)]
     pub conversation_id: Option<Uuid>,
+    #[serde(default)]
     pub body: String,
     #[serde(default)]
     pub content_type: Option<String>,
     #[serde(default)]
     pub client_msg_id: Option<String>,
+    #[serde(default)]
+    pub attachment_id: Option<Uuid>,
 }
 
 async fn send_message_http(
@@ -982,6 +1021,131 @@ async fn send_message_http(
 ) -> Result<(StatusCode, Json<Message>), AppError> {
     let message = state.send_direct_message(auth.user.id, input).await?;
     Ok((StatusCode::CREATED, Json(message)))
+}
+
+/// Losslessly stores raw image bytes (PNG, JPEG, GIF, or WebP verified by magic
+/// bytes, up to 10 MiB) in PostgreSQL and mirrors them 1-for-1 into `db-engine`.
+async fn upload_conversation_image(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(conversation_id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<AttachmentMeta>), AppError> {
+    let conv = state
+        .store
+        .get_conversation(conversation_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
+    if !conv.has_member(auth.user.id) {
+        return Err(AppError::Forbidden(
+            "you are not a member of this conversation".into(),
+        ));
+    }
+
+    if body.is_empty() {
+        return Err(AppError::BadRequest("image payload cannot be empty".into()));
+    }
+    if body.len() > MAX_IMAGE_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "image exceeds maximum size of {MAX_IMAGE_BYTES} bytes"
+        )));
+    }
+
+    let detected_type = detect_image_content_type(&body).ok_or_else(|| {
+        AppError::BadRequest(
+            "unsupported or invalid image format; supported formats: PNG, JPEG, GIF, WebP".into(),
+        )
+    })?;
+
+    let raw_filename = headers
+        .get(&HEADER_X_FILENAME)
+        .and_then(|v| v.to_str().ok());
+    let filename = sanitize_attachment_filename(raw_filename, detected_type);
+    let data = body.to_vec();
+    let sha256 = sha256_hex(&data);
+    let byte_size = i64::try_from(data.len())
+        .map_err(|_| AppError::BadRequest("image size overflow".into()))?;
+
+    let meta = AttachmentMeta {
+        id: Uuid::new_v4(),
+        conversation_id,
+        uploader_id: auth.user.id,
+        content_type: detected_type.to_string(),
+        filename,
+        byte_size,
+        sha256,
+        created_at: utc_now_micros(),
+    };
+
+    let created = state
+        .store
+        .create_attachment(Attachment { meta, data })
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// Streams exact stored image bytes back to authorized conversation members with
+/// SHA-256 verification headers and strict sandboxed content headers.
+async fn download_attachment(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(attachment_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let meta = state
+        .store
+        .get_attachment_meta(attachment_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("attachment not found".into()))?;
+
+    let conv = state
+        .store
+        .get_conversation(meta.conversation_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
+    if !conv.has_member(auth.user.id) {
+        return Err(AppError::Forbidden(
+            "you are not a member of this conversation".into(),
+        ));
+    }
+
+    let attachment = state
+        .store
+        .get_attachment(attachment_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("attachment not found".into()))?;
+
+    let ascii_name: String = attachment
+        .meta
+        .filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && !matches!(c, '"' | '\\' | ';') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let disposition = format!("inline; filename=\"{ascii_name}\"");
+    let etag = format!("\"{}\"", attachment.meta.sha256);
+
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, &attachment.meta.content_type)
+        .header(CONTENT_LENGTH, attachment.data.len().to_string())
+        .header(CONTENT_DISPOSITION, disposition)
+        .header(ETAG, etag)
+        .header(HEADER_X_CONTENT_SHA256, &attachment.meta.sha256)
+        .header(CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .header(CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox")
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(attachment.data))
+        .map_err(|e| AppError::Internal(format!("failed to build attachment response: {e}")))?;
+    // Ensure security middleware preserves the sandbox CSP & cache-control headers.
+    resp.headers_mut()
+        .insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    Ok(resp)
 }
 
 async fn get_storage_validation(

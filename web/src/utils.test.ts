@@ -213,6 +213,35 @@ describe('date dividers and message grouping', () => {
       isDraft: false,
       text: 'No messages yet',
     })
+
+    const imageOnly = msg({
+      id: 'm2',
+      seq: 2,
+      sender_id: 'u1',
+      content_type: 'image/png',
+      body: '',
+      attachment: {
+        id: 'att1',
+        conversation_id: 'c1',
+        uploader_id: 'u1',
+        content_type: 'image/png',
+        filename: 'diagram.png',
+        byte_size: 4096,
+        sha256: 'abc',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+    })
+    assert.deepEqual(formatConversationPreview(undefined, imageOnly, 'u1', 2), {
+      isDraft: false,
+      text: 'You: Image: diagram.png',
+    })
+    assert.deepEqual(
+      formatConversationPreview(undefined, { ...imageOnly, body: 'Look at this' }, 'u2', 2),
+      {
+        isDraft: false,
+        text: 'Image · Look at this',
+      },
+    )
   })
 })
 

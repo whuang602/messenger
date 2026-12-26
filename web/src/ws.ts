@@ -116,6 +116,7 @@ export class MessengerSocket {
     recipient_id?: string
     body: string
     content_type?: string
+    attachment_id?: string
   }): boolean {
     if (!this.isOpen() || !this.ws) return false
     try {

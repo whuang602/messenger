@@ -330,6 +330,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
                             conversation_id,
                             body,
                             content_type,
+                            attachment_id,
                         }) => {
                             let input = SendMessageInput {
                                 recipient_id,
@@ -337,6 +338,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
                                 body,
                                 content_type,
                                 client_msg_id: client_msg_id.clone(),
+                                attachment_id,
                             };
                             if let Err(err) = cmd_tx.try_send(PendingCommand::SendMessage {
                                 client_msg_id: client_msg_id.clone(),

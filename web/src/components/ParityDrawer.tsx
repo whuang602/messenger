@@ -427,7 +427,7 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
               <div className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
                 users: {audit.users_checked} · sessions: {audit.sessions_checked} ·
                 conversations: {audit.conversations_checked} · messages:{' '}
-                {audit.messages_checked}
+                {audit.messages_checked} · attachments: {audit.attachments_checked ?? 0}
               </div>
               {audit.discrepancies.length > 0 && (
                 <div className="discrepancy-list">

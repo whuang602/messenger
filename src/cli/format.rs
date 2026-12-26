@@ -193,7 +193,18 @@ pub fn format_conversations(
                 let prefix = if msg.sender_id == me_id { "you: " } else { "" };
                 let cleaned = sanitize_terminal_text(&msg.body, false);
                 let flat: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-                truncate_graphemes(&format!("{prefix}{flat}"), 44)
+                let display = match &msg.attachment {
+                    Some(att) => {
+                        let name = sanitize_terminal_text(&att.filename, false);
+                        if flat.is_empty() {
+                            format!("[image: {name}]")
+                        } else {
+                            format!("[image: {name}] {flat}")
+                        }
+                    }
+                    None => flat,
+                };
+                truncate_graphemes(&format!("{prefix}{display}"), 44)
             }
             None => "-".into(),
         };
@@ -361,7 +372,23 @@ pub fn format_message_line(
         ""
     };
     let safe_body = sanitize_terminal_text(&msg.body, true);
-    format!("[{time}] #{:<4} {}: {safe_body}{receipt}", msg.seq, sender)
+    let rendered_body = match &msg.attachment {
+        Some(att) => {
+            let name = sanitize_terminal_text(&att.filename, false);
+            let size = format_bytes(u64::try_from(att.byte_size).ok());
+            let tag = format!("[image: {name} ({size}) id={}]", att.id);
+            if safe_body.is_empty() {
+                tag
+            } else {
+                format!("{tag} {safe_body}")
+            }
+        }
+        None => safe_body,
+    };
+    format!(
+        "[{time}] #{:<4} {}: {rendered_body}{receipt}",
+        msg.seq, sender
+    )
 }
 
 pub fn format_history(
@@ -449,12 +476,13 @@ pub fn format_audit_report(report: &AuditReport) -> String {
     let mut out = format!(
         "Audit status:  {status}\n\
          Checked at:    {}\n\
-         Counts:        users={} sessions={} conversations={} messages={}",
+         Counts:        users={} sessions={} conversations={} messages={} attachments={}",
         report.checked_at.to_rfc3339(),
         report.users_checked,
         report.sessions_checked,
         report.conversations_checked,
         report.messages_checked,
+        report.attachments_checked,
     );
     if !report.discrepancies.is_empty() {
         out.push_str(&format!(
@@ -528,6 +556,7 @@ mod tests {
                 recipient_id: Some(me),
                 content_type: "text/plain".into(),
                 body,
+                attachment: None,
                 created_at: utc_now_micros(),
                 delivered_at: None,
             }),
