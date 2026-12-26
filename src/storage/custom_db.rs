@@ -17,6 +17,7 @@ use crate::storage::{StorageError, StorageResult};
 const USERS_INDEX_KEY: &str = "users:index";
 const SESSIONS_INDEX_KEY: &str = "sessions:index";
 const CONVS_INDEX_KEY: &str = "convs:index";
+const BACKFILL_STATE_KEY: &str = "meta:backfill_state";
 
 /// Maximum number of pending operations queued for the `db-engine` worker thread.
 ///
@@ -456,6 +457,26 @@ impl CustomDbStore {
                 .iter()
                 .map(|&id| Ok(get_json(engine, &user_undelivered_key(id))?.unwrap_or_default()))
                 .collect()
+        })
+        .await
+    }
+
+    pub async fn get_backfill_state(&self) -> StorageResult<Option<String>> {
+        self.exec(|engine| match engine.get(BACKFILL_STATE_KEY.as_bytes()) {
+            Ok(Some(bytes)) => String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|e| StorageError::CustomDb(format!("invalid utf-8 backfill state: {e}"))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(StorageError::CustomDb(e.to_string())),
+        })
+        .await
+    }
+
+    pub async fn set_backfill_state(&self, state: &'static str) -> StorageResult<()> {
+        self.exec(move |engine| {
+            engine
+                .set(BACKFILL_STATE_KEY.as_bytes(), state.as_bytes())
+                .map_err(|e| StorageError::CustomDb(e.to_string()))
         })
         .await
     }
