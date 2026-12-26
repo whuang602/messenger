@@ -724,13 +724,14 @@ async fn cli_image_transfer_byte_for_byte_send_and_download() {
     std::fs::write(&src_path, &original).expect("write source png");
     let expected_sha256 = messenger_server::models::sha256_hex(&original);
 
-    // Alice sends the image with a caption via `messenger send-image`.
+    // Alice sends the image with a caption via `messenger send --image`.
     let sent = srv
         .run_json(&[
             "--profile",
             "alice",
-            "send-image",
+            "send",
             "@bob",
+            "--image",
             src_path.to_str().unwrap(),
             "byte-exact",
             "check",
@@ -742,6 +743,20 @@ async fn cli_image_transfer_byte_for_byte_send_and_download() {
     assert_eq!(sent["attachment"]["byte_size"], original.len());
     assert_eq!(sent["attachment"]["sha256"], expected_sha256);
     let att_id = sent["attachment"]["id"].as_str().expect("attachment id");
+
+    // Alice also sends an image-only message via `-i` with no caption (must not block on stdin).
+    let sent_no_caption = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "send",
+            "-i",
+            src_path.to_str().unwrap(),
+            "@bob",
+        ])
+        .await;
+    assert_eq!(sent_no_caption["body"], "");
+    assert_eq!(sent_no_caption["attachment"]["sha256"], expected_sha256);
 
     // Bob's human-readable `history` and `chats` render the image metadata cleanly.
     let bob_history = srv
@@ -798,5 +813,5 @@ async fn cli_image_transfer_byte_for_byte_send_and_download() {
     assert!(audit_out.status.success());
     let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
     assert_eq!(audit["in_sync"], true);
-    assert_eq!(audit["attachments_checked"], 1);
+    assert_eq!(audit["attachments_checked"], 2);
 }

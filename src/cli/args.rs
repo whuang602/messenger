@@ -42,11 +42,8 @@ pub enum Command {
     Send {
         target: String,
         body: Option<String>,
-    },
-    SendImage {
-        target: String,
-        file: PathBuf,
-        caption: Option<String>,
+        image: Option<PathBuf>,
+        read_stdin: bool,
     },
     Download {
         attachment_id: String,
@@ -204,7 +201,6 @@ where
             Command::Chats
         }
         "send" => parse_send(sub_args)?,
-        "send-image" | "image" => parse_send_image(sub_args)?,
         "download" | "dl" => parse_download(sub_args)?,
         "history" | "messages" | "log" => parse_history(sub_args)?,
         "chat" => parse_chat(sub_args)?,
@@ -279,62 +275,75 @@ fn single_positional(cmd: &str, placeholder: &str, args: &[String]) -> Result<St
 
 fn parse_send(args: &[String]) -> Result<Command, String> {
     let mut positional = Vec::new();
+    let mut image: Option<PathBuf> = None;
+    let mut i = 0;
     let mut after_dd = false;
-    for arg in args {
+    while i < args.len() {
+        let arg = &args[i];
         if !after_dd && arg == "--" {
             after_dd = true;
+            i += 1;
             continue;
         }
-        if !after_dd && arg.starts_with('-') && arg != "-" {
-            return Err(format!("unknown option '{arg}' for `send`"));
+        if !after_dd {
+            match arg.as_str() {
+                "-i" | "--image" => {
+                    if image.is_some() {
+                        return Err("cannot specify --image more than once".into());
+                    }
+                    let path = next_value(args, &mut i, arg)?;
+                    if path.is_empty() {
+                        return Err(format!("missing file path for {arg}"));
+                    }
+                    image = Some(PathBuf::from(path));
+                    continue;
+                }
+                _ if arg.starts_with("--image=") => {
+                    if image.is_some() {
+                        return Err("cannot specify --image more than once".into());
+                    }
+                    let path = &arg["--image=".len()..];
+                    if path.is_empty() {
+                        return Err("missing file path for --image=".into());
+                    }
+                    image = Some(PathBuf::from(path));
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') && arg != "-" => {
+                    return Err(format!("unknown option '{arg}' for `send`"));
+                }
+                _ => {}
+            }
         }
         positional.push(arg.clone());
+        i += 1;
     }
 
     if positional.is_empty() {
-        return Err("missing target: usage `messenger send <@user|uuid> <message...>`".into());
-    }
-
-    let target = positional.remove(0);
-    let body = if positional.is_empty() || (positional.len() == 1 && positional[0] == "-") {
-        None
-    } else {
-        Some(positional.join(" "))
-    };
-
-    Ok(Command::Send { target, body })
-}
-
-fn parse_send_image(args: &[String]) -> Result<Command, String> {
-    let mut positional = Vec::new();
-    let mut after_dd = false;
-    for arg in args {
-        if !after_dd && arg == "--" {
-            after_dd = true;
-            continue;
-        }
-        if !after_dd && arg.starts_with('-') {
-            return Err(format!("unknown option '{arg}' for `send-image`"));
-        }
-        positional.push(arg.clone());
-    }
-    if positional.len() < 2 {
         return Err(
-            "usage: messenger send-image <@username|user-id|conv-id> <image-path> [caption...]"
+            "missing target: usage `messenger send [--image <path>] <@user|uuid> [message...]`"
                 .into(),
         );
     }
+
     let target = positional.remove(0);
-    let file = PathBuf::from(positional.remove(0));
-    let caption = if positional.is_empty() {
-        None
+    let explicit_stdin = positional.len() == 1 && positional[0] == "-";
+    let (body, read_stdin) = if explicit_stdin {
+        (None, true)
+    } else if positional.is_empty() {
+        // When attaching an image with no message arguments, default to an empty caption
+        // instead of blocking on stdin. Pass `-` explicitly to read a caption from stdin.
+        (None, image.is_none())
     } else {
-        Some(positional.join(" "))
+        (Some(positional.join(" ")), false)
     };
-    Ok(Command::SendImage {
+
+    Ok(Command::Send {
         target,
-        file,
-        caption,
+        body,
+        image,
+        read_stdin,
     })
 }
 
@@ -646,23 +655,21 @@ pub fn help_text(topic: Option<&str>) -> String {
         Some("send") => "\
 Usage: messenger send [OPTIONS] <@username|user-id|conversation-id> [message...]
 
-Send a 1-1 direct message. If [message...] is omitted or `-`, the message body
-is read from standard input.
+Send a 1-1 direct message, optionally attaching a lossless image (PNG, JPEG,
+GIF, or WebP up to 10 MiB).
+
+Without --image, omitting [message...] or passing `-` reads the message from
+standard input. With --image, omitting [message...] sends the image without a
+caption (pass `-` to read a caption from standard input).
+
+Options:
+  -i, --image <PATH>    Attach an image file (verified byte-for-byte via SHA-256)
 
 Examples:
   messenger send @bob \"Hello from the terminal!\"
   echo \"Piped note\" | messenger send @bob -
-"
-        .to_string(),
-        Some("send-image") | Some("image") => "\
-Usage: messenger send-image [OPTIONS] <@username|user-id|conversation-id> <image-path> [caption...]
-
-Upload a PNG, JPEG, GIF, or WebP image (up to 10 MiB) losslessly byte-for-byte,
-verify the server SHA-256 digest matches the local file, and send it in a 1-1 chat.
-
-Examples:
-  messenger send-image @bob ./photo.png
-  messenger send-image @bob ./diagram.webp \"Architecture draft\"
+  messenger send @bob --image ./photo.png
+  messenger send @bob -i ./diagram.webp \"Architecture draft\"
 "
         .to_string(),
         Some("download") | Some("dl") => "\
@@ -752,8 +759,7 @@ Commands:
   whoami                        Show the authenticated user and active profile
   users                         List registered users
   chats                         List your conversations with unread counts & previews
-  send <target> [msg...]        Send a 1-1 message (reads stdin if msg omitted or `-`)
-  send-image <target> <file>    Send a lossless image attachment with optional caption
+  send <target> [msg...]        Send a 1-1 message (supports -i/--image <file> or stdin)
   download <att-id> <out-path>  Download and SHA-256-verify an image attachment
   history <target>              Show conversation history (aliases: messages, log)
   read <target>                 Mark a conversation read across all connected surfaces
@@ -765,7 +771,7 @@ Examples:
   messenger register alice
   messenger --profile bob register bob
   messenger send @bob \"Hey Bob!\"
-  messenger send-image @bob ./photo.png \"Check this out\"
+  messenger send @bob --image ./photo.png \"Check this out\"
   messenger --profile bob chat @alice
   ADMIN_TOKEN=... messenger admin audit
 "
@@ -802,19 +808,24 @@ mod tests {
             Command::Send {
                 target: "@bob".into(),
                 body: Some("hello world".into()),
+                image: None,
+                read_stdin: false,
             }
         );
     }
 
     #[test]
     fn preserves_flags_after_double_dash_in_send() {
-        let parsed = parse_args(["send", "@bob", "--", "--json", "-p", "literal"]).unwrap();
+        let parsed =
+            parse_args(["send", "@bob", "--", "--json", "-p", "--image", "literal"]).unwrap();
         assert!(!parsed.global.json);
         assert_eq!(
             parsed.command,
             Command::Send {
                 target: "@bob".into(),
-                body: Some("--json -p literal".into()),
+                body: Some("--json -p --image literal".into()),
+                image: None,
+                read_stdin: false,
             }
         );
     }
@@ -869,17 +880,55 @@ mod tests {
     }
 
     #[test]
-    fn parses_send_image_and_download() {
-        let send_img =
-            parse_args(["send-image", "@bob", "/tmp/pic.png", "nice", "shot"]).unwrap();
+    fn parses_send_with_image_flag_and_download() {
+        let send_img_caption =
+            parse_args(["send", "@bob", "--image", "/tmp/pic.png", "nice", "shot"]).unwrap();
         assert_eq!(
-            send_img.command,
-            Command::SendImage {
+            send_img_caption.command,
+            Command::Send {
                 target: "@bob".into(),
-                file: PathBuf::from("/tmp/pic.png"),
-                caption: Some("nice shot".into()),
+                body: Some("nice shot".into()),
+                image: Some(PathBuf::from("/tmp/pic.png")),
+                read_stdin: false,
             }
         );
+
+        let send_img_only = parse_args(["send", "-i", "/tmp/pic.png", "@bob"]).unwrap();
+        assert_eq!(
+            send_img_only.command,
+            Command::Send {
+                target: "@bob".into(),
+                body: None,
+                image: Some(PathBuf::from("/tmp/pic.png")),
+                read_stdin: false,
+            }
+        );
+
+        let send_img_stdin = parse_args(["send", "@bob", "--image=/tmp/pic.png", "-"]).unwrap();
+        assert_eq!(
+            send_img_stdin.command,
+            Command::Send {
+                target: "@bob".into(),
+                body: None,
+                image: Some(PathBuf::from("/tmp/pic.png")),
+                read_stdin: true,
+            }
+        );
+
+        let send_text_stdin = parse_args(["send", "@bob"]).unwrap();
+        assert_eq!(
+            send_text_stdin.command,
+            Command::Send {
+                target: "@bob".into(),
+                body: None,
+                image: None,
+                read_stdin: true,
+            }
+        );
+
+        assert!(parse_args(["send", "@bob", "-i", "/tmp/a.png", "--image", "/tmp/b.png"]).is_err());
+        assert!(parse_args(["send", "@bob", "--image="]).is_err());
+        assert!(parse_args(["send-image", "@bob", "/tmp/a.png"]).is_err());
 
         let dl_pos = parse_args(["download", "att-123", "/tmp/out.png"]).unwrap();
         assert_eq!(
@@ -900,7 +949,6 @@ mod tests {
         );
 
         assert!(parse_args(["download", "att-123", "/tmp/a.png", "-o", "/tmp/b.png"]).is_err());
-        assert!(parse_args(["send-image", "@bob"]).is_err());
     }
 
     #[test]
