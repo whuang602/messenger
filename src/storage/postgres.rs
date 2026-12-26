@@ -515,6 +515,146 @@ impl PostgresStore {
         Ok(conversations)
     }
 
+    /// Starts a `REPEATABLE READ READ ONLY` transaction so multi-table exports
+    /// (such as startup backfill) observe a single consistent snapshot.
+    pub async fn begin_repeatable_read_tx(
+        &self,
+    ) -> StorageResult<sqlx::Transaction<'_, sqlx::Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
+    pub async fn list_users_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> StorageResult<Vec<User>> {
+        let rows = sqlx::query(
+            "SELECT id, username, created_at FROM users ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| User {
+                id: r.get("id"),
+                username: r.get("username"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn list_sessions_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> StorageResult<Vec<Session>> {
+        let rows = sqlx::query(
+            "SELECT token, user_id, created_at FROM sessions ORDER BY created_at ASC, token ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| Session {
+                token: r.get("token"),
+                user_id: r.get("user_id"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn list_all_conversations_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> StorageResult<Vec<Conversation>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, direct_key, last_seq, created_at
+             FROM conversations
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.get("id")).collect();
+        let member_rows = sqlx::query(
+            "SELECT conversation_id, user_id FROM conversation_members
+             WHERE conversation_id = ANY($1)
+             ORDER BY conversation_id ASC, user_id ASC",
+        )
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        let mut members_by_conv: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(ids.len());
+        for r in member_rows {
+            members_by_conv
+                .entry(r.get("conversation_id"))
+                .or_default()
+                .push(r.get("user_id"));
+        }
+
+        let mut conversations = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: Uuid = row.get("id");
+            let kind_str: String = row.get("kind");
+            let kind = ConversationKind::try_from(kind_str.as_str())
+                .map_err(StorageError::InvalidInput)?;
+            let mut members = members_by_conv.remove(&id).unwrap_or_default();
+            members.sort();
+            conversations.push(Conversation {
+                id,
+                kind,
+                direct_key: row.get("direct_key"),
+                members,
+                last_seq: row.get("last_seq"),
+                created_at: row.get("created_at"),
+            });
+        }
+        Ok(conversations)
+    }
+
+    pub async fn list_messages_batch_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        after: Option<(Uuid, i64)>,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = match after {
+            None => {
+                sqlx::query(
+                    "SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
+                     FROM messages
+                     ORDER BY conversation_id ASC, seq ASC
+                     LIMIT $1",
+                )
+                .bind(limit_i64)
+                .fetch_all(&mut **tx)
+                .await?
+            }
+            Some((after_conv, after_seq)) => {
+                sqlx::query(
+                    "SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, created_at, delivered_at
+                     FROM messages
+                     WHERE (conversation_id, seq) > ($1, $2)
+                     ORDER BY conversation_id ASC, seq ASC
+                     LIMIT $3",
+                )
+                .bind(after_conv)
+                .bind(after_seq)
+                .bind(limit_i64)
+                .fetch_all(&mut **tx)
+                .await?
+            }
+        };
+
+        Ok(rows.into_iter().map(row_to_message).collect())
+    }
+
     async fn load_members(&self, conversation_id: Uuid) -> StorageResult<Vec<Uuid>> {
         let rows = sqlx::query(
             "SELECT user_id FROM conversation_members
