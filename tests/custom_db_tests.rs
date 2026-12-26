@@ -40,6 +40,7 @@ async fn custom_db_roundtrip_and_persistence() {
         direct_key: Some(direct_conversation_key(alice.id, bob.id)),
         name: None,
         creator_id: None,
+        share_history_with_new_members: false,
         members,
         last_seq: 0,
         created_at: utc_now_micros(),
@@ -208,6 +209,7 @@ fn make_conversation(a: Uuid, b: Uuid) -> Conversation {
         direct_key: Some(direct_conversation_key(a, b)),
         name: None,
         creator_id: None,
+        share_history_with_new_members: false,
         members,
         last_seq: 0,
         created_at: utc_now_micros(),
@@ -793,6 +795,7 @@ async fn custom_db_group_lifecycle_and_member_cleanup() {
         direct_key: None,
         name: Some("Launch Squad".into()),
         creator_id: Some(alice.id),
+        share_history_with_new_members: false,
         members: initial_members.clone(),
         last_seq: 0,
         created_at: utc_now_micros(),
@@ -927,4 +930,363 @@ async fn custom_db_group_lifecycle_and_member_cleanup() {
     assert_eq!(conv.last_seq, 2);
     reopened.shutdown().await;
 }
+
+#[tokio::test]
+async fn group_history_visibility_and_member_cutoff_persistence() {
+    use messenger_server::models::AttachmentMeta;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("group_visibility.db");
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    let charlie = make_user("charlie");
+
+    let mut initial_members = vec![alice.id, bob.id];
+    initial_members.sort();
+    let group = Conversation {
+        id: Uuid::new_v4(),
+        kind: ConversationKind::Group,
+        direct_key: None,
+        name: Some("Private Launch".into()),
+        creator_id: Some(alice.id),
+        share_history_with_new_members: false,
+        members: initial_members.clone(),
+        last_seq: 0,
+        created_at: utc_now_micros(),
+    };
+
+    let pre_att_id = Uuid::new_v4();
+    let pre_att = AttachmentMeta {
+        id: pre_att_id,
+        conversation_id: group.id,
+        uploader_id: alice.id,
+        content_type: "image/png".into(),
+        filename: "before.png".into(),
+        byte_size: 16,
+        sha256: "deadbeef".into(),
+        created_at: utc_now_micros(),
+    };
+    let post_att_id = Uuid::new_v4();
+    let post_att = AttachmentMeta {
+        id: post_att_id,
+        conversation_id: group.id,
+        uploader_id: bob.id,
+        content_type: "image/png".into(),
+        filename: "after.png".into(),
+        byte_size: 24,
+        sha256: "cafebabe".into(),
+        created_at: utc_now_micros(),
+    };
+
+    let make_group_msg = |seq: i64, sender_id: Uuid, body: &str, att: Option<AttachmentMeta>| Message {
+        id: Uuid::new_v4(),
+        conversation_id: group.id,
+        seq,
+        sender_id,
+        recipient_id: None,
+        content_type: "text/plain".into(),
+        body: body.into(),
+        attachment: att,
+        created_at: utc_now_micros(),
+        delivered_at: None,
+    };
+
+    let msg1 = make_group_msg(1, alice.id, "pre-1", None);
+    let msg2 = make_group_msg(2, alice.id, "pre-2-img", Some(pre_att));
+    let msg3 = make_group_msg(3, bob.id, "pre-3", None);
+    let msg4 = make_group_msg(4, alice.id, "post-4", None);
+    let msg5 = make_group_msg(5, bob.id, "post-5-img", Some(post_att));
+
+    {
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+        for u in [&alice, &bob, &charlie] {
+            store.put_user(u.clone()).await.unwrap();
+        }
+        store.put_conversation(group.clone()).await.unwrap();
+        store.put_message(msg1.clone()).await.unwrap();
+        store.put_message(msg2.clone()).await.unwrap();
+        store.put_message(msg3.clone()).await.unwrap();
+
+        // Add charlie at seq 3 with history hidden (visible_from_seq = 3).
+        let mut with_charlie = store.get_conversation(group.id).await.unwrap().unwrap();
+        with_charlie.members.push(charlie.id);
+        with_charlie.members.sort();
+        store
+            .add_conversation_member(with_charlie.clone(), charlie.id, 3)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .get_member_visible_from_seq(group.id, charlie.id)
+                .await
+                .unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            store
+                .get_read_cursor(group.id, charlie.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_read_seq,
+            3
+        );
+        assert!(
+            store
+                .list_messages_for_user(group.id, charlie.id, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_messages_before_for_user(group.id, charlie.id, 10, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let charlie_sum = store
+            .list_user_conversation_summaries(charlie.id)
+            .await
+            .unwrap();
+        assert_eq!(charlie_sum.len(), 1);
+        assert_eq!(charlie_sum[0].last_message, None);
+        assert_eq!(charlie_sum[0].unread_count, 0);
+        assert_eq!(charlie_sum[0].last_read_seq, 3);
+        assert_eq!(
+            store
+                .get_attachment_max_message_seq(group.id, pre_att_id)
+                .await
+                .unwrap(),
+            Some(2)
+        );
+
+        // Send post-join messages 4 and 5: charlie sees only [4, 5].
+        store.put_message(msg4.clone()).await.unwrap();
+        store.put_message(msg5.clone()).await.unwrap();
+
+        let charlie_after = store
+            .list_messages_for_user(group.id, charlie.id, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            charlie_after.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        let charlie_before = store
+            .list_messages_before_for_user(group.id, charlie.id, 5, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            charlie_before.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![4]
+        );
+        let charlie_sum = store
+            .list_user_conversation_summaries(charlie.id)
+            .await
+            .unwrap();
+        assert_eq!(charlie_sum[0].last_message.as_ref().map(|m| m.seq), Some(5));
+        assert_eq!(charlie_sum[0].unread_count, 2);
+        assert_eq!(
+            store
+                .get_attachment_max_message_seq(group.id, post_att_id)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+
+        // Removing charlie clears visible_from_seq; re-adding with visible_from_seq = 0 reveals all 5.
+        let mut without_charlie = store.get_conversation(group.id).await.unwrap().unwrap();
+        without_charlie.members.retain(|&id| id != charlie.id);
+        store
+            .remove_conversation_member(without_charlie.clone(), charlie.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_member_visible_from_seq(group.id, charlie.id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            store
+                .list_all_member_visibilities()
+                .await
+                .unwrap()
+                .iter()
+                .all(|v| v.user_id != charlie.id)
+        );
+
+        let mut readded = without_charlie.clone();
+        readded.share_history_with_new_members = true;
+        readded.members.push(charlie.id);
+        readded.members.sort();
+        store
+            .add_conversation_member(readded.clone(), charlie.id, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .get_member_visible_from_seq(group.id, charlie.id)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let charlie_all = store
+            .list_messages_for_user(group.id, charlie.id, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            charlie_all.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        let charlie_sum = store
+            .list_user_conversation_summaries(charlie.id)
+            .await
+            .unwrap();
+        assert_eq!(charlie_sum[0].unread_count, 5);
+        assert_eq!(charlie_sum[0].last_read_seq, 0);
+
+        store.shutdown().await;
+    }
+
+    // Reopen from disk and verify share_history_with_new_members & visibility persisted cleanly.
+    let reopened = CustomDbStore::open(&db_path).expect("reopen custom db");
+    let conv = reopened.get_conversation(group.id).await.unwrap().unwrap();
+    assert!(conv.share_history_with_new_members);
+    assert_eq!(
+        reopened
+            .get_member_visible_from_seq(group.id, charlie.id)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    reopened.shutdown().await;
+
+    // Pre-v6 Conversation JSON (without `share_history_with_new_members`) deserializes safely as false.
+    let legacy_json = serde_json::json!({
+        "id": Uuid::new_v4(),
+        "kind": "group",
+        "direct_key": null,
+        "name": "Legacy Group",
+        "creator_id": alice.id,
+        "members": [alice.id, bob.id],
+        "last_seq": 1,
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    let parsed: Conversation = serde_json::from_value(legacy_json).unwrap();
+    assert!(!parsed.share_history_with_new_members);
+}
+
+#[tokio::test]
+async fn custom_db_attachment_max_seq_sentinel_zero_and_linking() {
+    use messenger_server::models::{Attachment, AttachmentMeta, sha256_hex};
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("att_sentinel.db");
+    let store = CustomDbStore::open(&db_path).expect("open custom db");
+
+    let alice = User {
+        id: Uuid::new_v4(),
+        username: "alice".into(),
+        created_at: utc_now_micros(),
+    };
+    let bob = User {
+        id: Uuid::new_v4(),
+        username: "bob".into(),
+        created_at: utc_now_micros(),
+    };
+    store.put_user(alice.clone()).await.unwrap();
+    store.put_user(bob.clone()).await.unwrap();
+
+    let conv = Conversation {
+        id: Uuid::new_v4(),
+        kind: ConversationKind::Direct,
+        direct_key: Some(direct_conversation_key(alice.id, bob.id)),
+        name: None,
+        creator_id: None,
+        share_history_with_new_members: false,
+        members: vec![alice.id, bob.id],
+        last_seq: 1_000_000, // Large last_seq ensures O(1) sentinel avoids scanning.
+        created_at: utc_now_micros(),
+    };
+    store.put_conversation(conv.clone()).await.unwrap();
+
+    let png = b"\x89PNG\r\n\x1a\nsentinel-test".to_vec();
+    let att = Attachment {
+        meta: AttachmentMeta {
+            id: Uuid::new_v4(),
+            conversation_id: conv.id,
+            uploader_id: alice.id,
+            content_type: "image/png".into(),
+            filename: "unattached.png".into(),
+            byte_size: png.len() as i64,
+            sha256: sha256_hex(&png),
+            created_at: utc_now_micros(),
+        },
+        data: png,
+    };
+
+    // 1. Uploading an attachment seeds sentinel `"0"` in `att_msg_max_seq:{conv_id}:{att_id}`.
+    store.put_attachment(att.clone()).await.unwrap();
+    let sentinel_key = format!("att_msg_max_seq:{}:{}", conv.id, att.meta.id);
+    assert_eq!(
+        store.debug_get_raw_key(sentinel_key.clone()).await.unwrap(),
+        Some(b"0".to_vec()),
+        "put_attachment must seed sentinel 0"
+    );
+
+    // 2. Unattached lookup short-circuits on sentinel 0 in O(1) and returns Ok(None).
+    assert_eq!(
+        store
+            .get_attachment_max_message_seq(conv.id, att.meta.id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 3. Linking the attachment in a message overwrites sentinel 0 with the message's positive seq.
+    let msg = Message {
+        id: Uuid::new_v4(),
+        conversation_id: conv.id,
+        seq: 42,
+        sender_id: alice.id,
+        recipient_id: Some(bob.id),
+        content_type: "image/png".into(),
+        body: String::new(),
+        attachment: Some(att.meta.clone()),
+        created_at: utc_now_micros(),
+        delivered_at: None,
+    };
+    store.put_message(msg).await.unwrap();
+    assert_eq!(
+        store.debug_get_raw_key(sentinel_key.clone()).await.unwrap(),
+        Some(b"42".to_vec())
+    );
+    assert_eq!(
+        store
+            .get_attachment_max_message_seq(conv.id, att.meta.id)
+            .await
+            .unwrap(),
+        Some(42)
+    );
+
+    // 4. Replaying put_attachment (e.g. resumed backfill) never clobbers a positive seq back to 0.
+    store.put_attachment(att.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .get_attachment_max_message_seq(conv.id, att.meta.id)
+            .await
+            .unwrap(),
+        Some(42)
+    );
+
+    store.shutdown().await;
+}
+
+
 

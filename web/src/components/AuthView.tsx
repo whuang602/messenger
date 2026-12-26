@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ApiClientError, MessengerApi, validateBaseUrl } from '../api'
 import type { AuthResponse, HealthResponse } from '../types'
+import { formatUserError } from '../utils'
 
 const USERNAME_RE = /^[a-zA-Z0-9_.-]{2,32}$/
 const MIN_PASSWORD_LEN = 8
@@ -19,11 +20,13 @@ export function AuthView({
   const [mode, setMode] = useState<'login' | 'register'>('register')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [inviteCode, setInviteCode] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [usernameError, setUsernameError] = useState<string | null>(null)
   const [passwordError, setPasswordError] = useState<string | null>(null)
+  const [inviteCodeError, setInviteCodeError] = useState<string | null>(null)
   const [serverError, setServerError] = useState<string | null>(null)
   const usernameRef = useRef<HTMLInputElement | null>(null)
 
@@ -39,6 +42,11 @@ export function AuthView({
   const [serverDraft, setServerDraft] = useState(serverUrl)
   const [health, setHealth] = useState<HealthResponse | null>(null)
   const [healthError, setHealthError] = useState<string | null>(null)
+
+  const registrationMode = health?.registration_mode
+  const isInviteOnly = registrationMode === 'invite_only'
+  const isRegistrationDisabled = registrationMode === 'disabled'
+  const registerBlocked = mode === 'register' && isRegistrationDisabled
 
   useEffect(() => {
     let active = true
@@ -64,6 +72,8 @@ export function AuthView({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
+    if (registerBlocked) return
+
     const trimmed = username.trim()
     if (!USERNAME_RE.test(trimmed)) {
       setUsernameError(
@@ -84,6 +94,12 @@ export function AuthView({
         document.getElementById('auth-password')?.focus()
         return
       }
+      if (isInviteOnly && inviteCode.trim().length === 0) {
+        setInviteCodeError('Enter an invite code to create an account.')
+        setError(null)
+        document.getElementById('auth-invite-code')?.focus()
+        return
+      }
     } else if (password.length === 0) {
       setPasswordError('Enter your password to sign in.')
       setError(null)
@@ -91,6 +107,7 @@ export function AuthView({
       return
     }
     setPasswordError(null)
+    setInviteCodeError(null)
 
     setSubmitting(true)
     setError(null)
@@ -99,18 +116,23 @@ export function AuthView({
       const api = new MessengerApi(requestUrl)
       const res =
         mode === 'register'
-          ? await api.register(trimmed, password)
+          ? await api.register(trimmed, password, isInviteOnly ? inviteCode.trim() : undefined)
           : await api.login(trimmed, password)
       setPassword('')
+      setInviteCode('')
       onAuthenticated(res, requestUrl)
     } catch (err) {
       if (err instanceof ApiClientError) {
-        if (err.status === 409 && mode === 'register') {
+        if (err.status === 429 || err.code === 'rate_limited') {
+          setError(formatUserError(err, 'Too many attempts — please wait a moment and try again.'))
+        } else if (err.status === 409 && mode === 'register') {
           setError(`"${trimmed}" is already registered. Try signing in instead.`)
         } else if (err.status === 401 && mode === 'login') {
           setError('Invalid username or password.')
+        } else if (err.status === 403 && mode === 'register') {
+          setError(err.message || 'Registration is not allowed on this server.')
         } else {
-          setError(err.message)
+          setError(formatUserError(err, 'Unexpected error while authenticating.'))
         }
       } else {
         setError('Unexpected error while authenticating.')
@@ -157,6 +179,7 @@ export function AuthView({
               setError(null)
               setUsernameError(null)
               setPasswordError(null)
+              setInviteCodeError(null)
             }}
           >
             Create account
@@ -169,10 +192,12 @@ export function AuthView({
             onClick={() => {
               setMode('login')
               setPassword('')
+              setInviteCode('')
               setShowPassword(false)
               setError(null)
               setUsernameError(null)
               setPasswordError(null)
+              setInviteCodeError(null)
             }}
           >
             Sign in
@@ -180,6 +205,13 @@ export function AuthView({
         </div>
 
         <form className="auth-form" onSubmit={handleSubmit}>
+          {registerBlocked && (
+            <div id="auth-registration-disabled" className="alert alert-warn" role="status">
+              New account registration is currently disabled by the server administrator. Sign in
+              with an existing account instead.
+            </div>
+          )}
+
           <div className="field">
             <label htmlFor="auth-username">Username</label>
             <input
@@ -197,7 +229,7 @@ export function AuthView({
                 setUsername(e.target.value)
                 if (usernameError) setUsernameError(null)
               }}
-              disabled={submitting}
+              disabled={submitting || registerBlocked}
               aria-invalid={usernameError ? true : undefined}
               aria-describedby={
                 usernameError ? 'auth-username-hint auth-username-error' : 'auth-username-hint'
@@ -228,7 +260,7 @@ export function AuthView({
                   setPassword(e.target.value)
                   if (passwordError) setPasswordError(null)
                 }}
-                disabled={submitting}
+                disabled={submitting || registerBlocked}
                 aria-invalid={passwordError ? true : undefined}
                 aria-describedby={
                   passwordError ? 'auth-password-hint auth-password-error' : 'auth-password-hint'
@@ -238,7 +270,7 @@ export function AuthView({
                 type="button"
                 className="btn btn-ghost"
                 onClick={() => setShowPassword((prev) => !prev)}
-                disabled={submitting}
+                disabled={submitting || registerBlocked}
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
               >
                 {showPassword ? 'Hide' : 'Show'}
@@ -256,6 +288,42 @@ export function AuthView({
             </span>
           </div>
 
+          {mode === 'register' && isInviteOnly && (
+            <div className="field">
+              <label htmlFor="auth-invite-code">Invite code</label>
+              <input
+                id="auth-invite-code"
+                className="input"
+                type="text"
+                autoComplete="off"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="Enter invite code"
+                value={inviteCode}
+                onChange={(e) => {
+                  setInviteCode(e.target.value)
+                  if (inviteCodeError) setInviteCodeError(null)
+                }}
+                disabled={submitting}
+                aria-invalid={inviteCodeError ? true : undefined}
+                aria-describedby={
+                  inviteCodeError
+                    ? 'auth-invite-hint auth-invite-error'
+                    : 'auth-invite-hint'
+                }
+              />
+              {inviteCodeError && (
+                <span id="auth-invite-error" className="field-error" role="alert">
+                  {inviteCodeError}
+                </span>
+              )}
+              <span id="auth-invite-hint" className="field-hint">
+                Required by this server to create a new account.
+              </span>
+            </div>
+          )}
+
           {error && (
             <div className="alert alert-error" role="alert">
               {error}
@@ -266,7 +334,7 @@ export function AuthView({
             id="auth-submit-btn"
             className="btn btn-primary auth-submit"
             type="submit"
-            disabled={submitting}
+            disabled={submitting || registerBlocked}
           >
             {submitting
               ? 'Connecting…'

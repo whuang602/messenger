@@ -17,16 +17,16 @@ use uuid::Uuid;
 
 use crate::cli::args::{
     AdminTokenSource, Command, ConversationTarget, DEFAULT_PROFILE, DEFAULT_SERVER_URL,
-    GlobalOptions, GroupCommand, PasswordSource, help_text, parse_args,
+    GlobalOptions, GroupCommand, InviteCodeSource, PasswordSource, help_text, parse_args,
 };
 use crate::cli::client::{
     ApiClient, ClientError, is_cleartext_non_loopback, normalize_server_url,
 };
 use crate::cli::format::{
     format_audit_report, format_conversations, format_group_members, format_groups, format_health,
-    format_history_for, format_local_time, format_message_line, format_message_line_for,
-    format_users, format_validation_stats, format_watch_group_message, group_display_name,
-    sanitize_terminal_text,
+    format_history_for, format_history_visibility_detail, format_local_time, format_message_line,
+    format_message_line_for, format_users, format_validation_stats, format_watch_group_message,
+    group_display_name, sanitize_terminal_text,
 };
 use crate::cli::session::{
     SavedSession, default_config_dir, delete_session, load_session, save_session, validate_profile,
@@ -146,13 +146,23 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
         Command::Register {
             username,
             password_source,
+            invite_code_source,
         } => {
             let normalized = normalize_username(&username).map_err(CliFailure::error)?;
             let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
             let api = build_client(&server_url, ca_cert.as_deref())?;
             let password = resolve_password(password_source, true).await?;
             crypto::validate_password(&password).map_err(CliFailure::error)?;
-            let auth = api.register(&normalized, &password).await?;
+            let invite_code = resolve_invite_code(&api, invite_code_source).await?;
+            let auth = api
+                .register_with_invite_code(
+                    &normalized,
+                    &password,
+                    invite_code.as_deref().map(String::as_str),
+                )
+                .await?;
+            drop(invite_code);
+            drop(password);
             let saved = SavedSession {
                 server_url: api.base_url().to_string(),
                 token: auth.token.clone(),
@@ -685,7 +695,11 @@ async fn run_group_command(
     json_output: bool,
 ) -> Result<(), CliFailure> {
     match cmd {
-        GroupCommand::Create { name, members } => {
+        GroupCommand::Create {
+            name,
+            members,
+            share_history,
+        } => {
             let normalized_name = normalize_group_name(&name).map_err(CliFailure::error)?;
             let mut member_usernames = Vec::new();
             let mut member_ids = Vec::new();
@@ -705,6 +719,7 @@ async fn run_group_command(
                     &normalized_name,
                     &member_usernames,
                     &member_ids,
+                    share_history,
                 )
                 .await?;
             if json_output {
@@ -745,6 +760,10 @@ async fn run_group_command(
                     "Members ({}): {}",
                     conv.members.len(),
                     member_labels.join(", ")
+                );
+                println!(
+                    "History for new members: {}",
+                    format_history_visibility_detail(conv.share_history_with_new_members)
                 );
             }
             Ok(())
@@ -793,6 +812,7 @@ async fn run_group_command(
                     "conversation_id": target.id,
                     "name": target.name,
                     "creator_id": target.creator_id,
+                    "share_history_with_new_members": target.share_history_with_new_members,
                     "members": members_json,
                 }))?;
             } else {
@@ -886,6 +906,27 @@ async fn run_group_command(
                     "Renamed group ({}) from \"{old_name}\" to \"{}\"",
                     updated.id,
                     group_display_name(&updated)
+                );
+            }
+            Ok(())
+        }
+
+        GroupCommand::HistoryVisibility {
+            group,
+            share_history,
+        } => {
+            let target = resolve_group(api, saved, &group).await?;
+            let updated = api
+                .set_group_history_visibility(&saved.token, target.id, share_history)
+                .await?;
+            if json_output {
+                print_json(&updated)?;
+            } else {
+                println!(
+                    "Updated group \"{}\" ({}): history for new members is now {}",
+                    group_display_name(&updated),
+                    updated.id,
+                    format_history_visibility_detail(updated.share_history_with_new_members)
                 );
             }
             Ok(())
@@ -2022,14 +2063,94 @@ async fn resolve_password(
     }
 }
 
+async fn resolve_invite_code(
+    api: &ApiClient,
+    source: InviteCodeSource,
+) -> Result<Option<zeroize::Zeroizing<String>>, CliFailure> {
+    match source {
+        InviteCodeSource::File(path) => {
+            let meta = std::fs::symlink_metadata(&path).map_err(|err| {
+                CliFailure::error(format!(
+                    "failed to inspect invite code file '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CliFailure::error(format!(
+                    "invite code path '{}' must be a regular file (not a symlink)",
+                    path.display()
+                )));
+            }
+            let file = std::fs::File::open(&path).map_err(|err| {
+                CliFailure::error(format!(
+                    "failed to open invite code file '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            let raw = read_bounded_secret(file, &path.display().to_string(), "invite code")?;
+            let trimmed = zeroize::Zeroizing::new(raw.trim().to_string());
+            if trimmed.is_empty() {
+                return Err(CliFailure::error(format!(
+                    "invite code file '{}' is empty",
+                    path.display()
+                )));
+            }
+            Ok(Some(trimmed))
+        }
+        InviteCodeSource::EnvOrPrompt => {
+            if let Ok(env_code) = std::env::var("MESSENGER_INVITE_CODE") {
+                let env_code = zeroize::Zeroizing::new(env_code);
+                let trimmed = zeroize::Zeroizing::new(env_code.trim().to_string());
+                if !trimmed.is_empty() {
+                    return Ok(Some(trimmed));
+                }
+            }
+            if let Ok((_, health)) = api.health().await
+                && health.registration_mode == "invite_only"
+            {
+                if !io::stdin().is_terminal() {
+                    return Err(CliFailure::error(
+                        "server requires an invite code for registration: set MESSENGER_INVITE_CODE, pass --invite-code-file <PATH>, or run interactively in a terminal",
+                    ));
+                }
+                let raw = prompt_hidden_secret(
+                    "Invite code: ",
+                    "invite code",
+                    "set MESSENGER_INVITE_CODE or pass --invite-code-file <PATH>",
+                )
+                .await?;
+                let trimmed = zeroize::Zeroizing::new(raw.trim().to_string());
+                if trimmed.is_empty() {
+                    return Err(CliFailure::error("invite code cannot be empty"));
+                }
+                return Ok(Some(trimmed));
+            }
+            Ok(None)
+        }
+    }
+}
+
 fn strip_trailing_newline(s: &str) -> &str {
     s.strip_suffix("\r\n")
         .or_else(|| s.strip_suffix('\n'))
         .unwrap_or(s)
 }
 
-#[cfg(unix)]
 async fn prompt_hidden_password(prompt: &str) -> Result<zeroize::Zeroizing<String>, CliFailure> {
+    prompt_hidden_secret(
+        prompt,
+        "password",
+        "set MESSENGER_PASSWORD or pass --password-stdin / --password-file <PATH>",
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn prompt_hidden_secret(
+    prompt: &str,
+    secret_name: &str,
+    fallback_hint: &str,
+) -> Result<zeroize::Zeroizing<String>, CliFailure> {
     use std::process::Stdio;
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -2091,9 +2212,9 @@ async fn prompt_hidden_password(prompt: &str) -> Result<zeroize::Zeroizing<Strin
         .map(|s| s.success())
         .unwrap_or(false);
     if !disabled {
-        return Err(CliFailure::error(
-            "refusing to prompt for password because terminal echo could not be disabled; use --password-stdin or --password-file <PATH>",
-        ));
+        return Err(CliFailure::error(format!(
+            "refusing to prompt for {secret_name} because terminal echo could not be disabled; {fallback_hint}"
+        )));
     }
     let mut guard = EchoGuard {
         saved_state,
@@ -2107,7 +2228,7 @@ async fn prompt_hidden_password(prompt: &str) -> Result<zeroize::Zeroizing<Strin
     // blocking pool so exiting on Ctrl-C never hangs waiting for runtime drain.
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        .name("cli-password-prompt".into())
+        .name("cli-secret-prompt".into())
         .spawn(move || {
             let mut line = zeroize::Zeroizing::new(String::new());
             let res = io::stdin().read_line(&mut line).map(|_| line);
@@ -2115,7 +2236,7 @@ async fn prompt_hidden_password(prompt: &str) -> Result<zeroize::Zeroizing<Strin
         })
         .map_err(|err| {
             guard.restore();
-            CliFailure::error(format!("failed to start password prompt reader: {err}"))
+            CliFailure::error(format!("failed to start {secret_name} prompt reader: {err}"))
         })?;
 
     let line = tokio::select! {
@@ -2143,10 +2264,12 @@ async fn prompt_hidden_password(prompt: &str) -> Result<zeroize::Zeroizing<Strin
             match res {
                 Ok(Ok(line)) => line,
                 Ok(Err(err)) => {
-                    return Err(CliFailure::error(format!("failed to read password: {err}")));
+                    return Err(CliFailure::error(format!("failed to read {secret_name}: {err}")));
                 }
                 Err(_) => {
-                    return Err(CliFailure::error("password prompt reader terminated unexpectedly"));
+                    return Err(CliFailure::error(format!(
+                        "{secret_name} prompt reader terminated unexpectedly"
+                    )));
                 }
             }
         }
@@ -2158,10 +2281,14 @@ async fn prompt_hidden_password(prompt: &str) -> Result<zeroize::Zeroizing<Strin
 }
 
 #[cfg(not(unix))]
-async fn prompt_hidden_password(_prompt: &str) -> Result<zeroize::Zeroizing<String>, CliFailure> {
-    Err(CliFailure::error(
-        "refusing to prompt for password because terminal echo suppression is not supported on this platform; set MESSENGER_PASSWORD or pass --password-stdin / --password-file <PATH>",
-    ))
+async fn prompt_hidden_secret(
+    _prompt: &str,
+    secret_name: &str,
+    fallback_hint: &str,
+) -> Result<zeroize::Zeroizing<String>, CliFailure> {
+    Err(CliFailure::error(format!(
+        "refusing to prompt for {secret_name} because terminal echo suppression is not supported on this platform; {fallback_hint}"
+    )))
 }
 
 fn resolve_admin_token(

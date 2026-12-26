@@ -134,7 +134,11 @@ fn spawn_app(
 ) -> JoinHandle<()> {
     let app = build_router(AppState::with_admin_token(store, admin_token));
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     })
 }
 
@@ -144,6 +148,13 @@ impl TestServer {
     }
 
     async fn start_with_admin_token(admin_token: Option<&str>) -> Self {
+        Self::start_with_state(admin_token, |s| s).await
+    }
+
+    async fn start_with_state(
+        admin_token: Option<&str>,
+        configure: impl FnOnce(AppState) -> AppState,
+    ) -> Self {
         let base_db_url = base_database_url();
 
         // Create an isolated temporary PostgreSQL database for this test.
@@ -172,7 +183,18 @@ impl TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr: SocketAddr = listener.local_addr().expect("local addr");
         let admin_token = admin_token.map(str::to_string);
-        let server_task = spawn_app(listener, store.clone(), admin_token.clone());
+        let state = configure(AppState::with_admin_token(
+            store.clone(),
+            admin_token.clone(),
+        ));
+        let app = build_router(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
 
         Self {
             base_url: format!("http://{addr}"),
@@ -2764,6 +2786,26 @@ async fn image_transfer_security_rejects_svg_spoofed_oversized_unauthorized_and_
         .unwrap();
     assert_eq!(cross_conv.status(), StatusCode::FORBIDDEN);
 
+    // 5b. Unattached uploads are only downloadable by their uploader until linked to a message.
+    let bob_unattached_dl = server
+        .client
+        .get(server.url(&format!("/api/v1/attachments/{}", meta.id)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_unattached_dl.status(), StatusCode::FORBIDDEN);
+
+    let link_resp = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "conversation_id": conv_ab.id, "body": "secret image", "attachment_id": meta.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(link_resp.status(), StatusCode::CREATED);
+
     // 6. Corrupt attachment bytes in db-engine -> shadow read & audit detect drift and redact bytes.
     server
         .store
@@ -4029,7 +4071,9 @@ async fn group_chat_lifecycle_ws_fanout_images_read_cursors_and_audit() {
     }
     let dave_list = get_summaries(dave.token.clone()).await;
     assert_eq!(dave_list.conversations.len(), 1);
-    assert_eq!(dave_list.conversations[0].unread_count, 2);
+    // Groups default to share_history_with_new_members = false, so Dave sees no pre-join history.
+    assert_eq!(dave_list.conversations[0].unread_count, 0);
+    assert_eq!(dave_list.conversations[0].last_message, None);
 
     // 8. Owner (Alice) removes Charlie -> remaining members get ConversationUpdated,
     // Charlie receives ONLY ConversationRemoved (no updated member list leaked).
@@ -4441,7 +4485,13 @@ async fn group_chat_strict_authorization_and_validation() {
     // 6. Enforce MAX_GROUP_MEMBERS (64) limit on create & add.
     let mut bulk_users = Vec::with_capacity(64);
     for i in 0..64 {
-        bulk_users.push(server.register(&format!("bulk_u{i:02}")).await.user.id);
+        let user = messenger_server::models::User {
+            id: Uuid::new_v4(),
+            username: format!("bulk_u{i:02}"),
+            created_at: messenger_server::models::utc_now_micros(),
+        };
+        server.store.create_user(&user).await.unwrap();
+        bulk_users.push(user.id);
     }
     // 64 others + alice = 65 -> rejected with 400.
     assert_eq!(
@@ -5337,6 +5387,1147 @@ async fn group_chat_input_caps_invisible_names_and_creation_rate_limit() {
         audit.discrepancies
     );
 }
+
+#[tokio::test]
+async fn login_rate_limit_blocks_parallel_burst_and_isolates_client_ips() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::Service;
+
+    let server = TestServer::start().await;
+    let _alice = server.register("alice").await;
+    let _bob = server.register("bob").await;
+
+    // 1. Parallel burst of 20 simultaneous wrong-password guesses for alice over real TCP
+    //    must be capped strictly at 10 (10 x 401 + 10 x 429, never >10 x 401).
+    let burst_futs = (0..20).map(|i| {
+        let client = server.client.clone();
+        let url = server.url("/api/v1/auth/login");
+        async move {
+            client
+                .post(url)
+                .json(&json!({
+                    "username": "alice",
+                    "password": format!("wrong-burst-password-{i}")
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    });
+    let statuses = join_all(burst_futs).await;
+    let unauthorized_count = statuses
+        .iter()
+        .filter(|&&s| s == StatusCode::UNAUTHORIZED)
+        .count();
+    let throttled_count = statuses
+        .iter()
+        .filter(|&&s| s == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!(
+        unauthorized_count, 10,
+        "parallel login burst must never exceed 10 Argon2 verification attempts: {statuses:?}"
+    );
+    assert_eq!(
+        throttled_count, 10,
+        "remaining 10 burst requests must return 429 immediately: {statuses:?}"
+    );
+
+    // 2. Direct router invocation with distinct ConnectInfo<SocketAddr> IPs verifies:
+    //    (a) Attacker IP 198.51.100.10 gets blocked at 10 failures for alice,
+    //        while legitimate alice from 203.0.113.20 STILL logs in with 200 OK!
+    //    (b) Attacker IP 198.51.100.10 spraying 20 more usernames hits the 30/min per-IP
+    //        cap and gets 429 on bob, while bob from 203.0.113.20 still gets 200 OK!
+    let app = build_router(AppState::with_admin_token(
+        server.store.clone(),
+        Some(ADMIN_TOKEN.into()),
+    ));
+
+    let send_login_from_ip = |router: axum::Router, ip: [u8; 4], username: &str, password: &str| {
+        let mut svc = router;
+        let payload = serde_json::to_vec(&json!({
+            "username": username,
+            "password": password,
+        }))
+        .unwrap();
+        async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((ip, 44321))));
+            std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(&mut svc, cx))
+                .await
+                .unwrap();
+            svc.call(req).await.unwrap().status()
+        }
+    };
+
+    let attacker_ip = [198, 51, 100, 10];
+    let legit_ip = [203, 0, 113, 20];
+
+    for i in 0..10 {
+        assert_eq!(
+            send_login_from_ip(app.clone(), attacker_ip, "alice", &format!("bad-pw-{i}")).await,
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+    }
+    // 11th from attacker IP for alice is blocked with 429.
+    assert_eq!(
+        send_login_from_ip(app.clone(), attacker_ip, "alice", TEST_PASSWORD).await,
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    );
+    // Legitimate alice from a different IP is NOT locked out!
+    assert_eq!(
+        send_login_from_ip(app.clone(), legit_ip, "alice", TEST_PASSWORD).await,
+        axum::http::StatusCode::OK
+    );
+
+    // Spray 20 more wrong passwords across other usernames from attacker_ip (total 30 failures for IP).
+    for i in 0..20 {
+        let user = format!("spray_user_{i}");
+        assert_eq!(
+            send_login_from_ip(app.clone(), attacker_ip, &user, "spray-password-123").await,
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+    }
+    // 31st attempt from attacker_ip (even valid bob) hits per-IP 30/min limit -> 429.
+    assert_eq!(
+        send_login_from_ip(app.clone(), attacker_ip, "bob", TEST_PASSWORD).await,
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    );
+    // Legitimate bob from another IP still succeeds.
+    assert_eq!(
+        send_login_from_ip(app.clone(), legit_ip, "bob", TEST_PASSWORD).await,
+        axum::http::StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn registration_policy_open_invite_only_and_disabled() {
+    // 1. Default open registration mode.
+    let open_server = TestServer::start().await;
+    let health: Value = open_server
+        .client
+        .get(open_server.url("/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["registration_mode"], "open");
+    let _alice = open_server.register("alice").await;
+
+    // 2. Disabled registration mode (`ALLOW_REGISTRATION=false`).
+    let disabled_server = TestServer::start_with_state(Some(ADMIN_TOKEN), |s| {
+        s.with_allow_registration(false)
+            .with_registration_invite_code(Some("ignored-when-disabled".to_string().into()))
+    })
+    .await;
+    let health: Value = disabled_server
+        .client
+        .get(disabled_server.url("/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["registration_mode"], "disabled");
+
+    let reg_disabled = disabled_server
+        .client
+        .post(disabled_server.url("/api/v1/users/register"))
+        .json(&json!({
+            "username": "bob",
+            "password": TEST_PASSWORD,
+            "invite_code": "ignored-when-disabled"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_disabled.status(), StatusCode::FORBIDDEN);
+
+    // 3. Invite-only registration mode (`REGISTRATION_INVITE_CODE=...`).
+    let invite_server = TestServer::start_with_state(Some(ADMIN_TOKEN), |s| {
+        s.with_allow_registration(true)
+            .with_registration_invite_code(Some("pi-invite-2026".to_string().into()))
+    })
+    .await;
+    let health: Value = invite_server
+        .client
+        .get(invite_server.url("/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["registration_mode"], "invite_only");
+
+    // Missing invite code -> 403.
+    let missing_code = invite_server
+        .client
+        .post(invite_server.url("/api/v1/users/register"))
+        .json(&json!({ "username": "carol", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_code.status(), StatusCode::FORBIDDEN);
+
+    // Wrong invite code -> 403.
+    let wrong_code = invite_server
+        .client
+        .post(invite_server.url("/api/v1/users/register"))
+        .json(&json!({
+            "username": "carol",
+            "password": TEST_PASSWORD,
+            "invite_code": "wrong-code"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_code.status(), StatusCode::FORBIDDEN);
+
+    // Correct invite code -> 201 Created.
+    let valid_code = invite_server
+        .client
+        .post(invite_server.url("/api/v1/users/register"))
+        .json(&json!({
+            "username": "carol",
+            "password": TEST_PASSWORD,
+            "invite_code": "pi-invite-2026"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid_code.status(), StatusCode::CREATED);
+    let auth: AuthResponse = valid_code.json().await.unwrap();
+    assert_eq!(auth.user.username, "carol");
+
+    let audit = invite_server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn registration_per_ip_rate_limiting_and_invite_brute_force_protection() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use futures_util::future::join_all;
+    use std::net::SocketAddr;
+    use tower::Service;
+
+    let server = TestServer::start().await;
+
+    let send_register_from_ip = |router: axum::Router,
+                                 ip: [u8; 4],
+                                 username: &str,
+                                 password: &str,
+                                 invite_code: Option<&str>| {
+        let mut svc = router;
+        let mut body = json!({
+            "username": username,
+            "password": password,
+        });
+        if let Some(code) = invite_code {
+            body["invite_code"] = json!(code);
+        }
+        let payload = serde_json::to_vec(&body).unwrap();
+        async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/users/register")
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((ip, 44321))));
+            std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(&mut svc, cx))
+                .await
+                .unwrap();
+            svc.call(req).await.unwrap().status()
+        }
+    };
+
+    // 1. Invite-only mode: >10 failed invite-code attempts from one IP return 429
+    //    (checked BEFORE verifying the invite code), while a different IP is unaffected.
+    let invite_app = build_router(
+        AppState::with_admin_token(server.store.clone(), Some(ADMIN_TOKEN.into()))
+            .with_allow_registration(true)
+            .with_registration_invite_code(Some("secret-invite-42".to_string().into())),
+    );
+    let attacker_ip = [198, 51, 100, 10];
+    let legit_ip = [203, 0, 113, 20];
+
+    for i in 0..10 {
+        assert_eq!(
+            send_register_from_ip(
+                invite_app.clone(),
+                attacker_ip,
+                &format!("brute_{i}"),
+                TEST_PASSWORD,
+                Some(&format!("wrong-guess-{i}")),
+            )
+            .await,
+            axum::http::StatusCode::FORBIDDEN
+        );
+    }
+    // 11th attempt from attacker_ip is throttled with 429 even if it submits the right invite code!
+    assert_eq!(
+        send_register_from_ip(
+            invite_app.clone(),
+            attacker_ip,
+            "brute_valid_after_lockout",
+            TEST_PASSWORD,
+            Some("secret-invite-42"),
+        )
+        .await,
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    );
+    // Legitimate user from another IP is completely unaffected and registers cleanly.
+    assert_eq!(
+        send_register_from_ip(
+            invite_app.clone(),
+            legit_ip,
+            "legit_invite_user",
+            TEST_PASSWORD,
+            Some("secret-invite-42"),
+        )
+        .await,
+        axum::http::StatusCode::CREATED
+    );
+
+    // Parallel burst from a fresh attacker IP must also cap at 10 invite checks (remaining -> 429).
+    let burst_ip = [198, 51, 100, 99];
+    let burst_statuses = join_all((0..16).map(|i| {
+        let app = invite_app.clone();
+        async move {
+            send_register_from_ip(
+                app,
+                burst_ip,
+                &format!("burst_{i}"),
+                TEST_PASSWORD,
+                Some(&format!("burst-wrong-{i}")),
+            )
+            .await
+        }
+    }))
+    .await;
+    let forbidden = burst_statuses
+        .iter()
+        .filter(|&&s| s == axum::http::StatusCode::FORBIDDEN)
+        .count();
+    let throttled = burst_statuses
+        .iter()
+        .filter(|&&s| s == axum::http::StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!(forbidden, 10, "parallel burst statuses: {burst_statuses:?}");
+    assert_eq!(throttled, 6, "parallel burst statuses: {burst_statuses:?}");
+
+    // 2. Open mode: total registration attempts per IP capped at 20 / 60s; other IP unaffected.
+    let open_app = build_router(
+        AppState::with_admin_token(server.store.clone(), Some(ADMIN_TOKEN.into()))
+            .with_allow_registration(true),
+    );
+    let spam_ip = [192, 0, 2, 55];
+    let clean_ip = [192, 0, 2, 88];
+    for i in 0..20 {
+        // Use a short password so validation fails fast (400) while still counting against
+        // the 20/min per-IP total registration attempt bucket.
+        assert_eq!(
+            send_register_from_ip(open_app.clone(), spam_ip, &format!("spam_{i}"), "short", None)
+                .await,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        send_register_from_ip(open_app.clone(), spam_ip, "spam_21", TEST_PASSWORD, None).await,
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        send_register_from_ip(open_app.clone(), clean_ip, "clean_open_user", TEST_PASSWORD, None)
+            .await,
+        axum::http::StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn message_and_attachment_rate_limits_and_concurrent_storage_quota_507() {
+    // Part A: Message rate limit (5/min across HTTP + WS) & concurrent attachment disk quota (250 bytes).
+    let server = TestServer::start_with_state(Some(ADMIN_TOKEN), |s| {
+        s.with_max_messages_per_minute(5)
+            .with_max_attachments_per_minute(10)
+            .with_max_total_attachment_bytes(250)
+    })
+    .await;
+
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let conv = server.direct_conversation(&alice.token, "bob").await;
+
+    // 3 HTTP messages succeed (201).
+    for i in 0..3 {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/messages"))
+            .bearer_auth(&alice.token)
+            .json(&json!({ "conversation_id": conv.id, "body": format!("http-{i}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    // 2 WS messages succeed (MessageAck), bringing alice to 5/min.
+    let mut alice_ws = server.connect_ws(&alice.token).await;
+    for i in 0..2 {
+        alice_ws
+            .send(WsMsg::Text(
+                json!({
+                    "type": "send_message",
+                    "client_msg_id": format!("ws-ok-{i}"),
+                    "conversation_id": conv.id,
+                    "body": format!("ws-{i}")
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        match next_ws_frame(&mut alice_ws).await {
+            ServerWsMessage::MessageAck { client_msg_id, .. } => {
+                assert_eq!(client_msg_id.as_deref(), Some(format!("ws-ok-{i}").as_str()));
+            }
+            other => panic!("expected MessageAck, got {other:?}"),
+        }
+    }
+
+    // 6th message via HTTP -> 429 Too Many Requests.
+    let http_throttled = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "conversation_id": conv.id, "body": "over-limit-http" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 6th message via WS -> Error { code: "rate_limited" }.
+    alice_ws
+        .send(WsMsg::Text(
+            json!({
+                "type": "send_message",
+                "client_msg_id": "ws-throttled",
+                "conversation_id": conv.id,
+                "body": "over-limit-ws"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match next_ws_frame(&mut alice_ws).await {
+        ServerWsMessage::Error {
+            client_msg_id,
+            code,
+            ..
+        } => {
+            assert_eq!(client_msg_id.as_deref(), Some("ws-throttled"));
+            assert_eq!(code, "rate_limited");
+        }
+        other => panic!("expected rate_limited Error frame, got {other:?}"),
+    }
+
+    // Bob is unaffected by Alice's message rate limit.
+    let bob_ok = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&bob.token)
+        .json(&json!({ "conversation_id": conv.id, "body": "bob-still-allowed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_ok.status(), StatusCode::CREATED);
+
+    // Concurrent attachment uploads racing against a 250-byte global quota:
+    // Each valid PNG is exactly 100 bytes, so at most 2 (200 <= 250) can succeed
+    // and the remaining 4 MUST fail with 507 Insufficient Storage.
+    let mut png_100 = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_100.resize(100, 0x42);
+    let upload_futs = (0..6).map(|i| {
+        let client = server.client.clone();
+        let url = server.url(&format!("/api/v1/conversations/{}/images", conv.id));
+        let token = if i % 2 == 0 {
+            alice.token.clone()
+        } else {
+            bob.token.clone()
+        };
+        let payload = png_100.clone();
+        async move {
+            client
+                .post(url)
+                .bearer_auth(token)
+                .header("x-filename", format!("img_{i}.png"))
+                .body(payload)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    });
+    let upload_statuses = join_all(upload_futs).await;
+    let created_count = upload_statuses
+        .iter()
+        .filter(|&&s| s == StatusCode::CREATED)
+        .count();
+    let quota_exceeded_count = upload_statuses
+        .iter()
+        .filter(|&&s| s == StatusCode::INSUFFICIENT_STORAGE)
+        .count();
+    assert_eq!(
+        created_count, 2,
+        "exactly 2 x 100-byte uploads should fit in 250-byte quota: {upload_statuses:?}"
+    );
+    assert_eq!(
+        quota_exceeded_count, 4,
+        "remaining 4 concurrent uploads must return 507 Insufficient Storage: {upload_statuses:?}"
+    );
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+    assert_eq!(audit.attachments_checked, 2);
+
+    // Part B: Per-user attachment upload rate limit (3/min -> 4th returns 429).
+    let rate_server = TestServer::start_with_state(Some(ADMIN_TOKEN), |s| {
+        s.with_max_attachments_per_minute(3)
+            .with_max_total_attachment_bytes(0)
+    })
+    .await;
+    let u1 = rate_server.register("uploader1").await;
+    let u2 = rate_server.register("uploader2").await;
+    let c = rate_server.direct_conversation(&u1.token, "uploader2").await;
+
+    for i in 0..3 {
+        let resp = rate_server
+            .client
+            .post(rate_server.url(&format!("/api/v1/conversations/{}/images", c.id)))
+            .bearer_auth(&u1.token)
+            .header("x-filename", format!("ok_{i}.png"))
+            .body(png_100.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let att_throttled = rate_server
+        .client
+        .post(rate_server.url(&format!("/api/v1/conversations/{}/images", c.id)))
+        .bearer_auth(&u1.token)
+        .header("x-filename", "blocked.png")
+        .body(png_100.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(att_throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Second user is unaffected by u1's attachment rate limit.
+    let u2_ok = rate_server
+        .client
+        .post(rate_server.url(&format!("/api/v1/conversations/{}/images", c.id)))
+        .bearer_auth(&u2.token)
+        .header("x-filename", "u2_ok.png")
+        .body(png_100)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(u2_ok.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn group_pre_join_history_visibility_toggle_attachments_summaries_and_backfill() {
+    use messenger_server::models::AttachmentMeta;
+
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let charlie = server.register("charlie").await;
+    let dave = server.register("dave").await;
+    let eve = server.register("eve").await;
+
+    let pre_png = b"\x89PNG\r\n\x1a\nPRE-JOIN-SECRET-IMAGE".to_vec();
+    let post_png = b"\x89PNG\r\n\x1a\nPOST-JOIN-VISIBLE-IMAGE".to_vec();
+
+    // 1. Create group with default share_history_with_new_members (false).
+    let group: Conversation = server
+        .client
+        .post(server.url("/api/v1/conversations/group"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "name": "Secret Ops",
+            "member_ids": [bob.user.id]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!group.share_history_with_new_members);
+
+    // Alice uploads pre_att and sends msg 1 with it; Bob sends msg 2.
+    let pre_att: AttachmentMeta = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/images", group.id)))
+        .bearer_auth(&alice.token)
+        .header("x-filename", "pre_secret.png")
+        .body(pre_png.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let msg1: Message = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "conversation_id": group.id,
+            "body": "pre-join msg 1",
+            "attachment_id": pre_att.id
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(msg1.seq, 1);
+
+    let msg2: Message = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&bob.token)
+        .json(&json!({
+            "conversation_id": group.id,
+            "body": "pre-join msg 2"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(msg2.seq, 2);
+
+    // 2. Add Charlie while share_history_with_new_members == false.
+    let add_charlie = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/members", group.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "user_id": charlie.user.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_charlie.status(), StatusCode::OK);
+
+    // Charlie sees 0 prior messages (both default & before_seq queries).
+    let charlie_hist: MessagesListResponse = server
+        .client
+        .get(server.url(&format!("/api/v1/conversations/{}/messages", group.id)))
+        .bearer_auth(&charlie.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(charlie_hist.messages.is_empty());
+    assert!(!charlie_hist.has_more);
+
+    let charlie_before: MessagesListResponse = server
+        .client
+        .get(server.url(&format!(
+            "/api/v1/conversations/{}/messages?before_seq=10",
+            group.id
+        )))
+        .bearer_auth(&charlie.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(charlie_before.messages.is_empty());
+    assert!(!charlie_before.has_more);
+
+    // Charlie's conversation summary has last_message: None and unread_count: 0.
+    let charlie_convs: ConversationsListResponse = server
+        .client
+        .get(server.url("/api/v1/conversations"))
+        .bearer_auth(&charlie.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(charlie_convs.conversations.len(), 1);
+    assert_eq!(charlie_convs.conversations[0].last_message, None);
+    assert_eq!(charlie_convs.conversations[0].unread_count, 0);
+    assert_eq!(charlie_convs.conversations[0].last_read_seq, 2);
+    assert!(!charlie_convs.conversations[0].share_history_with_new_members);
+
+    // Charlie gets 403 trying to download pre-join attachment by UUID; Alice & Bob get 200.
+    assert_eq!(
+        server
+            .client
+            .get(server.url(&format!("/api/v1/attachments/{}", pre_att.id)))
+            .bearer_auth(&charlie.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .client
+            .get(server.url(&format!("/api/v1/attachments/{}", pre_att.id)))
+            .bearer_auth(&bob.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 3. Send post-join message 3 (with post_att) and message 4.
+    let post_att: AttachmentMeta = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/images", group.id)))
+        .bearer_auth(&alice.token)
+        .header("x-filename", "post_visible.png")
+        .body(post_png.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let msg3: Message = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "conversation_id": group.id,
+            "body": "post-join msg 3",
+            "attachment_id": post_att.id
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(msg3.seq, 3);
+
+    let msg4: Message = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&bob.token)
+        .json(&json!({
+            "conversation_id": group.id,
+            "body": "post-join msg 4"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(msg4.seq, 4);
+
+    // Charlie sees ONLY [3, 4], gets unread_count == 2, last_message == msg4, can download post_att,
+    // and still gets 403 on pre_att.
+    let charlie_hist2: MessagesListResponse = server
+        .client
+        .get(server.url(&format!("/api/v1/conversations/{}/messages", group.id)))
+        .bearer_auth(&charlie.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        charlie_hist2.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    let charlie_before4: MessagesListResponse = server
+        .client
+        .get(server.url(&format!(
+            "/api/v1/conversations/{}/messages?before_seq=4&limit=10",
+            group.id
+        )))
+        .bearer_auth(&charlie.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        charlie_before4.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert!(!charlie_before4.has_more);
+
+    let charlie_convs2: ConversationsListResponse = server
+        .client
+        .get(server.url("/api/v1/conversations"))
+        .bearer_auth(&charlie.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(charlie_convs2.conversations[0].unread_count, 2);
+    assert_eq!(
+        charlie_convs2.conversations[0]
+            .last_message
+            .as_ref()
+            .map(|m| m.seq),
+        Some(4)
+    );
+    let post_dl = server
+        .client
+        .get(server.url(&format!("/api/v1/attachments/{}", post_att.id)))
+        .bearer_auth(&charlie.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_dl.status(), StatusCode::OK);
+    assert_eq!(post_dl.bytes().await.unwrap().as_ref(), post_png.as_slice());
+
+    assert_eq!(
+        server
+            .client
+            .get(server.url(&format!("/api/v1/attachments/{}", pre_att.id)))
+            .bearer_auth(&charlie.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. PATCH /api/v1/conversations/{id} validation & toggle to share_history_with_new_members = true.
+    // Empty PATCH returns 400.
+    assert_eq!(
+        server
+            .client
+            .patch(server.url(&format!("/api/v1/conversations/{}", group.id)))
+            .bearer_auth(&alice.token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    // Non-owner cannot toggle -> 403.
+    assert_eq!(
+        server
+            .client
+            .patch(server.url(&format!("/api/v1/conversations/{}", group.id)))
+            .bearer_auth(&bob.token)
+            .json(&json!({ "share_history_with_new_members": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let mut bob_ws = server.connect_ws(&bob.token).await;
+    let toggled: Conversation = server
+        .client
+        .patch(server.url(&format!("/api/v1/conversations/{}", group.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "share_history_with_new_members": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(toggled.share_history_with_new_members);
+    assert_eq!(toggled.name.as_deref(), Some("Secret Ops"));
+
+    match next_ws_frame(&mut bob_ws).await {
+        ServerWsMessage::ConversationUpdated { conversation } => {
+            assert_eq!(conversation.id, group.id);
+            assert!(conversation.share_history_with_new_members);
+        }
+        other => panic!("expected ConversationUpdated on toggle, got {other:?}"),
+    }
+
+    // 5. Add Dave AFTER toggle -> Dave sees ALL 4 messages and BOTH attachments,
+    //    while Charlie retains their original pre-toggle visible_from_seq = 2.
+    assert_eq!(
+        server
+            .client
+            .post(server.url(&format!("/api/v1/conversations/{}/members", group.id)))
+            .bearer_auth(&alice.token)
+            .json(&json!({ "user_id": dave.user.id }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let dave_hist: MessagesListResponse = server
+        .client
+        .get(server.url(&format!("/api/v1/conversations/{}/messages", group.id)))
+        .bearer_auth(&dave.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        dave_hist.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    let dave_convs: ConversationsListResponse = server
+        .client
+        .get(server.url("/api/v1/conversations"))
+        .bearer_auth(&dave.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dave_convs.conversations[0].unread_count, 4);
+    assert_eq!(dave_convs.conversations[0].last_read_seq, 0);
+    assert_eq!(
+        server
+            .client
+            .get(server.url(&format!("/api/v1/attachments/{}", pre_att.id)))
+            .bearer_auth(&dave.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Previously restricted Charlie still cannot see seq 1-2 or pre_att.
+    let charlie_still_restricted: MessagesListResponse = server
+        .client
+        .get(server.url(&format!("/api/v1/conversations/{}/messages", group.id)))
+        .bearer_auth(&charlie.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        charlie_still_restricted
+            .messages
+            .iter()
+            .map(|m| m.seq)
+            .collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+
+    // 6. Group created with share_history_with_new_members: true from the start.
+    let open_group: Conversation = server
+        .client
+        .post(server.url("/api/v1/conversations/group"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "name": "Open History",
+            "member_ids": [bob.user.id],
+            "share_history_with_new_members": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(open_group.share_history_with_new_members);
+
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/messages"))
+            .bearer_auth(&alice.token)
+            .json(&json!({ "conversation_id": open_group.id, "body": "open-1" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url(&format!("/api/v1/conversations/{}/members", open_group.id)))
+            .bearer_auth(&alice.token)
+            .json(&json!({ "user_id": eve.user.id }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let eve_hist: MessagesListResponse = server
+        .client
+        .get(server.url(&format!(
+            "/api/v1/conversations/{}/messages",
+            open_group.id
+        )))
+        .bearer_auth(&eve.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        eve_hist.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    // 7. Full audit & live validation stats must be 100% IN SYNC with zero mismatches.
+    let stats = server.stats().await;
+    assert_eq!(stats.write_errors, 0, "write errors: {stats:?}");
+    assert_eq!(stats.read_mismatches, 0, "read mismatches: {stats:?}");
+    assert_eq!(stats.read_errors, 0, "read errors: {stats:?}");
+
+    let audit = server.audit().await;
+    assert!(
+        audit.in_sync,
+        "audit must be 100% in sync: {:?}",
+        audit.discrepancies
+    );
+
+    // 8. Fresh startup backfill from Postgres into empty db-engine preserves
+    //    share_history_with_new_members and visible_from_seq with 100% parity!
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let fresh_db_path = fresh_dir.path().join("backfilled_visibility.db");
+    let backfilled = open_store(&server.db_url, &fresh_db_path).await;
+    let summary = backfilled.backfill_custom_db_if_empty().await.unwrap();
+    assert!(!summary.skipped);
+
+    let backfilled_audit = backfilled.run_full_audit().await.unwrap();
+    assert!(
+        backfilled_audit.in_sync,
+        "backfilled store audit must be 100% in sync: {:?}",
+        backfilled_audit.discrepancies
+    );
+    // Verify shadow-read parity on backfilled store for restricted member Charlie.
+    let bf_charlie_msgs = backfilled
+        .list_messages_for_user(group.id, charlie.user.id, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        bf_charlie_msgs.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    let bf_charlie_sums = backfilled
+        .list_user_conversation_summaries(charlie.user.id)
+        .await
+        .unwrap();
+    assert_eq!(bf_charlie_sums[0].unread_count, 2);
+    let bf_stats = backfilled.validation_stats();
+    assert_eq!(bf_stats.read_mismatches, 0);
+    assert_eq!(bf_stats.read_errors, 0);
+    backfilled.shutdown().await;
+
+    // 9. Removing Charlie and re-adding Charlie while share_history_with_new_members == true
+    //    clears the old cutoff so Charlie now gets visible_from_seq = 0 and sees all 4 messages + pre_att.
+    assert_eq!(
+        server
+            .client
+            .delete(server.url(&format!(
+                "/api/v1/conversations/{}/members/{}",
+                group.id, charlie.user.id
+            )))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url(&format!("/api/v1/conversations/{}/members", group.id)))
+            .bearer_auth(&alice.token)
+            .json(&json!({ "user_id": charlie.user.id }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let charlie_readded_hist: MessagesListResponse = server
+        .client
+        .get(server.url(&format!("/api/v1/conversations/{}/messages", group.id)))
+        .bearer_auth(&charlie.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        charlie_readded_hist
+            .messages
+            .iter()
+            .map(|m| m.seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        server
+            .client
+            .get(server.url(&format!("/api/v1/attachments/{}", pre_att.id)))
+            .bearer_auth(&charlie.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let final_audit = server.audit().await;
+    assert!(
+        final_audit.in_sync,
+        "audit after remove+readd must stay 100% in sync: {:?}",
+        final_audit.discrepancies
+    );
+}
+
 
 
 

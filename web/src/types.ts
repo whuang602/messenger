@@ -20,6 +20,7 @@ export interface Conversation {
   members: string[]
   last_seq: number
   created_at: string
+  share_history_with_new_members?: boolean
   last_read_seq?: number
   unread_count?: number
   last_message?: Message | null
@@ -62,6 +63,8 @@ export interface UiMessage extends Message {
   local_error?: string
 }
 
+export type RegistrationMode = 'open' | 'invite_only' | 'disabled'
+
 export interface HealthResponse {
   status: 'ok' | 'degraded'
   postgres: string
@@ -69,6 +72,7 @@ export interface HealthResponse {
   online_users: number
   tls?: boolean
   encryption_at_rest?: boolean
+  registration_mode?: RegistrationMode
 }
 
 export interface MessagesListResponse {

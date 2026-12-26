@@ -104,10 +104,15 @@ where
             };
 
             let io = TokioIo::new(tls_stream);
-            let hyper_service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
-                let mut svc = service.clone();
-                async move { svc.call(request).await }
-            });
+            let hyper_service = hyper::service::service_fn(
+                move |mut request: Request<hyper::body::Incoming>| {
+                    request
+                        .extensions_mut()
+                        .insert(axum::extract::ConnectInfo(remote_addr));
+                    let mut svc = service.clone();
+                    async move { svc.call(request).await }
+                },
+            );
 
             let conn = Http1Builder::new()
                 .timer(TokioTimer::new())

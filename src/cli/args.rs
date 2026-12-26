@@ -33,6 +33,12 @@ pub enum PasswordSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InviteCodeSource {
+    EnvOrPrompt,
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationTarget {
     DirectOrId(String),
     Group(String),
@@ -43,6 +49,7 @@ pub enum GroupCommand {
     Create {
         name: String,
         members: Vec<String>,
+        share_history: bool,
     },
     List,
     Members {
@@ -60,6 +67,10 @@ pub enum GroupCommand {
         group: String,
         new_name: String,
     },
+    HistoryVisibility {
+        group: String,
+        share_history: bool,
+    },
     Leave {
         group: String,
     },
@@ -73,6 +84,7 @@ pub enum Command {
     Register {
         username: String,
         password_source: PasswordSource,
+        invite_code_source: InviteCodeSource,
     },
     Login {
         username: String,
@@ -230,14 +242,16 @@ where
             Command::Health
         }
         "register" => {
-            let (username, password_source) = parse_auth("register", sub_args)?;
+            let (username, password_source, invite_code_source) =
+                parse_auth("register", sub_args, true)?;
             Command::Register {
                 username,
                 password_source,
+                invite_code_source,
             }
         }
         "login" => {
-            let (username, password_source) = parse_auth("login", sub_args)?;
+            let (username, password_source, _) = parse_auth("login", sub_args, false)?;
             Command::Login {
                 username,
                 password_source,
@@ -308,9 +322,14 @@ fn ensure_no_args(cmd: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_auth(cmd: &str, args: &[String]) -> Result<(String, PasswordSource), String> {
+fn parse_auth(
+    cmd: &str,
+    args: &[String],
+    allow_invite_code: bool,
+) -> Result<(String, PasswordSource, InviteCodeSource), String> {
     let mut positional = Vec::new();
     let mut password_source: Option<PasswordSource> = None;
+    let mut invite_code_source: Option<InviteCodeSource> = None;
     let mut i = 0;
     let mut after_dd = false;
 
@@ -366,9 +385,49 @@ fn parse_auth(cmd: &str, args: &[String]) -> Result<(String, PasswordSource), St
                     i += 1;
                     continue;
                 }
+                "--invite-code" if allow_invite_code => {
+                    return Err(
+                        "--invite-code is disabled because CLI arguments expose secrets in process listings and shell history; use the interactive prompt, set MESSENGER_INVITE_CODE, or pass --invite-code-file <PATH>"
+                            .into(),
+                    );
+                }
+                _ if allow_invite_code && arg.starts_with("--invite-code=") => {
+                    return Err(
+                        "--invite-code is disabled because CLI arguments expose secrets in process listings and shell history; use the interactive prompt, set MESSENGER_INVITE_CODE, or pass --invite-code-file <PATH>"
+                            .into(),
+                    );
+                }
+                "--invite-code-file" if allow_invite_code => {
+                    if invite_code_source.is_some() {
+                        return Err("cannot specify --invite-code-file more than once".into());
+                    }
+                    let path = next_value(args, &mut i, arg)?;
+                    if path.is_empty() {
+                        return Err("missing file path for --invite-code-file".into());
+                    }
+                    invite_code_source = Some(InviteCodeSource::File(PathBuf::from(path)));
+                    continue;
+                }
+                _ if allow_invite_code && arg.starts_with("--invite-code-file=") => {
+                    if invite_code_source.is_some() {
+                        return Err("cannot specify --invite-code-file more than once".into());
+                    }
+                    let path = &arg["--invite-code-file=".len()..];
+                    if path.is_empty() {
+                        return Err("missing file path for --invite-code-file=".into());
+                    }
+                    invite_code_source = Some(InviteCodeSource::File(PathBuf::from(path)));
+                    i += 1;
+                    continue;
+                }
                 _ if arg.starts_with('-') => {
+                    let supported = if allow_invite_code {
+                        "--password-stdin, --password-file <PATH>, --invite-code-file <PATH>"
+                    } else {
+                        "--password-stdin, --password-file <PATH>"
+                    };
                     return Err(format!(
-                        "unknown option for `{cmd}` (supported options: --password-stdin, --password-file <PATH>)"
+                        "unknown option for `{cmd}` (supported options: {supported})"
                     ));
                 }
                 _ => {}
@@ -383,35 +442,56 @@ fn parse_auth(cmd: &str, args: &[String]) -> Result<(String, PasswordSource), St
     }
     if positional.len() > 1 {
         return Err(format!(
-            "unexpected extra argument for `{cmd}` (pass passwords via interactive prompt, --password-stdin, or --password-file — never as a CLI argument)"
+            "unexpected extra argument for `{cmd}` (pass secrets via interactive prompt, environment variables, --password-stdin, or --*-file — never as a CLI argument)"
         ));
     }
     Ok((
         positional.remove(0),
         password_source.unwrap_or(PasswordSource::EnvOrPrompt),
+        invite_code_source.unwrap_or(InviteCodeSource::EnvOrPrompt),
     ))
 }
 
 fn parse_group(args: &[String]) -> Result<Command, String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
-            "missing group subcommand: expected `create`, `list`, `members`, `add`, `remove`, `rename`, or `leave`. Run `messenger help group`."
+            "missing group subcommand: expected `create`, `list`, `members`, `add`, `remove`, `rename`, `history-visibility`, or `leave`. Run `messenger help group`."
                 .into(),
         );
     };
     let rest = &args[1..];
     match sub {
         "create" => {
-            let mut pos = collect_group_positionals("group create", rest)?;
+            let mut pos = Vec::new();
+            let mut share_history = false;
+            let mut after_dd = false;
+            for arg in rest {
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd {
+                    if arg == "--share-history" {
+                        share_history = true;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        return Err(format!("unknown option '{arg}' for `group create`"));
+                    }
+                }
+                pos.push(arg.clone());
+            }
             if pos.len() < 2 {
                 return Err(
-                    "usage: messenger group create <name> <@user1> [@user2 ...]".into(),
+                    "usage: messenger group create [--share-history] <name> <@user1> [@user2 ...]"
+                        .into(),
                 );
             }
             let name = pos.remove(0);
             Ok(Command::Group(GroupCommand::Create {
                 name,
                 members: pos,
+                share_history,
             }))
         }
         "list" | "ls" => {
@@ -454,6 +534,29 @@ fn parse_group(args: &[String]) -> Result<Command, String> {
             let new_name = pos.remove(0);
             Ok(Command::Group(GroupCommand::Rename { group, new_name }))
         }
+        "history-visibility" => {
+            let mut pos = collect_group_positionals("group history-visibility", rest)?;
+            if pos.len() != 2 {
+                return Err(
+                    "usage: messenger group history-visibility <group> <on|off>".into(),
+                );
+            }
+            let group = pos.remove(0);
+            let raw_mode = pos.remove(0);
+            let share_history = match raw_mode.trim().to_ascii_lowercase().as_str() {
+                "on" => true,
+                "off" => false,
+                other => {
+                    return Err(format!(
+                        "invalid history visibility '{other}': expected `on` or `off`"
+                    ));
+                }
+            };
+            Ok(Command::Group(GroupCommand::HistoryVisibility {
+                group,
+                share_history,
+            }))
+        }
         "leave" => {
             let mut pos = collect_group_positionals("group leave", rest)?;
             if pos.len() != 1 {
@@ -464,7 +567,7 @@ fn parse_group(args: &[String]) -> Result<Command, String> {
             }))
         }
         other => Err(format!(
-            "unknown group subcommand '{other}' (expected `create`, `list`, `members`, `add`, `remove`, `rename`, or `leave`)"
+            "unknown group subcommand '{other}' (expected `create`, `list`, `members`, `add`, `remove`, `rename`, `history-visibility`, or `leave`)"
         )),
     }
 }
@@ -975,15 +1078,22 @@ Usage: messenger register [OPTIONS] <username>
        messenger login [OPTIONS] <username>
 
 Authenticate with a username and password (Argon2id-verified on the server).
-Passwords are never accepted as CLI arguments. By default, reads
-MESSENGER_PASSWORD if set, or prompts interactively with hidden input.
+Passwords and invite codes are never accepted as CLI arguments. By default,
+reads MESSENGER_PASSWORD if set, or prompts interactively with hidden input.
+
+For `register` on invite-only servers, supply the invite code via
+MESSENGER_INVITE_CODE, --invite-code-file <PATH>, or the hidden interactive
+prompt (automatically shown when /health reports registration_mode=invite_only).
 
 Options:
-      --password-stdin        Read password from standard input
-      --password-file <PATH>  Read password from a regular file
+      --password-stdin           Read password from standard input
+      --password-file <PATH>     Read password from a regular file
+      --invite-code-file <PATH>  Read registration invite code from a regular file (`register` only)
 
 Examples:
   messenger register alice
+  MESSENGER_INVITE_CODE=... messenger register alice
+  messenger register alice --invite-code-file ~/.config/messenger/invite.txt
   messenger login alice --password-stdin < ~/.config/messenger/alice.pw
   messenger login alice --password-file ~/.config/messenger/alice.pw
 "
@@ -991,24 +1101,30 @@ Examples:
         Some("group") => "\
 Usage: messenger group <SUBCOMMAND> [ARGS]
 
-Create and manage group conversations (up to 64 members).
+Create and manage group conversations (up to 64 members). By default, newly
+added members only see messages sent after they join; pass --share-history
+on create or toggle it later with `history-visibility`.
 
 Subcommands:
-  create <name> <@u1> [@u2 ...]   Create a new group with the given members
-  list                            List your group conversations (alias: ls)
-  members <group>                 List members of a group (marks the owner)
-  add <group> <@username>         Add a member to a group (owner only)
-  remove <group> <@username>      Remove a member from a group (owner only; alias: rm)
-  rename <group> <new-name>       Rename a group (owner only)
-  leave <group>                   Leave a group (transfers ownership if you are the owner)
+  create [--share-history] <name> <@u1> [@u2 ...]
+                                      Create a new group with the given members
+  list                                List your group conversations (alias: ls)
+  members <group>                     List members and history visibility of a group
+  add <group> <@username>             Add a member to a group (owner only)
+  remove <group> <@username>          Remove a member from a group (owner only; alias: rm)
+  rename <group> <new-name>           Rename a group (owner only)
+  history-visibility <group> <on|off> Toggle pre-join history visibility for future joiners (owner only)
+  leave <group>                       Leave a group (transfers ownership if you are the owner)
 
 <group> accepts a group UUID or an exact/case-insensitive group name.
 
 Examples:
   messenger group create \"Design\" @bob @carol
+  messenger group create --share-history \"Design\" @bob @carol
   messenger group list
   messenger group members \"Design\"
   messenger group add \"Design\" @dave
+  messenger group history-visibility \"Design\" on
   messenger group rename \"Design\" \"Product Design\"
   messenger group leave \"Product Design\"
 "
@@ -1204,6 +1320,7 @@ mod tests {
             Command::Register {
                 username: "alice".into(),
                 password_source: PasswordSource::EnvOrPrompt,
+                invite_code_source: InviteCodeSource::EnvOrPrompt,
             }
         );
 
@@ -1213,6 +1330,39 @@ mod tests {
             Command::Register {
                 username: "alice".into(),
                 password_source: PasswordSource::Stdin,
+                invite_code_source: InviteCodeSource::EnvOrPrompt,
+            }
+        );
+
+        let reg_invite_file = parse_args([
+            "register",
+            "alice",
+            "--invite-code-file",
+            "/tmp/invite.txt",
+        ])
+        .unwrap();
+        assert_eq!(
+            reg_invite_file.command,
+            Command::Register {
+                username: "alice".into(),
+                password_source: PasswordSource::EnvOrPrompt,
+                invite_code_source: InviteCodeSource::File(PathBuf::from("/tmp/invite.txt")),
+            }
+        );
+
+        let reg_invite_eq = parse_args([
+            "register",
+            "--invite-code-file=/tmp/invite.txt",
+            "--password-file=/tmp/pw",
+            "alice",
+        ])
+        .unwrap();
+        assert_eq!(
+            reg_invite_eq.command,
+            Command::Register {
+                username: "alice".into(),
+                password_source: PasswordSource::File(PathBuf::from("/tmp/pw")),
+                invite_code_source: InviteCodeSource::File(PathBuf::from("/tmp/invite.txt")),
             }
         );
 
@@ -1229,6 +1379,25 @@ mod tests {
         assert!(parse_args(["register", "alice", "--password", "secret123"]).is_err());
         assert!(parse_args(["login", "alice", "--password=secret123"]).is_err());
         assert!(parse_args(["login", "alice", "-P", "secret123"]).is_err());
+        let invite_argv_err =
+            parse_args(["register", "alice", "--invite-code", "super-secret-inv"]).unwrap_err();
+        assert!(!invite_argv_err.contains("super-secret-inv"));
+        let invite_eq_err =
+            parse_args(["register", "alice", "--invite-code=super-secret-inv"]).unwrap_err();
+        assert!(!invite_eq_err.contains("super-secret-inv"));
+        assert!(parse_args(["register", "alice", "--invite-code-file="]).is_err());
+        assert!(
+            parse_args([
+                "register",
+                "alice",
+                "--invite-code-file",
+                "/tmp/a",
+                "--invite-code-file",
+                "/tmp/b"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["login", "alice", "--invite-code-file", "/tmp/inv"]).is_err());
         let unknown_flag_err = parse_args(["login", "alice", "-Psecret123"]).unwrap_err();
         assert!(!unknown_flag_err.contains("secret123"));
         let unknown_long_err = parse_args(["login", "alice", "--pass=secret123"]).unwrap_err();
@@ -1403,6 +1572,34 @@ mod tests {
             Command::Group(GroupCommand::Create {
                 name: "Design".into(),
                 members: vec!["@bob".into(), "carol".into()],
+                share_history: false,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "group",
+                "create",
+                "--share-history",
+                "Design",
+                "@bob",
+                "carol"
+            ])
+            .unwrap()
+            .command,
+            Command::Group(GroupCommand::Create {
+                name: "Design".into(),
+                members: vec!["@bob".into(), "carol".into()],
+                share_history: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["group", "create", "Design", "@bob", "--share-history"])
+                .unwrap()
+                .command,
+            Command::Group(GroupCommand::Create {
+                name: "Design".into(),
+                members: vec!["@bob".into()],
+                share_history: true,
             })
         );
         assert_eq!(
@@ -1442,6 +1639,26 @@ mod tests {
                 new_name: "Product Design".into(),
             })
         );
+        assert_eq!(
+            parse_args(["group", "history-visibility", "Design", "on"])
+                .unwrap()
+                .command,
+            Command::Group(GroupCommand::HistoryVisibility {
+                group: "Design".into(),
+                share_history: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["group", "history-visibility", "Design", "OFF"])
+                .unwrap()
+                .command,
+            Command::Group(GroupCommand::HistoryVisibility {
+                group: "Design".into(),
+                share_history: false,
+            })
+        );
+        assert!(parse_args(["group", "history-visibility", "Design", "maybe"]).is_err());
+        assert!(parse_args(["group", "history-visibility", "Design"]).is_err());
         assert_eq!(
             parse_args(["group", "leave", "Product Design"])
                 .unwrap()

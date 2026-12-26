@@ -3,9 +3,17 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use axum::http::HeaderValue;
+use zeroize::Zeroizing;
 
 use crate::crypto::DataCipher;
 use crate::storage::MirrorMode;
+
+/// Default per-user message send rate limit per minute (`0` disables).
+pub const DEFAULT_MAX_MESSAGES_PER_MINUTE: usize = 120;
+/// Default per-user image attachment upload rate limit per minute (`0` disables).
+pub const DEFAULT_MAX_ATTACHMENTS_PER_MINUTE: usize = 30;
+/// Default global attachment storage quota in bytes (1 GiB; `0` disables).
+pub const DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES: u64 = 1_073_741_824;
 
 /// Runtime configuration for the messenger server, loaded from environment variables.
 #[derive(Clone)]
@@ -39,6 +47,16 @@ pub struct Config {
     pub tls_cert_path: Option<PathBuf>,
     /// Optional PEM private key path (`TLS_KEY_PATH`) for native HTTPS / WSS.
     pub tls_key_path: Option<PathBuf>,
+    /// Whether new user registration (`POST /api/v1/users/register`) is allowed.
+    pub allow_registration: bool,
+    /// Optional invite code required to register when `allow_registration` is `true`.
+    pub registration_invite_code: Option<Zeroizing<String>>,
+    /// Maximum messages a single user may send per 60-second sliding window (`0` disables).
+    pub max_messages_per_minute: usize,
+    /// Maximum image attachments a single user may upload per 60-second sliding window (`0` disables).
+    pub max_attachments_per_minute: usize,
+    /// Maximum total bytes stored across all attachments (`0` disables).
+    pub max_total_attachment_bytes: u64,
 }
 
 impl std::fmt::Debug for Config {
@@ -63,6 +81,14 @@ impl std::fmt::Debug for Config {
             .field("data_cipher", &self.data_cipher)
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
+            .field("allow_registration", &self.allow_registration)
+            .field(
+                "registration_invite_code",
+                &self.registration_invite_code.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("max_messages_per_minute", &self.max_messages_per_minute)
+            .field("max_attachments_per_minute", &self.max_attachments_per_minute)
+            .field("max_total_attachment_bytes", &self.max_total_attachment_bytes)
             .finish()
     }
 }
@@ -204,6 +230,56 @@ impl Config {
             Err(_) => None,
         };
 
+        let allow_registration = match env::var("ALLOW_REGISTRATION") {
+            Ok(raw) => parse_bool_env("ALLOW_REGISTRATION", &raw)?,
+            Err(_) => true,
+        };
+
+        let registration_invite_code = match env::var("REGISTRATION_INVITE_CODE") {
+            Ok(raw) => {
+                let raw = Zeroizing::new(raw);
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() == raw.len() {
+                    Some(raw)
+                } else {
+                    Some(Zeroizing::new(trimmed.to_string()))
+                }
+            }
+            Err(_) => None,
+        };
+
+        let max_messages_per_minute = match env::var("MAX_MESSAGES_PER_MINUTE") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                trimmed
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid MAX_MESSAGES_PER_MINUTE '{trimmed}': {e}"))?
+            }
+            Err(_) => DEFAULT_MAX_MESSAGES_PER_MINUTE,
+        };
+
+        let max_attachments_per_minute = match env::var("MAX_ATTACHMENTS_PER_MINUTE") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                trimmed
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid MAX_ATTACHMENTS_PER_MINUTE '{trimmed}': {e}"))?
+            }
+            Err(_) => DEFAULT_MAX_ATTACHMENTS_PER_MINUTE,
+        };
+
+        let max_total_attachment_bytes = match env::var("MAX_TOTAL_ATTACHMENT_BYTES") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                trimmed
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid MAX_TOTAL_ATTACHMENT_BYTES '{trimmed}': {e}"))?
+            }
+            Err(_) => DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES,
+        };
+
         Ok(Self {
             bind_addr,
             database_url,
@@ -218,6 +294,11 @@ impl Config {
             data_cipher,
             tls_cert_path,
             tls_key_path,
+            allow_registration,
+            registration_invite_code,
+            max_messages_per_minute,
+            max_attachments_per_minute,
+            max_total_attachment_bytes,
         })
     }
 }
@@ -463,5 +544,34 @@ mod tests {
 
         let outside_db = base.path().join("messenger_custom.db");
         assert!(validate_static_dir(static_dir.to_str().unwrap(), &outside_db, None, None).is_err());
+    }
+
+    #[test]
+    fn config_debug_redacts_secrets() {
+        let cfg = Config {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            database_url: "postgres://user:super-secret-db-pass@localhost:5432/db".into(),
+            custom_db_path: PathBuf::from("./test.db"),
+            max_discrepancy_log: 200,
+            admin_token: Some("super-secret-admin-tok".into()),
+            allowed_origins: None,
+            mirror_mode: MirrorMode::Sync,
+            pg_max_connections: 16,
+            static_dir: None,
+            backfill_custom_db_on_start: true,
+            data_cipher: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            allow_registration: true,
+            registration_invite_code: Some(Zeroizing::new("super-secret-invite-code".into())),
+            max_messages_per_minute: DEFAULT_MAX_MESSAGES_PER_MINUTE,
+            max_attachments_per_minute: DEFAULT_MAX_ATTACHMENTS_PER_MINUTE,
+            max_total_attachment_bytes: DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-db-pass"));
+        assert!(!dbg.contains("super-secret-admin-tok"));
+        assert!(!dbg.contains("super-secret-invite-code"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

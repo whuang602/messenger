@@ -2,22 +2,28 @@
 
 The Rust backend (`messenger-server`) is built on `axum`, `tokio`, `sqlx`, `rustls`, and `time`. It handles 1-1 and group real-time messaging, lossless image attachments, authentication, transport/at-rest encryption, and 1-to-1 dual-database mirroring.
 
-## Group Chats API (`migrations/0005_group_chats.sql`, `src/routes/mod.rs`)
+## Group Chats API (`migrations/0005_group_chats.sql`, `migrations/0006_group_history_visibility.sql`, `src/routes/mod.rs`)
 
-Group conversations (`kind: "group"`) support 2–64 members, validated names (1–64 Unicode scalar values, max 128 UTF-8 bytes, no control/BiDi characters), owner permissions, and deterministic ownership transfer (promoting the smallest remaining member UUID if the owner leaves):
+Group conversations (`kind: "group"`) support 2–64 members, validated names (1–64 Unicode scalar values, max 128 UTF-8 bytes, no control/BiDi characters), owner permissions, per-group pre-join history visibility, and deterministic ownership transfer (promoting the smallest remaining member UUID if the owner leaves):
 
-- `POST /api/v1/conversations/group` — Create a group with `{ "name", "member_ids"?, "member_usernames"? }` (`201 Created`).
-- `PATCH /api/v1/conversations/{id}` — Rename a group with `{ "name" }` (owner-only).
+- `POST /api/v1/conversations/group` — Create a group with `{ "name", "member_ids"?, "member_usernames"?, "share_history_with_new_members"? }` (`201 Created`).
+- `PATCH /api/v1/conversations/{id}` — Rename a group and/or toggle pre-join history visibility with `{ "name"?, "share_history_with_new_members"? }` (owner-only).
 - `POST /api/v1/conversations/{id}/members` — Add a member with `{ "user_id"? | "username"? }` (owner-only).
 - `DELETE /api/v1/conversations/{id}/members/{user_id}` — Remove a member (owner-only) or leave a group (self-leave).
+- **Pre-Join History Visibility**: `share_history_with_new_members` defaults to `false` so newly added members only see messages and attachments sent after they join unless the group owner enables it on creation or via `PATCH /api/v1/conversations/{id}`.
 - **Messaging & Images**: `POST /api/v1/messages` (or WS `send_message`) accepts `conversation_id` without `recipient_id` and fans out live frames to all group members. Lossless image uploads (`POST /api/v1/conversations/{id}/images`) and downloads (`GET /api/v1/attachments/{id}`) work identically for groups.
-- **WebSocket Events**: `conversation_updated` (broadcast to current members on create, rename, add, or remove/ownership transfer) and `conversation_removed` (sent to a removed or departing member).
+- **WebSocket Events**: `conversation_updated` (broadcast to current members on create, rename, settings change, add, or remove/ownership transfer) and `conversation_removed` (sent to a removed or departing member).
 
 ## Security & Authentication
 
 - **Password Authentication (`src/crypto.rs`, `migrations/0004_auth_passwords.sql`)**:
   - Passwords (8–128 bytes) are hashed with **Argon2id** (`v0x13`, `m=19456 KiB`, `t=2`, `p=1`) and a 128-bit OS CSPRNG salt (`argon2` with `zeroize`).
-  - Constant-time verification with pre-warmed dummy verification on unknown usernames (anti-enumeration), PHC parameter bounds checks, isolated registration/login Argon2 concurrency semaphores, and per-username failed-login rate limiting (`429 Too Many Requests`).
+  - Constant-time verification with pre-warmed dummy verification on unknown usernames (anti-enumeration), PHC parameter bounds checks, isolated registration/login Argon2 concurrency semaphores, and failed-login rate limiting scoped by `(ip, username)` alongside per-IP and per-username caps (`429 Too Many Requests`).
+- **Registration Controls & Abuse Hardening (`src/config.rs`, `src/routes/mod.rs`, `docker-compose.yml`)**:
+  - Gate account creation via `ALLOW_REGISTRATION` (`true` by default) and `REGISTRATION_INVITE_CODE` (optional constant-time verified invite code passed as `invite_code` to `POST /api/v1/users/register`; returns `403 Forbidden` when disabled or invalid). `GET /health` exposes `registration_mode` (`"open"`, `"invite_only"`, or `"disabled"`).
+  - Per-user 60-second sliding-window rate limits cap message sends (`MAX_MESSAGES_PER_MINUTE`, default `120`) and image uploads (`MAX_ATTACHMENTS_PER_MINUTE`, default `30`), returning `429 Too Many Requests` (`0` disables).
+  - A global attachment storage quota (`MAX_TOTAL_ATTACHMENT_BYTES`, default `1073741824` / 1 GiB; `0` disables) caps cumulative stored image bytes across the server, returning `507 Insufficient Storage` when exceeded.
+  - `docker-compose.yml` binds PostgreSQL strictly to loopback (`127.0.0.1:5432:5432`) so the database port is not exposed on external network interfaces.
 - **Sessions & Single-Use WebSocket Tickets (`src/routes/mod.rs`, `src/routes/ws.rs`)**:
   - 256-bit OS CSPRNG bearer tokens are **SHA-256 hashed at rest** in both PostgreSQL and `db-engine` with a 30-day TTL (`expires_at`), startup expired-session sweeps, and instant WebSocket eviction on `POST /api/v1/auth/logout`.
   - Browser clients exchange their bearer token for a 30-second **single-use WebSocket ticket** via `POST /api/v1/auth/ws-ticket` (`GET /ws?ticket=...`, capped at 16 active tickets/user) so long-lived bearer tokens never appear in URLs. Native CLI clients authenticate via `Authorization: Bearer`.
@@ -47,6 +53,11 @@ Every write commits to **PostgreSQL** first, then mirrors 1-for-1 into the exter
 | `DATA_ENCRYPTION_KEY` | *(unset)* | 32-byte key (64 hex chars or base64) enabling AES-256-GCM at rest |
 | `TLS_CERT_PATH` / `TLS_KEY_PATH` | *(unset)* | PEM cert chain + private key enabling native HTTPS/WSS (`rustls`) |
 | `ADMIN_TOKEN` | *(unset)* | Bearer token enabling `/api/v1/storage/*` parity & audit endpoints |
+| `ALLOW_REGISTRATION` | `true` | Set `false` to disable new user registration (`403`) |
+| `REGISTRATION_INVITE_CODE` | *(unset)* | Optional invite code required by `POST /api/v1/users/register` (`403` on mismatch) |
+| `MAX_MESSAGES_PER_MINUTE` | `120` | Per-user message send rate limit per minute (`429`; `0` disables) |
+| `MAX_ATTACHMENTS_PER_MINUTE` | `30` | Per-user image upload rate limit per minute (`429`; `0` disables) |
+| `MAX_TOTAL_ATTACHMENT_BYTES` | `1073741824` (1 GiB) | Global attachment storage quota in bytes (`507`; `0` disables) |
 | `STATIC_DIR` | *(unset)* | Optional built `web/dist` directory served on the same origin |
 | `ALLOWED_ORIGINS` | `*` | Comma-separated CORS allowlist (set explicitly in production) |
 | `MIRROR_MODE` | `sync` | `sync`, `async`, or `write_only` |

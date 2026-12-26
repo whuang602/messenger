@@ -158,7 +158,8 @@ pub fn format_health(server_url: &str, h: &HealthStatus) -> String {
          Online users: {}\n\
          db-engine:    {}\n\
          TLS:          {}\n\
-         At-rest enc:  {}",
+         At-rest enc:  {}\n\
+         Registration: {}",
         sanitize_terminal_text(server_url, false),
         sanitize_terminal_text(&h.status, false),
         sanitize_terminal_text(&h.postgres, false),
@@ -169,7 +170,8 @@ pub fn format_health(server_url: &str, h: &HealthStatus) -> String {
             "enabled (AES-256-GCM)"
         } else {
             "disabled"
-        }
+        },
+        sanitize_terminal_text(&h.registration_mode, false),
     )
 }
 
@@ -270,17 +272,30 @@ pub fn format_conversations(
     lines.join("\n")
 }
 
+pub fn format_history_visibility_short(share_history: bool) -> &'static str {
+    if share_history { "shared" } else { "new-only" }
+}
+
+pub fn format_history_visibility_detail(share_history: bool) -> &'static str {
+    if share_history {
+        "on (shared — new members see prior messages)"
+    } else {
+        "off (new-only — new members only see messages sent after joining)"
+    }
+}
+
 pub fn format_groups(groups: &[ConversationSummary]) -> String {
     if groups.is_empty() {
         return "No group conversations yet. Create one with `messenger group create <name> <@user1> [@user2 ...]`.".into();
     }
     let mut lines = Vec::with_capacity(groups.len() + 1);
     lines.push(format!(
-        "{:<26} {:<8} {:<7} {:<17} GROUP ID",
-        "NAME", "MEMBERS", "UNREAD", "LAST ACTIVITY"
+        "{:<26} {:<8} {:<7} {:<10} {:<17} GROUP ID",
+        "NAME", "MEMBERS", "UNREAD", "HISTORY", "LAST ACTIVITY"
     ));
     for g in groups {
         let name = group_display_name(&g.conversation);
+        let history = format_history_visibility_short(g.share_history_with_new_members);
         let activity_ts = g
             .last_message
             .as_ref()
@@ -292,10 +307,11 @@ pub fn format_groups(groups: &[ConversationSummary]) -> String {
             format_local_time(activity_ts)
         );
         lines.push(format!(
-            "{:<26} {:<8} {:<7} {:<17} {}",
+            "{:<26} {:<8} {:<7} {:<10} {:<17} {}",
             name,
             g.members.len(),
             g.unread_count,
+            history,
             activity,
             g.id
         ));
@@ -322,8 +338,12 @@ pub fn format_group_members(
         })
     });
 
-    let mut lines = Vec::with_capacity(ordered.len() + 2);
+    let mut lines = Vec::with_capacity(ordered.len() + 3);
     lines.push(format!("Group: {name} ({}) — {count} {unit}", conv.id));
+    lines.push(format!(
+        "History for new members: {}",
+        format_history_visibility_detail(conv.share_history_with_new_members)
+    ));
     lines.push(format!("{:<30} {:<38} ROLE", "USERNAME", "ID"));
     for uid in ordered {
         let base = users_by_id
@@ -732,6 +752,7 @@ mod tests {
                 direct_key: Some(format!("{me}:{peer}")),
                 name: None,
                 creator_id: None,
+                share_history_with_new_members: false,
                 members: vec![me, peer],
                 last_seq: 3,
                 created_at: utc_now_micros(),
@@ -833,6 +854,7 @@ mod tests {
             direct_key: None,
             name: Some("Design \x1b[31mTeam\x1b[0m".into()),
             creator_id: Some(alice),
+            share_history_with_new_members: false,
             members: vec![alice, bob, carol],
             last_seq: 4,
             created_at: utc_now_micros(),
@@ -853,13 +875,24 @@ mod tests {
         let groups_out = format_groups(std::slice::from_ref(&summary));
         assert!(!groups_out.contains('\x1b'));
         assert!(groups_out.contains("Design Team"));
+        assert!(groups_out.contains("new-only"));
         assert!(groups_out.contains(&group_id.to_string()));
 
         let members_out = format_group_members(&group_conv, alice, &users);
         assert!(!members_out.contains('\x1b'));
+        assert!(members_out.contains("History for new members: off (new-only"));
         assert!(members_out.contains("@alice (owner) (you)"));
         assert!(members_out.contains("@bob"));
         assert!(members_out.contains("@carol"));
+
+        let mut shared_conv = group_conv.clone();
+        shared_conv.share_history_with_new_members = true;
+        let mut shared_summary = summary.clone();
+        shared_summary.conversation = shared_conv.clone();
+        let shared_groups_out = format_groups(std::slice::from_ref(&shared_summary));
+        assert!(shared_groups_out.contains("shared"));
+        let shared_members_out = format_group_members(&shared_conv, alice, &users);
+        assert!(shared_members_out.contains("History for new members: on (shared"));
 
         // Group history lines always show @sender (including self) and omit 1-1 ✓✓ receipts.
         let group_line = format_message_line_for(&msg, alice, &users, true);

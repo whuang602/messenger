@@ -24,7 +24,7 @@ Build a lean, security-first, **self-hostable private messenger** designed to ru
 ### Manual Setup
 
 ```bash
-# 1. Start PostgreSQL and the server (applies migrations automatically)
+# 1. Start PostgreSQL (bound to loopback 127.0.0.1:5432:5432) and the server (applies migrations automatically)
 docker compose up -d
 export DATABASE_URL="postgres://messenger:messenger_dev_password@localhost:5432/messenger"
 cargo run
@@ -42,7 +42,7 @@ To serve the web app directly from `messenger-server` on a single origin, build 
 
 Nuanced configuration, security controls, CLI workflows, and testing instructions live in each component's directory:
 
-- **[`src/README.md`](src/README.md)** — Core server, 1-1 & group REST/WebSocket APIs, Argon2id auth, native TLS, AES-256-GCM at-rest encryption, mirrored storage (`db-engine`), environment variables, and CI/testing.
-- **[`src/cli/README.md`](src/cli/README.md)** — Native `messenger` CLI usage, `messenger group` / `--group` workflows, `--ca-cert` TLS pinning, lossless `--image` send/download, profiles, and `admin` parity commands.
+- **[`src/README.md`](src/README.md)** — Core server, 1-1 & group REST/WebSocket APIs (including per-group `share_history_with_new_members`, default `false`), Argon2id auth & `(ip, username)` login rate limiting, `ALLOW_REGISTRATION` / `REGISTRATION_INVITE_CODE`, message/attachment rate limits & storage quotas, native TLS, AES-256-GCM at-rest encryption, mirrored storage (`db-engine`), environment variables, and CI/testing.
+- **[`src/cli/README.md`](src/cli/README.md)** — Native `messenger` CLI usage, invite-code registration (`MESSENGER_INVITE_CODE` / `--invite-code-file`), `messenger group` / `--share-history` / `group history-visibility` workflows, `--ca-cert` TLS pinning, lossless `--image` send/download, profiles, and `admin` parity commands.
 - **[`web/README.md`](web/README.md)** — React/TypeScript web client architecture, group creation modal & info drawer, single-use WS tickets, lossless images, mobile support, and npm security checks.
 - **[`scripts/README.md`](scripts/README.md)** — Fresh-machine bootstrap script flags, Docker vs. native PostgreSQL modes, and Raspberry Pi setup.

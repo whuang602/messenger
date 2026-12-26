@@ -323,6 +323,10 @@ export function upsertConversation(list: Conversation[], incoming: Conversation)
   const merged: Conversation = {
     ...existing,
     ...incoming,
+    share_history_with_new_members:
+      incoming.share_history_with_new_members !== undefined
+        ? incoming.share_history_with_new_members
+        : existing.share_history_with_new_members,
     last_seq: Math.max(existing.last_seq, incoming.last_seq),
     last_read_seq:
       incoming.last_read_seq !== undefined && existing.last_read_seq !== undefined
@@ -384,6 +388,10 @@ export function mergeRefreshedConversations(
       merged.push({
         ...serverConv,
         ...localConv,
+        share_history_with_new_members:
+          localConv.share_history_with_new_members !== undefined
+            ? localConv.share_history_with_new_members
+            : serverConv.share_history_with_new_members,
         last_seq: Math.max(localConv.last_seq, serverConv.last_seq),
         last_read_seq:
           localConv.last_read_seq !== undefined && serverConv.last_read_seq !== undefined
@@ -513,4 +521,40 @@ export function generateClientMsgId(): string {
     return crypto.randomUUID()
   }
   return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+/**
+ * Formats an API or runtime error into a clear user-facing message, mapping
+ * rate-limit (429 / `rate_limited`) and attachment storage-quota (507) responses
+ * to actionable guidance.
+ */
+export function formatUserError(err: unknown, fallback: string): string {
+  if (typeof err === 'object' && err !== null) {
+    const status =
+      'status' in err && typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : undefined
+    const code =
+      'code' in err && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : undefined
+    if (status === 507 || code === 'storage_quota_exceeded' || code === 'insufficient_storage') {
+      return 'Server attachment storage quota has been reached. Try a smaller image or contact the server administrator.'
+    }
+    if (status === 429 || code === 'rate_limited' || code === 'too_many_requests') {
+      return 'Too many requests — please wait a moment and try again.'
+    }
+  }
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
+/** Formats a server WebSocket error frame into a friendly message. */
+export function formatWsError(code: string, message: string): string {
+  if (code === 'rate_limited' || code === 'too_many_requests') {
+    return 'You are sending messages too quickly. Please wait a moment and try again.'
+  }
+  if (code === 'storage_quota_exceeded' || code === 'insufficient_storage') {
+    return 'Server attachment storage quota has been reached. Try a smaller image or contact the server administrator.'
+  }
+  return message || 'Request failed.'
 }

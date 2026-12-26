@@ -12,14 +12,21 @@ cargo install --path . --bin messenger
 
 Sessions are stored per named profile in owner-only `0600` files under `~/.config/messenger/profiles/` (atomic writes, symlink/permission checks on load).
 
-Passwords are **never** accepted as CLI arguments (rejected to prevent exposure via `ps`/shell history). Supply passwords via:
+Passwords and registration invite codes are **never** accepted as CLI arguments (rejected to prevent exposure via `ps`/shell history). Supply passwords via:
 - Interactive hidden terminal prompt (default; disables echo via `stty` and restores it cleanly on exit or Ctrl-C/`SIGTERM`)
 - `--password-stdin`
 - `--password-file <path>`
 - `MESSENGER_PASSWORD` environment variable
 
+For `messenger register` against an invite-only server (`registration_mode: "invite_only"`), supply the invite code via:
+- `MESSENGER_INVITE_CODE` environment variable (trimmed and zeroized after use)
+- `--invite-code-file <path>` (regular file only, trimmed and zeroized after use)
+- Automatic hidden interactive prompt when neither is set and `GET /health` reports `registration_mode == "invite_only"`
+
 ```bash
 messenger --server https://127.0.0.1:8080 --ca-cert ./ca.pem --profile alice register alice
+MESSENGER_INVITE_CODE="..." messenger --server https://127.0.0.1:8080 --profile alice register alice
+messenger --server https://127.0.0.1:8080 --profile bob register bob --invite-code-file ~/.config/messenger/invite.txt
 messenger --server https://127.0.0.1:8080 --ca-cert ./ca.pem --profile alice login alice
 messenger --profile alice logout
 ```
@@ -51,13 +58,16 @@ messenger --profile alice watch
 
 ## Group Chats
 
-Manage groups with `messenger group <subcommand>` and target groups in `send`, `history`, `read`, or `chat` via `--group <id-or-name>` (resolves by UUID or exact/case-insensitive name; ambiguous names fail listing matching IDs):
+Manage groups with `messenger group <subcommand>` and target groups in `send`, `history`, `read`, or `chat` via `--group <id-or-name>` (resolves by UUID or exact/case-insensitive name; ambiguous names fail listing matching IDs). By default, newly added members only see messages sent after they join (`share_history_with_new_members: false`); pass `--share-history` on create or toggle it later with `group history-visibility <group> <on|off>`. Both `group list` and `group members` display the group's current history-visibility setting (and `--json` includes `share_history_with_new_members`):
 
 ```bash
-# Create, inspect, and manage group membership
+# Create, inspect, and manage group membership & pre-join history visibility
 messenger --profile alice group create "Design" @bob @carol
+messenger --profile alice group create --share-history "Open Archive" @bob @carol
 messenger --profile alice group list
 messenger --profile alice group members "Design"
+messenger --profile alice group history-visibility "Design" on
+messenger --profile alice group history-visibility "Design" off
 messenger --profile alice group add "Design" @dave
 messenger --profile alice group remove "Design" @dave
 messenger --profile alice group rename "Design" "Product Design"

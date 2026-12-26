@@ -274,12 +274,16 @@ async fn handle_socket(
                                 "websocket send_message internal error"
                             );
                         }
+                        let code = match err {
+                            AppError::TooManyRequests(_) => "rate_limited",
+                            _ => err.code(),
+                        };
                         worker_state.hub.send_to_conn(
                             user_id,
                             conn_id,
                             ServerWsMessage::Error {
                                 client_msg_id,
-                                code: err.code().to_string(),
+                                code: code.to_string(),
                                 message: err.client_message(),
                             },
                         );

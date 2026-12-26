@@ -32,6 +32,12 @@ pub struct HealthStatus {
     pub tls: bool,
     #[serde(default)]
     pub encryption_at_rest: bool,
+    #[serde(default = "default_registration_mode")]
+    pub registration_mode: String,
+}
+
+fn default_registration_mode() -> String {
+    "open".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,10 +269,24 @@ impl ApiClient {
         username: &str,
         password: &str,
     ) -> Result<AuthResponse, ClientError> {
+        self.register_with_invite_code(username, password, None)
+            .await
+    }
+
+    pub async fn register_with_invite_code(
+        &self,
+        username: &str,
+        password: &str,
+        invite_code: Option<&str>,
+    ) -> Result<AuthResponse, ClientError> {
+        let mut payload = json!({ "username": username, "password": password });
+        if let Some(code) = invite_code {
+            payload["invite_code"] = json!(code);
+        }
         let resp = self
             .http
             .post(self.url("/api/v1/users/register"))
-            .json(&json!({ "username": username, "password": password }))
+            .json(&payload)
             .send()
             .await
             .map_err(|err| ClientError::Network(err.to_string()))?;
@@ -397,8 +417,12 @@ impl ApiClient {
         name: &str,
         member_usernames: &[String],
         member_ids: &[Uuid],
+        share_history_with_new_members: bool,
     ) -> Result<Conversation, ClientError> {
-        let mut payload = json!({ "name": name });
+        let mut payload = json!({
+            "name": name,
+            "share_history_with_new_members": share_history_with_new_members,
+        });
         if !member_usernames.is_empty() {
             payload["member_usernames"] = json!(member_usernames);
         }
@@ -427,6 +451,25 @@ impl ApiClient {
             .patch(self.url(&format!("/api/v1/conversations/{conversation_id}")))
             .bearer_auth(token)
             .json(&json!({ "name": name }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn set_group_history_visibility(
+        &self,
+        token: &str,
+        conversation_id: Uuid,
+        share_history_with_new_members: bool,
+    ) -> Result<Conversation, ClientError> {
+        let resp = self
+            .http
+            .patch(self.url(&format!("/api/v1/conversations/{conversation_id}")))
+            .bearer_auth(token)
+            .json(&json!({
+                "share_history_with_new_members": share_history_with_new_members,
+            }))
             .send()
             .await
             .map_err(|err| ClientError::Network(err.to_string()))?;

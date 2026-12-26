@@ -25,6 +25,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tls_enabled = config.tls_cert_path.is_some() && config.tls_key_path.is_some();
     let encryption_at_rest = config.data_cipher.is_some();
 
+    let registration_mode = if !config.allow_registration {
+        "disabled"
+    } else if config.registration_invite_code.is_some() {
+        "invite_only"
+    } else {
+        "open"
+    };
+
     tracing::info!(
         bind_addr = %config.bind_addr,
         custom_db_path = %config.custom_db_path.display(),
@@ -36,6 +44,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backfill_custom_db_on_start = config.backfill_custom_db_on_start,
         tls_enabled,
         encryption_at_rest,
+        registration_mode,
+        max_messages_per_minute = config.max_messages_per_minute,
+        max_attachments_per_minute = config.max_attachments_per_minute,
+        max_total_attachment_bytes = config.max_total_attachment_bytes,
         "starting messenger-server"
     );
 
@@ -104,7 +116,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state = AppState::with_admin_token(mirrored.clone(), config.admin_token)
-        .with_tls_enabled(tls_enabled);
+        .with_tls_enabled(tls_enabled)
+        .with_allow_registration(config.allow_registration)
+        .with_registration_invite_code(config.registration_invite_code)
+        .with_max_messages_per_minute(config.max_messages_per_minute)
+        .with_max_attachments_per_minute(config.max_attachments_per_minute)
+        .with_max_total_attachment_bytes(config.max_total_attachment_bytes);
     let shutdown_hub = state.hub.clone();
     crypto::warm_up_dummy_hash();
     let app = build_router_with_options(
@@ -146,9 +163,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tls::serve_tls(listener, app, tls_config, wait_shutdown).await?;
     } else {
         tracing::info!(addr = %local_addr, "listening for HTTP and WebSocket connections");
-        axum::serve(listener, app)
-            .with_graceful_shutdown(wait_shutdown)
-            .await?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_shutdown)
+        .await?;
     }
 
     tracing::info!("closing remaining websocket connections and shutting down storage");
