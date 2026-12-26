@@ -430,7 +430,7 @@ async fn mark_delivered_reports_not_found_and_put_message_preserves_delivered_at
     );
 
     // A repeated mark keeps the first timestamp (idempotent).
-    let later = first_ts + chrono::Duration::seconds(60);
+    let later = first_ts + time::Duration::seconds(60);
     let again = store
         .mark_message_delivered(msg.id, later)
         .await

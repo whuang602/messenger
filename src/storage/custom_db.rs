@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use db_engine::Engine;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -113,7 +113,7 @@ pub enum MirrorWrite {
     PutMessage(Message),
     MarkDelivered {
         message_id: Uuid,
-        delivered_at: DateTime<Utc>,
+        delivered_at: OffsetDateTime,
     },
     PutReadCursor(ReadCursor),
     PutAttachment(Attachment),
@@ -377,7 +377,7 @@ impl CustomDbStore {
 
     /// Removes all sessions whose `expires_at` is missing or at/before `now`,
     /// returning the number of session records deleted.
-    pub async fn delete_expired_sessions(&self, now: DateTime<Utc>) -> StorageResult<usize> {
+    pub async fn delete_expired_sessions(&self, now: OffsetDateTime) -> StorageResult<usize> {
         self.exec(move |engine| ops::delete_expired_sessions(engine, now))
             .await
     }
@@ -450,7 +450,7 @@ impl CustomDbStore {
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
-        delivered_at: DateTime<Utc>,
+        delivered_at: OffsetDateTime,
     ) -> StorageResult<Option<Message>> {
         self.exec(move |engine| ops::mark_message_delivered(engine, message_id, delivered_at))
             .await
@@ -792,7 +792,7 @@ pub(crate) mod ops {
 
     pub(crate) fn delete_expired_sessions(
         engine: &mut Engine,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> StorageResult<usize> {
         let tokens: Vec<String> = get_json(engine, SESSIONS_INDEX_KEY)?.unwrap_or_default();
         if tokens.is_empty() {
@@ -1067,7 +1067,7 @@ pub(crate) mod ops {
     pub(crate) fn mark_message_delivered(
         engine: &mut Engine,
         message_id: Uuid,
-        delivered_at: DateTime<Utc>,
+        delivered_at: OffsetDateTime,
     ) -> StorageResult<Message> {
         let Some(mut msg) = get_json::<Message>(engine, &msg_key(message_id))? else {
             return Err(StorageError::NotFound(format!(

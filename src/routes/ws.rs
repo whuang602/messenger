@@ -7,7 +7,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
@@ -93,7 +93,7 @@ async fn handle_socket(
     state: AppState,
     user: User,
     session_token_hash: String,
-    expires_at: DateTime<Utc>,
+    expires_at: OffsetDateTime,
 ) {
     let user_id = user.id;
     let (mut ws_sender, mut ws_receiver) = socket.split();

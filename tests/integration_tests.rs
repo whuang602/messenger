@@ -3445,8 +3445,8 @@ async fn expired_session_is_rejected_with_401() {
     let expired_session = Session {
         token: crypto::hash_session_token(&raw_expired),
         user_id: alice.user.id,
-        created_at: utc_now_micros() - chrono::Duration::days(31),
-        expires_at: Some(utc_now_micros() - chrono::Duration::seconds(5)),
+        created_at: utc_now_micros() - time::Duration::days(31),
+        expires_at: Some(utc_now_micros() - time::Duration::seconds(5)),
     };
     server.store.create_session(&expired_session).await.unwrap();
 
@@ -3675,7 +3675,7 @@ async fn migrate_purges_pre_v4_custom_db_sessions_and_keeps_audit_in_sync() {
         .put_session(Session {
             token: "legacy-raw-token-no-expiry".into(),
             user_id: Uuid::new_v4(),
-            created_at: now - chrono::Duration::days(10),
+            created_at: now - time::Duration::days(10),
             expires_at: None,
         })
         .await
@@ -3685,8 +3685,8 @@ async fn migrate_purges_pre_v4_custom_db_sessions_and_keeps_audit_in_sync() {
         .put_session(Session {
             token: "legacy-raw-token-with-expiry".into(),
             user_id: Uuid::new_v4(),
-            created_at: now - chrono::Duration::days(1),
-            expires_at: Some(now + chrono::Duration::days(29)),
+            created_at: now - time::Duration::days(1),
+            expires_at: Some(now + time::Duration::days(29)),
         })
         .await
         .unwrap();
@@ -3716,7 +3716,7 @@ async fn migrate_purges_pre_v4_custom_db_sessions_and_keeps_audit_in_sync() {
         token: crypto::hash_session_token(&crypto::generate_session_token()),
         user_id: user.id,
         created_at: utc_now_micros(),
-        expires_at: Some(utc_now_micros() + chrono::Duration::days(30)),
+        expires_at: Some(utc_now_micros() + time::Duration::days(30)),
     };
     store.create_session(&post_v4_session).await.unwrap();
 

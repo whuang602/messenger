@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -166,7 +166,7 @@ impl PostgresStore {
     pub async fn create_session(&self, session: &Session) -> StorageResult<()> {
         let expires_at = session
             .expires_at
-            .unwrap_or_else(|| session.created_at + chrono::Duration::days(30));
+            .unwrap_or_else(|| session.created_at + time::Duration::days(30));
         sqlx::query(
             "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
         )
@@ -205,7 +205,7 @@ impl PostgresStore {
 
     /// Deletes all sessions whose `expires_at` is at or before `now`, returning
     /// the number of rows removed.
-    pub async fn delete_expired_sessions(&self, now: DateTime<Utc>) -> StorageResult<u64> {
+    pub async fn delete_expired_sessions(&self, now: OffsetDateTime) -> StorageResult<u64> {
         let res = sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
             .bind(now)
             .execute(&self.pool)
@@ -568,7 +568,7 @@ impl PostgresStore {
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
-        delivered_at: DateTime<Utc>,
+        delivered_at: OffsetDateTime,
     ) -> StorageResult<Option<DeliveryUpdate>> {
         let updated = sqlx::query(
             "WITH updated AS (

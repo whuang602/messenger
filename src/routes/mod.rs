@@ -18,7 +18,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -127,7 +127,7 @@ impl AppState {
     pub async fn authenticate_session(
         &self,
         raw_token: &str,
-    ) -> Result<(User, String, DateTime<Utc>), AppError> {
+    ) -> Result<(User, String, OffsetDateTime), AppError> {
         let token_hash = crypto::hash_session_token(raw_token);
         let session = self
             .store
@@ -216,7 +216,7 @@ impl AppState {
     pub async fn consume_ws_ticket(
         &self,
         raw_ticket: &str,
-    ) -> Result<(User, String, DateTime<Utc>), AppError> {
+    ) -> Result<(User, String, OffsetDateTime), AppError> {
         let ticket_hash = crypto::hash_session_token(raw_ticket);
         let now = Instant::now();
 
@@ -1113,7 +1113,7 @@ async fn register_user(
         token: crypto::hash_session_token(&raw_token),
         user_id: user.id,
         created_at: now,
-        expires_at: Some(now + chrono::Duration::days(SESSION_TTL_DAYS)),
+        expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
     };
     state.store.create_session(&session).await?;
 
@@ -1182,7 +1182,7 @@ async fn login_user(
         token: crypto::hash_session_token(&raw_token),
         user_id: user.id,
         created_at: now,
-        expires_at: Some(now + chrono::Duration::days(SESSION_TTL_DAYS)),
+        expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
     };
     state.store.create_session(&session).await?;
 

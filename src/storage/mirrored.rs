@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use db_engine::Engine;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -467,7 +467,7 @@ impl MirroredStore {
         let this = self.clone();
         let mut session = session.clone();
         if session.expires_at.is_none() {
-            session.expires_at = Some(session.created_at + chrono::Duration::days(30));
+            session.expires_at = Some(session.created_at + time::Duration::days(30));
         }
         detached(async move {
             let t0 = Instant::now();
@@ -752,7 +752,7 @@ impl MirroredStore {
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
-        delivered_at: DateTime<Utc>,
+        delivered_at: OffsetDateTime,
     ) -> StorageResult<Option<DeliveryUpdate>> {
         let this = self.clone();
         detached(async move {

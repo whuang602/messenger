@@ -2,9 +2,9 @@ pub mod custom_db;
 pub mod mirrored;
 pub mod postgres;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::models::Message;
@@ -131,7 +131,8 @@ pub enum DiscrepancyKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscrepancyEvent {
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub timestamp: OffsetDateTime,
     pub operation: String,
     pub kind: DiscrepancyKind,
     pub key_or_id: String,
@@ -178,7 +179,8 @@ pub struct AuditDiscrepancy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditReport {
-    pub checked_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub checked_at: OffsetDateTime,
     pub in_sync: bool,
     pub users_checked: usize,
     pub sessions_checked: usize,
@@ -199,5 +201,5 @@ pub struct NewMessage {
     pub content_type: String,
     pub body: String,
     pub attachment_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
