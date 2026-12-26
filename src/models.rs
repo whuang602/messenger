@@ -1,6 +1,6 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Maximum accepted raw image upload size (10 MiB).
@@ -86,9 +86,11 @@ pub fn sanitize_attachment_filename(raw: Option<&str>, content_type: &str) -> St
 ///
 /// PostgreSQL `TIMESTAMPTZ` stores microsecond precision, so truncating here ensures
 /// exact 1-to-1 equality between PostgreSQL and `db-engine` records.
-pub fn utc_now_micros() -> DateTime<Utc> {
-    let micros = Utc::now().timestamp_micros();
-    DateTime::from_timestamp_micros(micros).expect("valid UTC timestamp")
+pub fn utc_now_micros() -> OffsetDateTime {
+    let now = OffsetDateTime::now_utc();
+    let nanos = (now.nanosecond() / 1_000) * 1_000;
+    now.replace_nanosecond(nanos)
+        .expect("valid microsecond UTC timestamp")
 }
 
 /// Validates and normalizes a username.
@@ -174,14 +176,16 @@ pub fn direct_conversation_key(a: Uuid, b: Uuid) -> String {
 pub struct User {
     pub id: Uuid,
     pub username: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub token: String,
     pub user_id: Uuid,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,7 +233,8 @@ pub struct Conversation {
     /// Always kept sorted ascending so comparisons across storage engines are deterministic.
     pub members: Vec<Uuid>,
     pub last_seq: i64,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 impl Conversation {
@@ -288,7 +293,8 @@ pub struct AttachmentMeta {
     pub filename: String,
     pub byte_size: i64,
     pub sha256: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Complete image attachment including raw lossless bytes.
@@ -311,8 +317,10 @@ pub struct Message {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<AttachmentMeta>,
-    pub created_at: DateTime<Utc>,
-    pub delivered_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub delivered_at: Option<OffsetDateTime>,
 }
 
 /// Frames sent from a client over the WebSocket connection.
@@ -358,7 +366,8 @@ pub enum ServerWsMessage {
     Delivered {
         message_id: Uuid,
         conversation_id: Uuid,
-        delivered_at: DateTime<Utc>,
+        #[serde(with = "time::serde::rfc3339")]
+        delivered_at: OffsetDateTime,
     },
     ReadUpdated {
         conversation_id: Uuid,

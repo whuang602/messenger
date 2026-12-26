@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use db_engine::Engine;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -111,7 +111,7 @@ pub enum MirrorWrite {
     PutMessage(Message),
     MarkDelivered {
         message_id: Uuid,
-        delivered_at: DateTime<Utc>,
+        delivered_at: OffsetDateTime,
     },
     PutReadCursor(ReadCursor),
     PutAttachment(Attachment),
@@ -417,7 +417,7 @@ impl CustomDbStore {
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
-        delivered_at: DateTime<Utc>,
+        delivered_at: OffsetDateTime,
     ) -> StorageResult<Option<Message>> {
         self.exec(move |engine| ops::mark_message_delivered(engine, message_id, delivered_at))
             .await
@@ -944,7 +944,7 @@ pub(crate) mod ops {
     pub(crate) fn mark_message_delivered(
         engine: &mut Engine,
         message_id: Uuid,
-        delivered_at: DateTime<Utc>,
+        delivered_at: OffsetDateTime,
     ) -> StorageResult<Message> {
         let Some(mut msg) = get_json::<Message>(engine, &msg_key(message_id))? else {
             return Err(StorageError::NotFound(format!(
