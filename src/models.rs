@@ -201,15 +201,23 @@ impl ConversationKind {
     }
 }
 
-impl TryFrom<&str> for ConversationKind {
-    type Error = String;
+impl std::str::FromStr for ConversationKind {
+    type Err = String;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "direct" => Ok(ConversationKind::Direct),
             "group" => Ok(ConversationKind::Group),
             other => Err(format!("unknown conversation kind '{other}'")),
         }
+    }
+}
+
+impl TryFrom<&str> for ConversationKind {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
