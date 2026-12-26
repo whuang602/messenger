@@ -1344,8 +1344,18 @@ async fn login_issues_new_tokens_and_bearer_scheme_is_case_insensitive() {
     let server = TestServer::start().await;
     let registered = server.register("alice").await;
 
+    // Login rejects leading/trailing whitespace instead of silently trimming it.
+    let padded = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .json(&json!({ "username": "  ALICE " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(padded.status(), StatusCode::BAD_REQUEST);
+
     // Login is case-insensitive on the username and issues a fresh working token.
-    let session = server.login("  ALICE ").await;
+    let session = server.login("ALICE").await;
     assert_eq!(session.user.id, registered.user.id);
     assert_eq!(session.user.username, "alice");
     assert_ne!(session.token, registered.token);
@@ -2138,8 +2148,8 @@ async fn unified_multi_surface_sync_own_message_fanout_read_cursors_and_summarie
 
     // 5. Bob connects two surfaces (receives queued offline messages + Alice gets Delivered).
     let mut bob_a = server.connect_ws(&bob.token).await;
-    let mut bob_b = server.connect_ws(&bob.token).await;
     let _ = drain_ws_frames(&mut bob_a, NO_FRAME_WINDOW).await;
+    let mut bob_b = server.connect_ws(&bob.token).await;
     let _ = drain_ws_frames(&mut bob_b, NO_FRAME_WINDOW).await;
     let _ = drain_ws_frames(&mut alice_a, NO_FRAME_WINDOW).await;
     let _ = drain_ws_frames(&mut alice_b, NO_FRAME_WINDOW).await;
@@ -2231,6 +2241,93 @@ async fn unified_multi_surface_sync_own_message_fanout_read_cursors_and_summarie
     assert_eq!(stats.write_errors, 0, "stats: {stats:?}");
     assert_eq!(stats.read_mismatches, 0, "stats: {stats:?}");
     assert_eq!(stats.read_errors, 0, "stats: {stats:?}");
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn rejects_padded_usernames_and_invisible_only_unicode_messages() {
+    let server = TestServer::start().await;
+
+    // Leading/trailing whitespace in usernames must be rejected with 400 (not trimmed).
+    for bad_username in [" alice", "alice ", "  alice  ", "\talice"] {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/users/register"))
+            .json(&json!({ "username": bad_username }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for username {bad_username:?}"
+        );
+    }
+
+    // Valid mixed-case ASCII username still normalizes to lowercase.
+    let alice = server.register("Alice_Valid").await;
+    assert_eq!(alice.user.username, "alice_valid");
+    let bob = server.register("bob_valid").await;
+
+    // Invisible-only Unicode payloads must be rejected over REST with 400.
+    let invisible_bodies = [
+        "\u{200b}",
+        "\u{200b}\u{200c}\u{200d}",
+        "\u{feff}",
+        "\u{3164}",
+        "\u{2800}",
+        " \u{00a0}\u{200b}\u{feff} ",
+    ];
+    for body in invisible_bodies {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/messages"))
+            .bearer_auth(&alice.token)
+            .json(&json!({ "recipient_id": bob.user.id, "body": body }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for invisible-only body {body:?}"
+        );
+    }
+
+    // Invisible-only payloads must also be rejected over WebSocket.
+    let mut alice_ws = server.connect_ws(&alice.token).await;
+    ws_send(
+        &mut alice_ws,
+        json!({
+            "type": "send_message",
+            "client_msg_id": "inv-1",
+            "recipient_id": bob.user.id,
+            "body": "\u{200b}\u{feff}"
+        }),
+    )
+    .await;
+    match next_ws_frame(&mut alice_ws).await {
+        ServerWsMessage::Error {
+            client_msg_id,
+            code,
+            ..
+        } => {
+            assert_eq!(client_msg_id.as_deref(), Some("inv-1"));
+            assert_eq!(code, "bad_request");
+        }
+        other => panic!("expected bad_request WS error for invisible body, got {other:?}"),
+    }
+
+    // Visible text containing ZWSP or ZWJ emojis is still preserved verbatim.
+    let zwj_msg = server
+        .send_message(
+            &alice.token,
+            json!({ "recipient_id": bob.user.id, "body": "a\u{200b}b 👨‍👩‍👧‍👦" }),
+        )
+        .await;
+    assert_eq!(zwj_msg.body, "a\u{200b}b 👨‍👩‍👧‍👦");
 
     let audit = server.audit().await;
     assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);

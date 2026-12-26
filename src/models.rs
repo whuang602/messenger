@@ -12,17 +12,17 @@ pub fn utc_now_micros() -> DateTime<Utc> {
 }
 
 /// Validates and normalizes a username.
+///
+/// Rejects leading/trailing whitespace, non-ASCII characters, and disallowed
+/// punctuation rather than silently trimming whitespace. Uppercase ASCII
+/// letters are normalized to lowercase.
 pub fn normalize_username(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if !trimmed.is_ascii() {
+    if !raw.is_ascii() {
         return Err(
             "username may only contain ASCII letters, digits, '_', '-', and '.'".into(),
         );
     }
-    let normalized = trimmed.to_ascii_lowercase();
-    if normalized.len() < 2 || normalized.len() > 32 {
-        return Err("username must be between 2 and 32 characters".into());
-    }
+    let normalized = raw.to_ascii_lowercase();
     if !normalized
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
@@ -31,7 +31,54 @@ pub fn normalize_username(raw: &str) -> Result<String, String> {
             "username may only contain ASCII letters, digits, '_', '-', and '.'".into(),
         );
     }
+    if normalized.len() < 2 || normalized.len() > 32 {
+        return Err("username must be between 2 and 32 characters".into());
+    }
     Ok(normalized)
+}
+
+/// Returns `true` if `c` is whitespace, a control character, or an invisible/blank
+/// Unicode format character that carries no visible glyph on its own.
+pub fn is_invisible_or_blank_char(c: char) -> bool {
+    if c.is_whitespace() || c.is_control() {
+        return true;
+    }
+    matches!(
+        c,
+        // Soft hyphen, Combining Grapheme Joiner, Arabic Letter Mark
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            // Hangul Choseong/Jungseong Fillers
+            | '\u{115F}'..='\u{1160}'
+            // Khmer Vowel Inherent Aq / Aa
+            | '\u{17B4}'..='\u{17B5}'
+            // Mongolian Vowel Separator
+            | '\u{180E}'
+            // Zero-width space/joiners, LRM/RLM
+            | '\u{200B}'..='\u{200F}'
+            // BiDi embeddings/overrides/pop
+            | '\u{202A}'..='\u{202E}'
+            // Word joiner, invisible math operators, BiDi isolates, deprecated format chars
+            | '\u{2060}'..='\u{206F}'
+            // Braille Pattern Blank (renders visually empty)
+            | '\u{2800}'
+            // Hangul Filler & Halfwidth Hangul Filler
+            | '\u{3164}'
+            | '\u{FFA0}'
+            // Variation selectors (non-rendering on their own)
+            | '\u{FE00}'..='\u{FE0F}'
+            // BOM / Zero-Width No-Break Space
+            | '\u{FEFF}'
+            // Unicode Tags & Variation Selectors Supplement
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// Returns `true` if `body` contains at least one visible (non-blank, non-invisible) character.
+pub fn has_visible_message_content(body: &str) -> bool {
+    body.chars().any(|c| !is_invisible_or_blank_char(c))
 }
 
 /// Deterministic canonical key for a 1-1 conversation between two distinct users.

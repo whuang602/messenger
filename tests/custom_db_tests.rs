@@ -136,9 +136,24 @@ async fn custom_db_roundtrip_and_persistence() {
 
 #[test]
 fn username_and_direct_key_helpers() {
-    assert_eq!(normalize_username("  Alice_01 ").unwrap(), "alice_01");
+    use messenger_server::models::has_visible_message_content;
+
+    assert_eq!(normalize_username("Alice_01").unwrap(), "alice_01");
+    assert!(normalize_username("  Alice_01 ").is_err());
+    assert!(normalize_username(" alice").is_err());
+    assert!(normalize_username("alice ").is_err());
     assert!(normalize_username("a").is_err());
     assert!(normalize_username("bad name!").is_err());
+
+    assert!(!has_visible_message_content(""));
+    assert!(!has_visible_message_content("   \t\n "));
+    assert!(!has_visible_message_content("\u{200b}"));
+    assert!(!has_visible_message_content("\u{200b}\u{200c}\u{200d}"));
+    assert!(!has_visible_message_content("\u{feff}"));
+    assert!(!has_visible_message_content("\u{3164}"));
+    assert!(!has_visible_message_content("\u{2800}"));
+    assert!(has_visible_message_content("a\u{200b}b"));
+    assert!(has_visible_message_content("👨‍👩‍👧‍👦"));
 
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();

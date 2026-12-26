@@ -193,7 +193,7 @@ pub fn format_conversations(
                 let prefix = if msg.sender_id == me_id { "you: " } else { "" };
                 let cleaned = sanitize_terminal_text(&msg.body, false);
                 let flat: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-                truncate_chars(&format!("{prefix}{flat}"), 44)
+                truncate_graphemes(&format!("{prefix}{flat}"), 44)
             }
             None => "-".into(),
         };
@@ -205,14 +205,136 @@ pub fn format_conversations(
     lines.join("\n")
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut iter = s.chars();
-    let taken: String = iter.by_ref().take(max_chars).collect();
-    if iter.next().is_some() {
-        format!("{taken}…")
-    } else {
-        taken
+/// Truncates a single-line preview to at most `max_graphemes` visible grapheme
+/// clusters without splitting multi-codepoint emojis (ZWJ sequences, flags,
+/// skin-tone modifiers, keycaps, variation selectors) or combining diacritics.
+/// Standalone zero-width/invisible format characters are omitted so they cannot
+/// exhaust the preview budget.
+fn truncate_graphemes(s: &str, max_graphemes: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut chars = s.chars();
+
+    while let Some(cluster) = next_visible_grapheme(&mut chars) {
+        if count == max_graphemes {
+            out.push('…');
+            return out;
+        }
+        out.push_str(&cluster);
+        count += 1;
     }
+
+    out
+}
+
+fn next_visible_grapheme(chars: &mut std::str::Chars<'_>) -> Option<String> {
+    let first = loop {
+        let ch = chars.next()?;
+        if !is_standalone_zero_width(ch) {
+            break ch;
+        }
+    };
+
+    let mut cluster = String::new();
+    cluster.push(first);
+
+    // Pair consecutive Regional Indicator symbols (country flags like 🇺🇸) 2-by-2.
+    if is_regional_indicator(first) {
+        let mut look = chars.clone();
+        if let Some(second) = look.next()
+            && is_regional_indicator(second)
+        {
+            cluster.push(second);
+            *chars = look;
+        }
+    }
+
+    loop {
+        let mut look = chars.clone();
+        let Some(next) = look.next() else {
+            break;
+        };
+
+        if is_cluster_extender(next) {
+            cluster.push(next);
+            *chars = look;
+            continue;
+        }
+
+        // ZWJ joins the following visible scalar into the same emoji cluster
+        // (e.g. 👨‍👩‍👧‍👦, ❤️‍🔥, 🏳️‍🌈). A trailing/non-joining ZWJ is dropped.
+        if next == '\u{200D}' {
+            let mut after_zwj = look.clone();
+            if let Some(joined) = after_zwj.next()
+                && !joined.is_whitespace()
+                && !is_standalone_zero_width(joined)
+            {
+                cluster.push(next);
+                cluster.push(joined);
+                *chars = after_zwj;
+                continue;
+            }
+            *chars = look;
+            break;
+        }
+
+        break;
+    }
+
+    Some(cluster)
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+fn is_standalone_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+    )
+}
+
+fn is_cluster_extender(c: char) -> bool {
+    matches!(
+        c,
+        // Combining Diacritical Marks & Extended/Supplement/Symbols/Half Marks
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{05BF}'
+            | '\u{05C1}'..='\u{05C2}'
+            | '\u{05C4}'..='\u{05C5}'
+            | '\u{05C7}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06DC}'
+            | '\u{06DF}'..='\u{06E4}'
+            | '\u{06E7}'..='\u{06E8}'
+            | '\u{06EA}'..='\u{06ED}'
+            | '\u{0900}'..='\u{0903}'
+            | '\u{093A}'..='\u{094F}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{3099}'..='\u{309A}'
+            | '\u{FE20}'..='\u{FE2F}'
+            // Variation Selectors (including VS16 U+FE0F)
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}'
+            // Emoji Fitzpatrick skin-tone modifiers
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            // Emoji subdivision flag tag characters + cancel tag (e.g. 🏴󠁧󠁢󠁳󠁣󠁴󠁿)
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 pub fn format_message_line(
@@ -415,5 +537,47 @@ mod tests {
         assert!(!rendered.contains('\x1b'));
         assert!(rendered.contains("@bob"));
         assert!(rendered.contains(&format!("{}TRUN…", "a".repeat(40))));
+    }
+
+    #[test]
+    fn truncate_graphemes_preserves_zwj_flags_combining_and_ignores_zwsp() {
+        // 10 ZWJ family emojis fit well within 44 grapheme clusters (not truncated).
+        let families_10 = format!("you: {}", "👨\u{200d}👩\u{200d}👧\u{200d}👦".repeat(10));
+        assert_eq!(truncate_graphemes(&families_10, 44), families_10);
+
+        // 50 ZWJ family emojis truncate to 39 complete families after "you: " + ellipsis.
+        let families_50 = format!("you: {}", "👨\u{200d}👩\u{200d}👧\u{200d}👦".repeat(50));
+        assert_eq!(
+            truncate_graphemes(&families_50, 44),
+            format!("you: {}…", "👨\u{200d}👩\u{200d}👧\u{200d}👦".repeat(39))
+        );
+
+        // Tag-sequence Scotland flag (7 code points per cluster) never splits mid-tag.
+        let scotland = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
+        assert_eq!(
+            truncate_graphemes(&scotland.repeat(5), 3),
+            format!("{}…", scotland.repeat(3))
+        );
+
+        // VS16 + ZWJ emoji ❤️‍🔥 never splits to orphan ❤.
+        let heart_fire = "❤\u{fe0f}\u{200d}🔥";
+        assert_eq!(
+            truncate_graphemes(&heart_fire.repeat(4), 2),
+            format!("{}…", heart_fire.repeat(2))
+        );
+
+        // Regional-indicator flags pair 2-by-2 (never split in half).
+        assert_eq!(truncate_graphemes("🇺🇸🇯🇵🇨🇦", 2), "🇺🇸🇯🇵…");
+
+        // Combining diacritics stay attached to their base character.
+        let nfd_e = "e\u{0301}";
+        assert_eq!(
+            truncate_graphemes(&nfd_e.repeat(5), 3),
+            format!("{}…", nfd_e.repeat(3))
+        );
+
+        // Standalone zero-width chars do not consume the visible preview budget.
+        let zwsp_prefixed = format!("{}visible text", "\u{200b}".repeat(40));
+        assert_eq!(truncate_graphemes(&zwsp_prefixed, 44), "visible text");
     }
 }

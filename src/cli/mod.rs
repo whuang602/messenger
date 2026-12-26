@@ -29,7 +29,9 @@ use crate::cli::format::{
 use crate::cli::session::{
     SavedSession, default_config_dir, delete_session, load_session, save_session, validate_profile,
 };
-use crate::models::{ClientWsMessage, Conversation, ServerWsMessage, normalize_username};
+use crate::models::{
+    ClientWsMessage, Conversation, ServerWsMessage, has_visible_message_content, normalize_username,
+};
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_ADMIN_TOKEN_BYTES: usize = 4096;
@@ -1232,13 +1234,13 @@ fn username_map(users: &[crate::models::User], me: &crate::models::User) -> Hash
 }
 
 fn validate_message_body(body: &str) -> Result<(), CliFailure> {
-    if body.trim().is_empty() {
-        return Err(CliFailure::error("message body cannot be empty"));
-    }
     if body.contains('\0') {
         return Err(CliFailure::error(
             "message body must not contain NUL bytes",
         ));
+    }
+    if !has_visible_message_content(body) {
+        return Err(CliFailure::error("message body cannot be empty"));
     }
     if body.len() > MAX_MESSAGE_BYTES {
         return Err(CliFailure::error(format!(

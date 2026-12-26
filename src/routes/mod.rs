@@ -25,7 +25,8 @@ use crate::error::AppError;
 use crate::hub::{ConnId, ConnectionHub};
 use crate::models::{
     Conversation, ConversationKind, ConversationSummary, Message, ReadCursor, ServerWsMessage,
-    Session, User, direct_conversation_key, normalize_username, utc_now_micros,
+    Session, User, direct_conversation_key, has_visible_message_content, normalize_username,
+    utc_now_micros,
 };
 use crate::storage::mirrored::MirroredStore;
 use crate::storage::{AuditReport, NewMessage, ValidationStats};
@@ -96,13 +97,13 @@ impl AppState {
     ) -> Result<Message, AppError> {
         validate_client_msg_id(input.client_msg_id.as_deref())?;
 
-        if input.body.trim().is_empty() {
-            return Err(AppError::BadRequest("message body cannot be empty".into()));
-        }
         if input.body.contains('\0') {
             return Err(AppError::BadRequest(
                 "message body must not contain NUL bytes".into(),
             ));
+        }
+        if !has_visible_message_content(&input.body) {
+            return Err(AppError::BadRequest("message body cannot be empty".into()));
         }
         if input.body.len() > MAX_MESSAGE_BYTES {
             return Err(AppError::BadRequest(format!(
