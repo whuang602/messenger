@@ -153,20 +153,29 @@ export function App() {
   /** Lowest seq the server confirmed has nothing older (from a `before_seq` page with `has_more: false`). */
   const [historyFloorByConv, setHistoryFloorByConv] = useState<Record<string, number>>({})
   const [unreadByConv, setUnreadByConv] = useState<Record<string, number>>({})
+  const [draftsByConv, setDraftsByConv] = useState<Record<string, string>>({})
+  const [liveAnnouncement, setLiveAnnouncement] = useState('')
   const [loadingHistoryByConv, setLoadingHistoryByConv] = useState<Record<string, boolean>>({})
   const [loadingOlderByConv, setLoadingOlderByConv] = useState<Record<string, boolean>>({})
   const [historyErrorByConv, setHistoryErrorByConv] = useState<Record<string, string>>({})
   const [parityOpen, setParityOpen] = useState(false)
 
   const socketRef = useRef<MessengerSocket | null>(null)
+  const sidebarSearchRef = useRef<HTMLInputElement | null>(null)
 
   // Synchronously-maintained mirrors of state, read from async callbacks and WS handlers.
   const sessionRef = useRef<SavedSession | null>(initial.session)
   const serverUrlRef = useRef<string>(initial.serverUrl)
   const selectedConvRef = useRef<string | null>(null)
   const mobileChatOpenRef = useRef(false)
+  const parityOpenRef = useRef(false)
   const conversationsRef = useRef<Conversation[]>([])
   const messagesByConvRef = useRef<Record<string, UiMessage[]>>({})
+  const usersByIdRef = useRef<Record<string, User>>({})
+  const pushedChatHistoryRef = useRef(false)
+  const pushedParityHistoryRef = useRef(false)
+  const ignoringProgrammaticPopRef = useRef(0)
+  const announcementFlipRef = useRef(false)
 
   /** Bumped on every login / logout / session switch; async results from older epochs are dropped. */
   const sessionEpochRef = useRef(0)
@@ -203,6 +212,9 @@ export function App() {
     mobileChatOpenRef.current = mobileChatOpen
   }, [mobileChatOpen])
   useEffect(() => {
+    parityOpenRef.current = parityOpen
+  }, [parityOpen])
+  useEffect(() => {
     conversationsRef.current = conversations
   }, [conversations])
   useEffect(() => {
@@ -221,6 +233,10 @@ export function App() {
     }
     return map
   }, [users, session])
+
+  useEffect(() => {
+    usersByIdRef.current = usersById
+  }, [usersById])
 
   // ---------------------------------------------------------------------------
   // Session lifecycle
@@ -244,11 +260,22 @@ export function App() {
     pendingDeliveredRef.current.clear()
     seenMessageIdsRef.current.clear()
     newConvRefreshRequestedRef.current.clear()
+    historySyncTicketRef.current.clear()
     hasConnectedOnceRef.current = false
     selectedConvRef.current = null
     mobileChatOpenRef.current = false
+    parityOpenRef.current = false
+    pushedChatHistoryRef.current = false
+    pushedParityHistoryRef.current = false
+    ignoringProgrammaticPopRef.current = 0
     conversationsRef.current = []
     messagesByConvRef.current = {}
+    usersByIdRef.current = {}
+    try {
+      window.history.replaceState(null, '')
+    } catch {
+      // Ignore restricted history API
+    }
     setUsers([])
     setConversations([])
     setSelectedConvId(null)
@@ -256,6 +283,8 @@ export function App() {
     setMessagesByConv({})
     setHistoryFloorByConv({})
     setUnreadByConv({})
+    setDraftsByConv({})
+    setLiveAnnouncement('')
     setLoadingHistoryByConv({})
     setLoadingOlderByConv({})
     setHistoryErrorByConv({})
@@ -289,6 +318,7 @@ export function App() {
       beginEpoch()
       socketRef.current?.close('session_changed')
       socketRef.current = null
+      storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
       sessionRef.current = next
       resetSessionState()
       setSession(next)
@@ -321,6 +351,10 @@ export function App() {
       storeSet('localStorage', STORAGE_SERVER_URL, normalized)
       // Never let an admin token (or session) issued by one server follow us to another.
       storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
+      const storedSession = parseSession(storeGet('localStorage', STORAGE_SESSION))
+      if (storedSession && storedSession.serverUrl !== normalized) {
+        storeRemove('localStorage', STORAGE_SESSION)
+      }
       const current = sessionRef.current
       if (current && current.serverUrl !== normalized) {
         clearSession({ reason: 'server_changed' })
@@ -330,11 +364,12 @@ export function App() {
   )
 
   const handleAuthenticated = useCallback(
-    (auth: AuthResponse) => {
+    (auth: AuthResponse, requestUrl: string) => {
+      if (requestUrl !== serverUrlRef.current) return
       const saved: SavedSession = {
         token: auth.token,
         user: auth.user,
-        serverUrl: serverUrlRef.current,
+        serverUrl: requestUrl,
       }
       storeSet('localStorage', STORAGE_SESSION, JSON.stringify(saved))
       adoptSession(saved)
@@ -359,6 +394,10 @@ export function App() {
         serverUrlRef.current = nextUrl
         setServerUrl(nextUrl)
         storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
+        const storedSession = parseSession(storeGet('localStorage', STORAGE_SESSION))
+        if (storedSession && storedSession.serverUrl !== nextUrl) {
+          storeRemove('localStorage', STORAGE_SESSION)
+        }
         const current = sessionRef.current
         if (current && current.serverUrl !== nextUrl) {
           clearSession({ reason: 'server_changed', removeStored: false })
@@ -664,13 +703,23 @@ export function App() {
           }
 
           const isOwn = msg.sender_id === current.user.id
-          const isVisible =
+          const isOpen =
             selectedConvRef.current === convId && (!isMobileLayout() || mobileChatOpenRef.current)
-          if (!alreadyKnown && !isOwn && !isVisible) {
-            setUnreadByConv((prev) => ({
-              ...prev,
-              [convId]: (prev[convId] ?? 0) + 1,
-            }))
+          const isViewing =
+            isOpen && document.visibilityState === 'visible' && !parityOpenRef.current
+          if (!alreadyKnown && !isOwn) {
+            if (!isOpen) {
+              setUnreadByConv((prev) => ({
+                ...prev,
+                [convId]: (prev[convId] ?? 0) + 1,
+              }))
+            } else if (isViewing) {
+              const senderName = usersByIdRef.current[msg.sender_id]?.username ?? 'peer'
+              announcementFlipRef.current = !announcementFlipRef.current
+              setLiveAnnouncement(
+                `New message from @${senderName}: ${msg.body}${announcementFlipRef.current ? '' : '\u200B'}`,
+              )
+            }
           }
           break
         }
@@ -842,6 +891,118 @@ export function App() {
     return () => document.removeEventListener('visibilitychange', onVisibility)
   }, [sessionToken, resync])
 
+  // Track visualViewport height so mobile software keyboards (especially iOS Safari)
+  // keep the composer pinned cleanly above the keyboard without bottom-inset bloat.
+  useEffect(() => {
+    const vv = window.visualViewport
+    if (!vv) return
+    const root = document.documentElement
+    const syncViewport = () => {
+      root.style.setProperty('--vvh', `${Math.round(vv.height)}px`)
+      const keyboardOpen = window.innerHeight - vv.height > 120
+      root.classList.toggle('keyboard-open', keyboardOpen)
+      if (keyboardOpen && window.scrollY > 0) {
+        window.scrollTo(0, 0)
+      }
+    }
+    syncViewport()
+    vv.addEventListener('resize', syncViewport)
+    vv.addEventListener('scroll', syncViewport)
+    return () => {
+      vv.removeEventListener('resize', syncViewport)
+      vv.removeEventListener('scroll', syncViewport)
+      root.style.removeProperty('--vvh')
+      root.classList.remove('keyboard-open')
+    }
+  }, [])
+
+  // Reflect total unread count in the browser tab title.
+  const totalUnread = useMemo(
+    () => Object.values(unreadByConv).reduce((sum, count) => sum + count, 0),
+    [unreadByConv],
+  )
+
+  useEffect(() => {
+    document.title = totalUnread > 0 ? `(${totalUnread}) Messenger` : 'Messenger'
+    return () => {
+      document.title = 'Messenger'
+    }
+  }, [totalUnread])
+
+  const focusConversationInSidebar = useCallback((convId: string | null) => {
+    requestAnimationFrame(() => {
+      if (convId && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        const btn = document.querySelector<HTMLButtonElement>(
+          `.conv-item[data-conv-id="${CSS.escape(convId)}"]`,
+        )
+        if (btn) {
+          btn.focus()
+          return
+        }
+      }
+      sidebarSearchRef.current?.focus()
+    })
+  }, [])
+
+  // Browser / Android hardware Back button closes the parity drawer or returns from mobile chat.
+  useEffect(() => {
+    const onPopState = () => {
+      if (ignoringProgrammaticPopRef.current > 0) {
+        ignoringProgrammaticPopRef.current -= 1
+        return
+      }
+      if (parityOpenRef.current) {
+        pushedParityHistoryRef.current = false
+        parityOpenRef.current = false
+        setParityOpen(false)
+        return
+      }
+      if (mobileChatOpenRef.current) {
+        pushedChatHistoryRef.current = false
+        mobileChatOpenRef.current = false
+        setMobileChatOpen(false)
+        setLiveAnnouncement('')
+        focusConversationInSidebar(selectedConvRef.current)
+      }
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [focusConversationInSidebar])
+
+  // Global Cmd/Ctrl+K shortcut focuses conversation search (returning to sidebar on mobile).
+  useEffect(() => {
+    if (!sessionToken) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
+      if (e.key.toLowerCase() !== 'k') return
+      if (parityOpenRef.current) return
+      e.preventDefault()
+      if (isMobileLayout() && mobileChatOpenRef.current) {
+        mobileChatOpenRef.current = false
+        setMobileChatOpen(false)
+        setLiveAnnouncement('')
+        if (pushedChatHistoryRef.current) {
+          pushedChatHistoryRef.current = false
+          ignoringProgrammaticPopRef.current += 1
+          try {
+            window.history.back()
+          } catch {
+            ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
+          }
+        }
+        requestAnimationFrame(() => {
+          sidebarSearchRef.current?.focus()
+          sidebarSearchRef.current?.select()
+        })
+      } else {
+        sidebarSearchRef.current?.focus()
+        sidebarSearchRef.current?.select()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [sessionToken])
+
   // Clear all pending ack timers on unmount.
   useEffect(() => clearAckTimers, [clearAckTimers])
 
@@ -852,9 +1013,21 @@ export function App() {
   function selectConversation(convId: string) {
     // The selection effect only re-runs (and later clears the flag) when the id actually changes.
     const changed = selectedConvRef.current !== convId
+    const openingMobileChat = isMobileLayout() && !mobileChatOpenRef.current
+    if (openingMobileChat && !pushedChatHistoryRef.current) {
+      try {
+        window.history.pushState({ messengerView: 'chat' }, '')
+        pushedChatHistoryRef.current = true
+      } catch {
+        // Sandboxed contexts may disallow pushState
+      }
+    }
     selectedConvRef.current = convId
     mobileChatOpenRef.current = true
-    if (changed) setLoadingHistory(convId, true)
+    if (changed) {
+      setLoadingHistory(convId, true)
+      setLiveAnnouncement('')
+    }
     setUnreadByConv((prev) => omitKey(prev, convId))
     setSelectedConvId(convId)
     setMobileChatOpen(true)
@@ -889,6 +1062,52 @@ export function App() {
   function handleBackMobile() {
     mobileChatOpenRef.current = false
     setMobileChatOpen(false)
+    setLiveAnnouncement('')
+    if (pushedChatHistoryRef.current) {
+      pushedChatHistoryRef.current = false
+      ignoringProgrammaticPopRef.current += 1
+      try {
+        window.history.back()
+      } catch {
+        ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
+      }
+    }
+    focusConversationInSidebar(selectedConvRef.current)
+  }
+
+  function handleOpenParity() {
+    if (!parityOpenRef.current && !pushedParityHistoryRef.current) {
+      try {
+        window.history.pushState({ messengerView: 'parity' }, '')
+        pushedParityHistoryRef.current = true
+      } catch {
+        // Ignore restricted history API
+      }
+    }
+    parityOpenRef.current = true
+    setParityOpen(true)
+  }
+
+  function handleCloseParity() {
+    parityOpenRef.current = false
+    setParityOpen(false)
+    if (pushedParityHistoryRef.current) {
+      pushedParityHistoryRef.current = false
+      ignoringProgrammaticPopRef.current += 1
+      try {
+        window.history.back()
+      } catch {
+        ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
+      }
+    }
+  }
+
+  function handleDraftChange(convId: string, value: string) {
+    setDraftsByConv((prev) => {
+      if (!value) return omitKey(prev, convId)
+      if (prev[convId] === value) return prev
+      return { ...prev, [convId]: value }
+    })
   }
 
   async function handleLoadOlder() {
@@ -1023,16 +1242,20 @@ export function App() {
     })
   }
 
-  async function handleLogout() {
-    const current = sessionRef.current
-    if (current) {
-      try {
-        await api.logout(current.token)
-      } catch {
-        // Always clear local session even if server already revoked it
-      }
-    }
+  function handleLogout() {
+    const token = sessionRef.current?.token
+    const currentApi = api
     clearSession({ reason: 'client_logout' })
+    if (token) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 5_000)
+      void currentApi
+        .logout(token, controller.signal)
+        .catch(() => {
+          // Local session is already cleared; ignore unreachable/revoked server errors.
+        })
+        .finally(() => clearTimeout(timer))
+    }
   }
 
   if (!session) {
@@ -1050,54 +1273,65 @@ export function App() {
 
   return (
     <div className={`workspace ${mobileChatOpen ? 'mobile-chat-open' : ''}`}>
-      <Sidebar
-        me={session.user}
-        socketStatus={socketStatus}
-        users={users}
-        usersById={usersById}
-        conversations={conversations}
-        selectedConvId={selectedConvId}
-        messagesByConv={messagesByConv}
-        unreadByConv={unreadByConv}
-        onSelectConversation={handleSelectConversation}
-        onStartDirectChat={handleStartDirectChat}
-        onRefreshDirectory={async () => {
-          await refreshDirectoryAndConversations(session.token)
-        }}
-        onOpenParity={() => setParityOpen(true)}
-        onLogout={handleLogout}
-      />
+      <div className="workspace-content" inert={parityOpen || undefined}>
+        <Sidebar
+          key={session.user.id}
+          me={session.user}
+          socketStatus={socketStatus}
+          users={users}
+          usersById={usersById}
+          conversations={conversations}
+          selectedConvId={selectedConvId}
+          messagesByConv={messagesByConv}
+          draftsByConv={draftsByConv}
+          unreadByConv={unreadByConv}
+          searchInputRef={sidebarSearchRef}
+          onSelectConversation={handleSelectConversation}
+          onStartDirectChat={handleStartDirectChat}
+          onRefreshDirectory={async () => {
+            await refreshDirectoryAndConversations(session.token)
+          }}
+          onOpenParity={handleOpenParity}
+          onLogout={handleLogout}
+        />
 
-      <ChatPane
-        key={selectedConv?.id ?? 'none'}
-        me={session.user}
-        conversation={selectedConv}
-        usersById={usersById}
-        messages={selectedMessages}
-        hasMore={
-          selectedConv
-            ? hasOlderMessages(selectedMessages, historyFloorByConv[selectedConv.id])
-            : false
-        }
-        loadingHistory={selectedConv ? Boolean(loadingHistoryByConv[selectedConv.id]) : false}
-        loadingOlder={selectedConv ? Boolean(loadingOlderByConv[selectedConv.id]) : false}
-        historyError={selectedConv ? (historyErrorByConv[selectedConv.id] ?? null) : null}
-        onBackMobile={handleBackMobile}
-        onLoadOlder={handleLoadOlder}
-        onRefresh={async () => {
-          if (selectedConv) {
-            await syncConversation(selectedConv.id, session.token)
+        <ChatPane
+          key={selectedConv?.id ?? 'none'}
+          me={session.user}
+          conversation={selectedConv}
+          usersById={usersById}
+          messages={selectedMessages}
+          draft={selectedConv ? (draftsByConv[selectedConv.id] ?? '') : ''}
+          liveAnnouncement={liveAnnouncement}
+          hasMore={
+            selectedConv
+              ? hasOlderMessages(selectedMessages, historyFloorByConv[selectedConv.id])
+              : false
           }
-        }}
-        onSendMessage={handleSendMessage}
-        onRetryMessage={handleRetryMessage}
-        onDiscardMessage={handleDiscardMessage}
-      />
+          loadingHistory={selectedConv ? Boolean(loadingHistoryByConv[selectedConv.id]) : false}
+          loadingOlder={selectedConv ? Boolean(loadingOlderByConv[selectedConv.id]) : false}
+          historyError={selectedConv ? (historyErrorByConv[selectedConv.id] ?? null) : null}
+          onDraftChange={(val) => {
+            if (selectedConv) handleDraftChange(selectedConv.id, val)
+          }}
+          onBackMobile={handleBackMobile}
+          onLoadOlder={handleLoadOlder}
+          onRefresh={async () => {
+            if (selectedConv) {
+              await syncConversation(selectedConv.id, session.token)
+            }
+          }}
+          onSendMessage={handleSendMessage}
+          onRetryMessage={handleRetryMessage}
+          onDiscardMessage={handleDiscardMessage}
+        />
+      </div>
 
       <ParityDrawer
+        key={session.token}
         open={parityOpen}
         serverUrl={serverUrl}
-        onClose={() => setParityOpen(false)}
+        onClose={handleCloseParity}
       />
     </div>
   )

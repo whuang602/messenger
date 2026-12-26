@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { ApiClientError, MessengerApi } from '../api'
+import { ApiClientError, MessengerApi, isAbortError } from '../api'
 import type { AuditReport, ValidationStats } from '../types'
 import {
   ADMIN_TOKEN_STORAGE_KEY,
@@ -64,16 +64,53 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
   const [runningAudit, setRunningAudit] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const mountedRef = useRef(true)
+  const requestEpochRef = useRef(0)
+  const statsAbortRef = useRef<AbortController | null>(null)
+  const auditAbortRef = useRef<AbortController | null>(null)
+
+  const abortAllRequests = useCallback(() => {
+    requestEpochRef.current += 1
+    statsAbortRef.current?.abort()
+    statsAbortRef.current = null
+    auditAbortRef.current?.abort()
+    auditAbortRef.current = null
+  }, [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      abortAllRequests()
+    }
+  }, [abortAllRequests])
+
   const fetchStats = useCallback(
     async (tok: string) => {
-      if (!tok.trim()) return
+      const trimmed = tok.trim()
+      if (!trimmed) return
+      statsAbortRef.current?.abort()
+      const controller = new AbortController()
+      statsAbortRef.current = controller
+      const epoch = requestEpochRef.current
       setLoadingStats(true)
       setError(null)
       try {
         const api = new MessengerApi(serverUrl)
-        const res = await api.getStorageValidation(tok.trim())
+        const res = await api.getStorageValidation(trimmed, controller.signal)
+        if (!mountedRef.current || epoch !== requestEpochRef.current || controller.signal.aborted) {
+          return
+        }
         setStats(res)
       } catch (err) {
+        if (
+          !mountedRef.current ||
+          epoch !== requestEpochRef.current ||
+          controller.signal.aborted ||
+          isAbortError(err)
+        ) {
+          return
+        }
         setStats(null)
         if (err instanceof ApiClientError) {
           setError(err.message)
@@ -81,7 +118,10 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
           setError('Failed to fetch storage validation metrics.')
         }
       } finally {
-        setLoadingStats(false)
+        if (mountedRef.current && epoch === requestEpochRef.current && statsAbortRef.current === controller) {
+          statsAbortRef.current = null
+          setLoadingStats(false)
+        }
       }
     },
     [serverUrl],
@@ -100,13 +140,16 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
   useEffect(() => {
     if (prevServerUrlRef.current === serverUrl) return
     prevServerUrlRef.current = serverUrl
+    abortAllRequests()
     const stored = readStoredToken(serverUrl)
     setAdminToken(stored)
     setTokenDraft(stored)
     setStats(null)
     setAudit(null)
     setError(null)
-  }, [serverUrl])
+    setLoadingStats(false)
+    setRunningAudit(false)
+  }, [serverUrl, abortAllRequests])
 
   // Modal behaviour: focus the title on open, trap Tab, close on Escape and
   // restore focus to whatever opened the drawer.
@@ -116,7 +159,7 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
     titleRef.current?.focus()
 
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing) {
         e.preventDefault()
         onCloseRef.current()
         return
@@ -170,31 +213,53 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
       }
       void fetchStats(trimmed)
     } else {
+      abortAllRequests()
       const storage = tokenStorage()
       if (storage) safeStorageRemove(storage, ADMIN_TOKEN_STORAGE_KEY)
       setStats(null)
       setAudit(null)
       setError(null)
+      setLoadingStats(false)
+      setRunningAudit(false)
     }
   }
 
   async function handleRunAudit() {
-    if (!adminToken.trim()) return
+    const trimmed = adminToken.trim()
+    if (!trimmed) return
+    auditAbortRef.current?.abort()
+    const controller = new AbortController()
+    auditAbortRef.current = controller
+    const epoch = requestEpochRef.current
     setRunningAudit(true)
     setError(null)
     try {
       const api = new MessengerApi(serverUrl)
-      const report = await api.runStorageAudit(adminToken.trim())
+      const report = await api.runStorageAudit(trimmed, controller.signal)
+      if (!mountedRef.current || epoch !== requestEpochRef.current || controller.signal.aborted) {
+        return
+      }
       setAudit(report)
-      await fetchStats(adminToken.trim())
+      await fetchStats(trimmed)
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        epoch !== requestEpochRef.current ||
+        controller.signal.aborted ||
+        isAbortError(err)
+      ) {
+        return
+      }
       if (err instanceof ApiClientError) {
         setError(err.message)
       } else {
         setError('Audit failed.')
       }
     } finally {
-      setRunningAudit(false)
+      if (mountedRef.current && epoch === requestEpochRef.current && auditAbortRef.current === controller) {
+        auditAbortRef.current = null
+        setRunningAudit(false)
+      }
     }
   }
 

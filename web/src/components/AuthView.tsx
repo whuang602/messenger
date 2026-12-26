@@ -7,7 +7,7 @@ const USERNAME_RE = /^[a-zA-Z0-9_.-]{2,32}$/
 interface AuthViewProps {
   serverUrl: string
   onServerUrlChange: (url: string) => void
-  onAuthenticated: (auth: AuthResponse) => void
+  onAuthenticated: (auth: AuthResponse, requestUrl: string) => void
 }
 
 export function AuthView({
@@ -74,13 +74,14 @@ export function AuthView({
     setUsernameError(null)
     setSubmitting(true)
     setError(null)
+    const requestUrl = serverUrl
     try {
-      const api = new MessengerApi(serverUrl)
+      const api = new MessengerApi(requestUrl)
       const res =
         mode === 'register'
           ? await api.register(trimmed)
           : await api.login(trimmed)
-      onAuthenticated(res)
+      onAuthenticated(res, requestUrl)
     } catch (err) {
       if (err instanceof ApiClientError) {
         if (err.status === 409 && mode === 'register') {
@@ -100,6 +101,7 @@ export function AuthView({
 
   function handleApplyServer(e: FormEvent) {
     e.preventDefault()
+    if (submitting) return
     const result = validateBaseUrl(serverDraft)
     if (!result.ok) {
       setServerError(result.error)
@@ -117,7 +119,7 @@ export function AuthView({
           <img src="./icon.svg" alt="" width={38} height={38} />
           <div>
             <h1>Messenger</h1>
-            <p>Real-time 1-1 chat · Rust + mirrored DB</p>
+            <p>Private real-time 1-1 messaging</p>
           </div>
         </div>
 
@@ -265,6 +267,7 @@ export function AuthView({
                 aria-describedby={serverError ? 'server-url-error' : undefined}
                 placeholder="Same origin (leave empty) or http://localhost:8080"
                 value={serverDraft}
+                disabled={submitting}
                 onChange={(e) => {
                   setServerDraft(e.target.value)
                   if (serverError) setServerError(null)
@@ -274,6 +277,7 @@ export function AuthView({
                 id="server-url-apply-btn"
                 type="submit"
                 className="btn btn-secondary"
+                disabled={submitting}
               >
                 Apply
               </button>

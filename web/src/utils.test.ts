@@ -4,13 +4,19 @@ import type { UiMessage } from './types.ts'
 import {
   ADMIN_TOKEN_STORAGE_KEY,
   formatBytes,
+  formatConversationPreview,
+  formatDateDivider,
+  formatRelativeDate,
   hasOlderMessages,
   initialsFor,
+  isSameCalendarDay,
   mergeMessages,
   persistedSeqBounds,
   safeStorageGet,
   safeStorageRemove,
   safeStorageSet,
+  shouldGroupWithPrevious,
+  shouldShowMessageMeta,
   utf8ByteLength,
 } from './utils.ts'
 
@@ -125,6 +131,88 @@ describe('history bounds', () => {
     assert.equal(hasOlderMessages([msg({ id: 'b', seq: 60 })], undefined), true)
     assert.equal(hasOlderMessages([msg({ id: 'b', seq: 60 })], 60), false)
     assert.equal(hasOlderMessages([], undefined), false)
+  })
+})
+
+describe('date dividers and message grouping', () => {
+  it('compares local calendar days accurately', () => {
+    assert.equal(
+      isSameCalendarDay(new Date(2026, 5, 10, 9, 0), new Date(2026, 5, 10, 23, 59)),
+      true,
+    )
+    assert.equal(
+      isSameCalendarDay(new Date(2026, 5, 10, 23, 59), new Date(2026, 5, 11, 0, 1)),
+      false,
+    )
+  })
+
+  it('labels Today, Yesterday, and older dates cleanly', () => {
+    const now = new Date(2026, 11, 25, 14, 0, 0)
+    const todayIso = new Date(2026, 11, 25, 9, 30, 0).toISOString()
+    const yesterdayIso = new Date(2026, 11, 24, 18, 0, 0).toISOString()
+    const olderSameYear = new Date(2026, 10, 3, 12, 0, 0).toISOString()
+    const priorYear = new Date(2025, 6, 4, 12, 0, 0).toISOString()
+
+    assert.equal(formatDateDivider(todayIso, now), 'Today')
+    assert.equal(formatDateDivider(yesterdayIso, now), 'Yesterday')
+    assert.equal(formatRelativeDate(yesterdayIso, now), 'Yesterday')
+    assert.ok(formatDateDivider(olderSameYear, now).length > 0)
+    assert.match(formatDateDivider(priorYear, now), /2025/)
+    assert.equal(formatDateDivider('not-a-date', now), '')
+  })
+
+  it('groups consecutive same-sender messages within 5 minutes on the same day', () => {
+    const t0 = new Date(2026, 5, 10, 12, 0, 0).toISOString()
+    const t2m = new Date(2026, 5, 10, 12, 2, 0).toISOString()
+    const t10m = new Date(2026, 5, 10, 12, 10, 0).toISOString()
+    const m1 = msg({ id: 'm1', seq: 1, sender_id: 'u1', created_at: t0 })
+    const m2 = msg({ id: 'm2', seq: 2, sender_id: 'u1', created_at: t2m })
+    const m3 = msg({ id: 'm3', seq: 3, sender_id: 'u2', created_at: t2m })
+    const m4 = msg({ id: 'm4', seq: 4, sender_id: 'u1', created_at: t10m })
+    const failed = msg({ id: 'm5', seq: 0, sender_id: 'u1', created_at: t2m, local_status: 'failed' })
+
+    assert.equal(shouldGroupWithPrevious(null, m1), false)
+    assert.equal(shouldGroupWithPrevious(m1, m2), true)
+    assert.equal(shouldGroupWithPrevious(m1, m3), false)
+    assert.equal(shouldGroupWithPrevious(m1, m4), false)
+    assert.equal(shouldGroupWithPrevious(m1, failed), false)
+    assert.equal(shouldGroupWithPrevious(failed, m2), false)
+  })
+
+  it('shows metadata on group tails, sending rows, and failed rows', () => {
+    const t0 = new Date(2026, 5, 10, 12, 0, 0).toISOString()
+    const t1m = new Date(2026, 5, 10, 12, 1, 0).toISOString()
+    const m1 = msg({ id: 'm1', seq: 1, sender_id: 'u1', created_at: t0 })
+    const m2 = msg({ id: 'm2', seq: 2, sender_id: 'u1', created_at: t1m })
+    const sending = msg({ id: 's1', seq: 0, sender_id: 'u1', created_at: t0, local_status: 'sending' })
+
+    assert.equal(shouldShowMessageMeta(m1, m2), false)
+    assert.equal(shouldShowMessageMeta(m2, null), true)
+    assert.equal(shouldShowMessageMeta(sending, m2), true)
+  })
+
+  it('prioritizes non-empty drafts over last message in conversation previews', () => {
+    const last = msg({ id: 'm1', seq: 1, sender_id: 'u1', body: 'hello\nworld' })
+    assert.deepEqual(formatConversationPreview('  draft\ntext ', last, 'u1', 1), {
+      isDraft: true,
+      text: 'draft text',
+    })
+    assert.deepEqual(formatConversationPreview('   ', last, 'u1', 1), {
+      isDraft: false,
+      text: 'You: hello world',
+    })
+    assert.deepEqual(formatConversationPreview(undefined, last, 'u2', 1), {
+      isDraft: false,
+      text: 'hello world',
+    })
+    assert.deepEqual(formatConversationPreview(undefined, null, 'u1', 3), {
+      isDraft: false,
+      text: '3 messages',
+    })
+    assert.deepEqual(formatConversationPreview(undefined, null, 'u1', 0), {
+      isDraft: false,
+      text: 'No messages yet',
+    })
   })
 })
 

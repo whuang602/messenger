@@ -1,11 +1,17 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState, type RefObject } from 'react'
 import type { Conversation, SocketStatus, UiMessage, User } from '../types'
 import {
   avatarTone,
+  formatConversationPreview,
   formatRelativeDate,
   initialsFor,
   peerNameFor,
 } from '../utils'
+
+const SEARCH_SHORTCUT =
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent)
+    ? '⌘K'
+    : 'Ctrl+K'
 
 interface SidebarProps {
   me: User
@@ -15,12 +21,14 @@ interface SidebarProps {
   conversations: Conversation[]
   selectedConvId: string | null
   messagesByConv: Record<string, UiMessage[]>
+  draftsByConv: Record<string, string>
   unreadByConv: Record<string, number>
+  searchInputRef?: RefObject<HTMLInputElement | null>
   onSelectConversation: (convId: string) => void
   onStartDirectChat: (peer: User) => Promise<void>
   onRefreshDirectory: () => Promise<void>
   onOpenParity: () => void
-  onLogout: () => Promise<void>
+  onLogout: () => void | Promise<void>
 }
 
 export function Sidebar({
@@ -31,7 +39,9 @@ export function Sidebar({
   conversations,
   selectedConvId,
   messagesByConv,
+  draftsByConv,
   unreadByConv,
+  searchInputRef,
   onSelectConversation,
   onStartDirectChat,
   onRefreshDirectory,
@@ -40,9 +50,11 @@ export function Sidebar({
 }: SidebarProps) {
   const [showDirectory, setShowDirectory] = useState(false)
   const [search, setSearch] = useState('')
+  const [convQuery, setConvQuery] = useState('')
   const [startingPeerId, setStartingPeerId] = useState<string | null>(null)
   const [loggingOut, setLoggingOut] = useState(false)
   const [directoryError, setDirectoryError] = useState<string | null>(null)
+  const newChatBtnRef = useRef<HTMLButtonElement | null>(null)
 
   const otherUsers = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -60,6 +72,19 @@ export function Sidebar({
       return bTs.localeCompare(aTs)
     })
   }, [conversations, messagesByConv])
+
+  const filteredConversations = useMemo(() => {
+    const q = convQuery.trim().toLowerCase()
+    if (!q) return sortedConversations
+    return sortedConversations.filter((conv) => {
+      const peerName = peerNameFor(conv, me.id, usersById).toLowerCase()
+      if (peerName.includes(q)) return true
+      const lastBody = messagesByConv[conv.id]?.at(-1)?.body.toLowerCase() ?? ''
+      if (lastBody.includes(q)) return true
+      const draft = draftsByConv[conv.id]?.toLowerCase() ?? ''
+      return draft.includes(q)
+    })
+  }, [sortedConversations, convQuery, me.id, usersById, messagesByConv, draftsByConv])
 
   const meTone = avatarTone(me.username)
 
@@ -106,6 +131,12 @@ export function Sidebar({
     }
   }
 
+  function closeDirectory() {
+    setShowDirectory(false)
+    setDirectoryError(null)
+    requestAnimationFrame(() => newChatBtnRef.current?.focus())
+  }
+
   return (
     <aside className="sidebar" aria-label="Conversations and contacts">
       <header className="sidebar-header">
@@ -129,6 +160,7 @@ export function Sidebar({
         <div className="sidebar-actions">
           <button
             id="new-chat-toggle-btn"
+            ref={newChatBtnRef}
             type="button"
             className="btn btn-primary"
             style={{ padding: '7px 11px', fontSize: '13px' }}
@@ -147,7 +179,17 @@ export function Sidebar({
       </header>
 
       {showDirectory && (
-        <section id="directory-panel" className="directory-panel" aria-label="Start a direct chat">
+        <section
+          id="directory-panel"
+          className="directory-panel"
+          aria-label="Start a direct chat"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              closeDirectory()
+            }
+          }}
+        >
           <div className="directory-head">
             <span>People ({otherUsers.length})</span>
             <button
@@ -184,7 +226,9 @@ export function Sidebar({
                   padding: '8px 4px',
                 }}
               >
-                No other users registered yet. Register a second user in another tab to chat!
+                {search.trim()
+                  ? `No registered users match "${search.trim()}".`
+                  : 'No other users registered yet. Register a second user in another tab to chat!'}
               </div>
             ) : (
               otherUsers.map((peer) => {
@@ -217,6 +261,61 @@ export function Sidebar({
         </section>
       )}
 
+      {conversations.length > 0 && (
+        <div className="sidebar-search-wrap">
+          <div className="sidebar-search-box">
+            <svg
+              className="sidebar-search-icon"
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="11" cy="11" r="8" />
+              <path d="M21 21l-4.35-4.35" />
+            </svg>
+            <input
+              id="conv-search-input"
+              ref={searchInputRef}
+              className="sidebar-search-input"
+              type="search"
+              aria-label="Search conversations"
+              placeholder="Search chats…"
+              value={convQuery}
+              onChange={(e) => setConvQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && !e.nativeEvent.isComposing && convQuery) {
+                  e.preventDefault()
+                  setConvQuery('')
+                }
+              }}
+            />
+            {convQuery ? (
+              <button
+                type="button"
+                className="sidebar-search-clear"
+                aria-label="Clear search"
+                onClick={() => {
+                  setConvQuery('')
+                  searchInputRef?.current?.focus()
+                }}
+              >
+                ×
+              </button>
+            ) : (
+              <kbd className="kbd-shortcut" aria-hidden="true">
+                {SEARCH_SHORTCUT}
+              </kbd>
+            )}
+          </div>
+        </div>
+      )}
+
       <h2 className="conv-section-label">Direct Messages</h2>
 
       <nav className="conv-list" aria-label="Direct message threads">
@@ -234,25 +333,42 @@ export function Sidebar({
               Start a 1-1 chat
             </button>
           </div>
+        ) : filteredConversations.length === 0 ? (
+          <div className="conv-empty">
+            <div>No conversations matching &ldquo;{convQuery.trim()}&rdquo;.</div>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => {
+                setSearch(convQuery.trim())
+                setConvQuery('')
+                setShowDirectory(true)
+                void onRefreshDirectory()
+              }}
+            >
+              Search People
+            </button>
+          </div>
         ) : (
-          sortedConversations.map((conv) => {
+          filteredConversations.map((conv) => {
             const peerName = peerNameFor(conv, me.id, usersById)
             const tone = avatarTone(peerName)
             const msgs = messagesByConv[conv.id] ?? []
             const last = msgs.length > 0 ? msgs[msgs.length - 1] : null
             const unread = unreadByConv[conv.id] ?? 0
             const active = conv.id === selectedConvId
-
-            const preview = last
-              ? `${last.sender_id === me.id ? 'You: ' : ''}${last.body}`
-              : conv.last_seq > 0
-                ? `${conv.last_seq} ${conv.last_seq === 1 ? 'message' : 'messages'}`
-                : 'No messages yet'
+            const preview = formatConversationPreview(
+              draftsByConv[conv.id],
+              last,
+              me.id,
+              conv.last_seq,
+            )
 
             return (
               <button
                 key={conv.id}
                 type="button"
+                data-conv-id={conv.id}
                 className={`conv-item ${active ? 'active' : ''}`}
                 aria-current={active ? 'true' : undefined}
                 onClick={() => onSelectConversation(conv.id)}
@@ -272,7 +388,10 @@ export function Sidebar({
                     </span>
                   </span>
                   <span className="conv-bottom">
-                    <span className="conv-preview">{preview}</span>
+                    <span className="conv-preview">
+                      {preview.isDraft && <span className="conv-draft-tag">Draft:</span>}
+                      {preview.text}
+                    </span>
                     {unread > 0 && (
                       <span className="unread-badge">
                         {unread}
@@ -293,6 +412,7 @@ export function Sidebar({
           type="button"
           className="btn btn-ghost"
           style={{ fontSize: '13px' }}
+          title="Inspect PostgreSQL vs db-engine parity & run audits"
           onClick={onOpenParity}
         >
           DB Parity
