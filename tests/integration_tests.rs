@@ -1948,6 +1948,19 @@ async fn startup_backfill_rebuilds_empty_custom_db_from_postgres() {
         next_ws_frame(&mut bob_ws).await,
         ServerWsMessage::Message { .. }
     ));
+    let read_resp = server
+        .client
+        .post(server.url(&format!(
+            "/api/v1/conversations/{}/read",
+            live.conversation_id
+        )))
+        .bearer_auth(&bob.token)
+        .json(&json!({ "seq": live.seq }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_resp.status(), StatusCode::OK);
+
     let _ = bob_ws.close(None).await;
     drop(bob_ws);
     wait_until_offline(&server, 0).await;
@@ -1977,6 +1990,7 @@ async fn startup_backfill_rebuilds_empty_custom_db_from_postgres() {
     assert_eq!(summary.sessions, 2);
     assert_eq!(summary.conversations, 1);
     assert_eq!(summary.messages, 2);
+    assert_eq!(summary.read_cursors, 1);
 
     // Calling backfill again when complete must be a no-op.
     let second = reopened
@@ -1985,7 +1999,21 @@ async fn startup_backfill_rebuilds_empty_custom_db_from_postgres() {
         .expect("second backfill call");
     assert!(second.skipped);
 
-    // Full 1-to-1 audit must now be 100% in sync, including delivered vs undelivered indexes.
+    // Shadow-verified conversation summaries must reflect Bob's backfilled read cursor (1 read, 1 unread).
+    let bob_summaries = reopened
+        .list_user_conversation_summaries(bob.user.id)
+        .await
+        .expect("list bob summaries after backfill");
+    assert_eq!(bob_summaries.len(), 1);
+    assert_eq!(bob_summaries[0].last_read_seq, 1);
+    assert_eq!(bob_summaries[0].unread_count, 1);
+    let stats_after_backfill = reopened.validation_stats();
+    assert_eq!(
+        stats_after_backfill.read_mismatches, 0,
+        "summary read mismatch after backfill: {stats_after_backfill:?}"
+    );
+
+    // Full 1-to-1 audit must now be 100% in sync, including delivered vs undelivered and read cursors.
     let audit = reopened.run_full_audit().await.unwrap();
     assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
     assert_eq!(audit.users_checked, 2);
@@ -2008,6 +2036,7 @@ async fn startup_backfill_rebuilds_empty_custom_db_from_postgres() {
     assert!(!recovered.skipped);
     assert_eq!(recovered.users, 2);
     assert_eq!(recovered.messages, 2);
+    assert_eq!(recovered.read_cursors, 1);
     let audit_after_crash = partial.run_full_audit().await.unwrap();
     assert!(
         audit_after_crash.in_sync,

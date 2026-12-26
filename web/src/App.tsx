@@ -1079,6 +1079,7 @@ export function App() {
         pushedParityHistoryRef.current = false
         parityOpenRef.current = false
         setParityOpen(false)
+        markVisibleConversationRead()
         return
       }
       if (mobileChatOpenRef.current) {
@@ -1091,7 +1092,7 @@ export function App() {
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [focusConversationInSidebar])
+  }, [focusConversationInSidebar, markVisibleConversationRead])
 
   // Global Cmd/Ctrl+K shortcut focuses conversation search (returning to sidebar on mobile).
   useEffect(() => {
@@ -1165,17 +1166,6 @@ export function App() {
     setMobileChatOpen(true)
   }
 
-  function handleOpenParity() {
-    parityOpenRef.current = true
-    setParityOpen(true)
-  }
-
-  function handleCloseParity() {
-    parityOpenRef.current = false
-    setParityOpen(false)
-    markVisibleConversationRead()
-  }
-
   async function handleStartDirectChat(peer: User) {
     const current = sessionRef.current
     if (!current) return
@@ -1243,6 +1233,7 @@ export function App() {
         ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
       }
     }
+    markVisibleConversationRead()
   }
 
   function handleDraftChange(convId: string, value: string) {

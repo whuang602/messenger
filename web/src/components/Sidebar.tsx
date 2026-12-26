@@ -79,7 +79,8 @@ export function Sidebar({
     return sortedConversations.filter((conv) => {
       const peerName = peerNameFor(conv, me.id, usersById).toLowerCase()
       if (peerName.includes(q)) return true
-      const lastBody = messagesByConv[conv.id]?.at(-1)?.body.toLowerCase() ?? ''
+      const lastBody =
+        (messagesByConv[conv.id]?.at(-1) ?? conv.last_message)?.body.toLowerCase() ?? ''
       if (lastBody.includes(q)) return true
       const draft = draftsByConv[conv.id]?.toLowerCase() ?? ''
       return draft.includes(q)

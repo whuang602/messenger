@@ -96,6 +96,7 @@ pub struct BackfillSummary {
     pub sessions: usize,
     pub conversations: usize,
     pub messages: usize,
+    pub read_cursors: usize,
 }
 
 impl BackfillSummary {
@@ -106,6 +107,7 @@ impl BackfillSummary {
             sessions: 0,
             conversations: 0,
             messages: 0,
+            read_cursors: 0,
         }
     }
 }
@@ -196,6 +198,7 @@ impl MirroredStore {
         let users = PostgresStore::list_users_in_tx(&mut tx).await?;
         let sessions = PostgresStore::list_sessions_in_tx(&mut tx).await?;
         let conversations = PostgresStore::list_all_conversations_in_tx(&mut tx).await?;
+        let read_cursors = PostgresStore::list_all_read_cursors_in_tx(&mut tx).await?;
         let first_msg_batch =
             PostgresStore::list_messages_batch_in_tx(&mut tx, None, MESSAGE_BATCH_SIZE).await?;
 
@@ -203,6 +206,7 @@ impl MirroredStore {
             && sessions.is_empty()
             && conversations.is_empty()
             && first_msg_batch.is_empty()
+            && read_cursors.is_empty()
         {
             tx.commit().await?;
             return Ok(BackfillSummary {
@@ -211,6 +215,7 @@ impl MirroredStore {
                 sessions: 0,
                 conversations: 0,
                 messages: 0,
+                read_cursors: 0,
             });
         }
 
@@ -247,6 +252,12 @@ impl MirroredStore {
             .await?;
         }
 
+        // Apply read cursors after messages so per-member unread sequence indexes
+        // in db-engine are pruned to match PostgreSQL.
+        for cursor in &read_cursors {
+            self.custom_db.put_read_cursor(cursor.clone()).await?;
+        }
+
         tx.commit().await?;
         self.custom_db.flush().await?;
         self.custom_db.set_backfill_state("complete").await?;
@@ -258,6 +269,7 @@ impl MirroredStore {
             sessions: sessions.len(),
             conversations: conversations.len(),
             messages: messages_count,
+            read_cursors: read_cursors.len(),
         })
     }
 

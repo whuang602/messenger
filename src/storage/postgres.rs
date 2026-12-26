@@ -724,6 +724,28 @@ impl PostgresStore {
             .collect())
     }
 
+    pub async fn list_all_read_cursors_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> StorageResult<Vec<ReadCursor>> {
+        let rows = sqlx::query(
+            "SELECT conversation_id, user_id, last_read_seq
+             FROM conversation_members
+             WHERE last_read_seq > 0
+             ORDER BY conversation_id ASC, user_id ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ReadCursor {
+                conversation_id: r.get("conversation_id"),
+                user_id: r.get("user_id"),
+                last_read_seq: r.get("last_read_seq"),
+            })
+            .collect())
+    }
+
     /// Converts conversation rows into `Conversation`s, loading all members with a
     /// single batched `ANY($1)` query instead of one query per conversation (N+1).
     async fn rows_to_conversations(
