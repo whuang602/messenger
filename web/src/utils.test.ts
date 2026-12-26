@@ -16,6 +16,7 @@ import {
   safeStorageRemove,
   safeStorageSet,
   shouldGroupWithPrevious,
+  shouldLoadInitialHistoryPage,
   shouldShowMessageMeta,
   utf8ByteLength,
 } from './utils.ts'
@@ -131,6 +132,14 @@ describe('history bounds', () => {
     assert.equal(hasOlderMessages([msg({ id: 'b', seq: 60 })], undefined), true)
     assert.equal(hasOlderMessages([msg({ id: 'b', seq: 60 })], 60), false)
     assert.equal(hasOlderMessages([], undefined), false)
+  })
+
+  it('loads the initial history page even when offline WS frames arrived first', () => {
+    const pushedOffline = [msg({ id: 'm4', seq: 4 }), msg({ id: 'm5', seq: 5 })]
+    assert.equal(shouldLoadInitialHistoryPage(pushedOffline, false), true)
+    assert.equal(shouldLoadInitialHistoryPage(pushedOffline, true), false)
+    assert.equal(shouldLoadInitialHistoryPage([], true), true)
+    assert.equal(shouldLoadInitialHistoryPage([msg({ id: 'opt', seq: 0 })], true), true)
   })
 })
 

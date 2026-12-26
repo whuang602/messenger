@@ -275,6 +275,21 @@ export function hasOlderMessages(
   return true
 }
 
+/**
+ * Returns true when opening/syncing a conversation must fetch the full newest history page
+ * (`before_seq=MAX`) rather than only paging forward with `after_seq`.
+ *
+ * Offline/live WebSocket frames can populate `messages` for an unopened conversation before its
+ * initial history page has ever been fetched; checking `initialHistoryLoaded` ensures those
+ * pushed frames do not hide older messages behind "Load older messages".
+ */
+export function shouldLoadInitialHistoryPage(
+  messages: readonly UiMessage[],
+  initialHistoryLoaded: boolean,
+): boolean {
+  return !initialHistoryLoaded || persistedSeqBounds(messages) === null
+}
+
 export function generateClientMsgId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()

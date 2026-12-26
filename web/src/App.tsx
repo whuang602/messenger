@@ -23,6 +23,7 @@ import {
   safeStorageGet,
   safeStorageRemove,
   safeStorageSet,
+  shouldLoadInitialHistoryPage,
 } from './utils'
 import { MessengerSocket } from './ws'
 
@@ -206,6 +207,8 @@ export function App() {
   const lastResyncAtRef = useRef(0)
   /** Per-conversation sync ticket so only the newest overlapping sync clears the loading flag. */
   const historySyncTicketRef = useRef<Map<string, number>>(new Map())
+  /** Conversations that have completed at least one initial newest-page history fetch. */
+  const initialHistoryLoadedRef = useRef<Set<string>>(new Set())
 
   const sessionToken = session?.token ?? null
 
@@ -271,6 +274,7 @@ export function App() {
     seenMessageIdsRef.current.clear()
     newConvRefreshRequestedRef.current.clear()
     historySyncTicketRef.current.clear()
+    initialHistoryLoadedRef.current.clear()
     lastSentReadSeqRef.current.clear()
     hasConnectedOnceRef.current = false
     selectedConvRef.current = null
@@ -624,6 +628,7 @@ export function App() {
         setHistoryFloorByConv((prev) => omitKey(prev, convId))
       }
       recordBackwardPage(convId, res.messages, res.has_more, Number.MAX_SAFE_INTEGER)
+      initialHistoryLoadedRef.current.add(convId)
       const pageBounds = persistedSeqBounds(res.messages)
       if (pageBounds && isConversationVisible(convId)) {
         markRead(convId, pageBounds.newest)
@@ -634,7 +639,7 @@ export function App() {
 
   /**
    * Brings a conversation up to date without ever leaving a hole:
-   * - nothing loaded yet -> newest page;
+   * - initial history page not loaded yet (even if offline WS frames arrived first) -> newest page;
    * - otherwise page forward with `after_seq` from the newest loaded seq (re-reading the window of
    *   recent undelivered outgoing messages so their receipts refresh), up to MAX_CATCHUP_PAGES;
    *   if still behind, reset cleanly to the newest page.
@@ -654,7 +659,10 @@ export function App() {
       try {
         const existing = messagesByConvRef.current[convId] ?? []
         const bounds = persistedSeqBounds(existing)
-        if (!bounds) {
+        if (
+          !bounds ||
+          shouldLoadInitialHistoryPage(existing, initialHistoryLoadedRef.current.has(convId))
+        ) {
           await loadLatestPage(convId, token, epoch, sig, false)
         } else {
           const meId = sessionRef.current?.user.id
