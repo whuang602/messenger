@@ -1353,6 +1353,44 @@ export function App() {
     await sendInConversation(convId, body)
   }
 
+  async function handleSendImage(file: File, caption: string) {
+    const current = sessionRef.current
+    const convId = selectedConvRef.current
+    if (!current || !convId) return
+    const epoch = sessionEpochRef.current
+    const uploaded = await api.uploadImage(
+      current.token,
+      convId,
+      file,
+      sessionAbortRef.current.signal,
+    )
+    if (epoch !== sessionEpochRef.current) return
+
+    const clientMsgId = generateClientMsgId()
+    const persisted = await api.sendMessageHttp(
+      current.token,
+      {
+        conversation_id: convId,
+        body: caption,
+        attachment_id: uploaded.id,
+        client_msg_id: clientMsgId,
+      },
+      sessionAbortRef.current.signal,
+    )
+    if (epoch !== sessionEpochRef.current) return
+    mergeIntoConversation(convId, [{ ...persisted, client_msg_id: clientMsgId }])
+    setConversations((prev) => applyLatestMessage(prev, persisted))
+  }
+
+  const handleFetchAttachment = useCallback(
+    async (attachmentId: string, signal?: AbortSignal) => {
+      const current = sessionRef.current
+      if (!current) throw new Error('Not signed in')
+      return api.downloadAttachment(current.token, attachmentId, signal)
+    },
+    [api],
+  )
+
   async function handleRetryMessage(msg: UiMessage) {
     if (msg.local_status !== 'failed') return
     clearAckTimer(msg.client_msg_id)
@@ -1456,6 +1494,8 @@ export function App() {
             }
           }}
           onSendMessage={handleSendMessage}
+          onSendImage={handleSendImage}
+          fetchAttachment={handleFetchAttachment}
           onRetryMessage={handleRetryMessage}
           onDiscardMessage={handleDiscardMessage}
         />

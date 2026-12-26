@@ -181,6 +181,8 @@ pub struct AuditReport {
     pub sessions_checked: usize,
     pub conversations_checked: usize,
     pub messages_checked: usize,
+    #[serde(default)]
+    pub attachments_checked: usize,
     pub discrepancies: Vec<AuditDiscrepancy>,
 }
 
@@ -193,5 +195,6 @@ pub struct NewMessage {
     pub recipient_id: Option<Uuid>,
     pub content_type: String,
     pub body: String,
+    pub attachment_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }

@@ -10,7 +10,8 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::models::{
-    Conversation, ConversationSummary, Message, ReadCursor, Session, User, utc_now_micros,
+    Attachment, AttachmentMeta, Conversation, ConversationSummary, Message, ReadCursor, Session,
+    User, sha256_hex, utc_now_micros,
 };
 use crate::storage::custom_db::{CustomDbStore, MirrorWrite, ops};
 use crate::storage::postgres::PostgresStore;
@@ -97,6 +98,7 @@ pub struct BackfillSummary {
     pub conversations: usize,
     pub messages: usize,
     pub read_cursors: usize,
+    pub attachments: usize,
 }
 
 impl BackfillSummary {
@@ -108,6 +110,7 @@ impl BackfillSummary {
             conversations: 0,
             messages: 0,
             read_cursors: 0,
+            attachments: 0,
         }
     }
 }
@@ -198,6 +201,7 @@ impl MirroredStore {
         let users = PostgresStore::list_users_in_tx(&mut tx).await?;
         let sessions = PostgresStore::list_sessions_in_tx(&mut tx).await?;
         let conversations = PostgresStore::list_all_conversations_in_tx(&mut tx).await?;
+        let attachment_ids = PostgresStore::list_all_attachment_ids_in_tx(&mut tx).await?;
         let read_cursors = PostgresStore::list_all_read_cursors_in_tx(&mut tx).await?;
         let first_msg_batch =
             PostgresStore::list_messages_batch_in_tx(&mut tx, None, MESSAGE_BATCH_SIZE).await?;
@@ -205,6 +209,7 @@ impl MirroredStore {
         if users.is_empty()
             && sessions.is_empty()
             && conversations.is_empty()
+            && attachment_ids.is_empty()
             && first_msg_batch.is_empty()
             && read_cursors.is_empty()
         {
@@ -216,6 +221,7 @@ impl MirroredStore {
                 conversations: 0,
                 messages: 0,
                 read_cursors: 0,
+                attachments: 0,
             });
         }
 
@@ -230,6 +236,14 @@ impl MirroredStore {
         }
         for conv in &conversations {
             self.custom_db.put_conversation(conv.clone()).await?;
+        }
+
+        let mut attachments_count = 0usize;
+        for att_id in &attachment_ids {
+            if let Some(att) = PostgresStore::get_attachment_in_tx(&mut tx, *att_id).await? {
+                self.custom_db.put_attachment(att).await?;
+                attachments_count += 1;
+            }
         }
 
         let mut messages_count = 0usize;
@@ -270,6 +284,7 @@ impl MirroredStore {
             conversations: conversations.len(),
             messages: messages_count,
             read_cursors: read_cursors.len(),
+            attachments: attachments_count,
         })
     }
 
@@ -679,16 +694,123 @@ impl MirroredStore {
         .await
     }
 
+    // ---- Attachments ----
+
+    pub async fn create_attachment(&self, att: Attachment) -> StorageResult<AttachmentMeta> {
+        let this = self.clone();
+        detached(async move {
+            let t0 = Instant::now();
+            let meta = this.postgres.create_attachment(&att).await?;
+            let pg_elapsed = t0.elapsed();
+
+            this.mirror_write(
+                "create_attachment",
+                meta.id.to_string(),
+                pg_elapsed,
+                MirrorWrite::PutAttachment(att),
+            )
+            .await;
+            Ok(meta)
+        })
+        .await
+    }
+
+    pub async fn get_attachment_meta(&self, id: Uuid) -> StorageResult<Option<AttachmentMeta>> {
+        let t0 = Instant::now();
+        let pg_val = self.postgres.get_attachment_meta(id).await?;
+        let pg_elapsed = t0.elapsed();
+
+        self.shadow_read(
+            "get_attachment_meta",
+            || id.to_string(),
+            pg_elapsed,
+            &pg_val,
+            move |engine| ops::get_attachment_meta(engine, id),
+        )
+        .await;
+        Ok(pg_val)
+    }
+
+    /// Reads an attachment from PostgreSQL and shadow-verifies both metadata and
+    /// exact byte-for-byte payload equality against `db-engine`. Raw image bytes
+    /// are always redacted in discrepancy telemetry.
+    pub async fn get_attachment(&self, id: Uuid) -> StorageResult<Option<Attachment>> {
+        let t0 = Instant::now();
+        let pg_val = self.postgres.get_attachment(id).await?;
+        let pg_elapsed = t0.elapsed();
+
+        if self.mode.verifies_reads() {
+            match self
+                .custom_db
+                .exec_timed(move |engine| ops::get_attachment(engine, id))
+                .await
+            {
+                (Ok(custom_val), custom_elapsed) => {
+                    let mut guard = self.telemetry.lock().expect("telemetry mutex poisoned");
+                    guard.reads_checked += 1;
+                    guard.total_pg_read_us += pg_elapsed.as_micros();
+                    guard.total_custom_read_us += custom_elapsed.as_micros();
+                    if custom_val == pg_val {
+                        guard.reads_matched += 1;
+                    } else {
+                        guard.read_mismatches += 1;
+                        let pg_summary = pg_val.as_ref().map(redacted_attachment_summary);
+                        let custom_summary = custom_val.as_ref().map(redacted_attachment_summary);
+                        tracing::warn!(
+                            operation = "get_attachment",
+                            key = %id,
+                            "custom db attachment differed from postgres"
+                        );
+                        guard.push_discrepancy(DiscrepancyEvent {
+                            timestamp: utc_now_micros(),
+                            operation: "get_attachment".into(),
+                            kind: DiscrepancyKind::ReadMismatch,
+                            key_or_id: id.to_string(),
+                            details: "custom db attachment metadata or raw bytes differed from postgres"
+                                .into(),
+                            postgres_value: pg_summary,
+                            custom_db_value: custom_summary,
+                        });
+                    }
+                }
+                (Err(err), custom_elapsed) => {
+                    let mut guard = self.telemetry.lock().expect("telemetry mutex poisoned");
+                    guard.reads_checked += 1;
+                    guard.read_errors += 1;
+                    guard.total_pg_read_us += pg_elapsed.as_micros();
+                    guard.total_custom_read_us += custom_elapsed.as_micros();
+                    tracing::warn!(
+                        operation = "get_attachment",
+                        key = %id,
+                        error = %err,
+                        "custom db shadow read failed"
+                    );
+                    guard.push_discrepancy(DiscrepancyEvent {
+                        timestamp: utc_now_micros(),
+                        operation: "get_attachment".into(),
+                        kind: DiscrepancyKind::ReadError,
+                        key_or_id: id.to_string(),
+                        details: err.to_string(),
+                        postgres_value: pg_val.as_ref().map(redacted_attachment_summary),
+                        custom_db_value: None,
+                    });
+                }
+            }
+        }
+
+        Ok(pg_val)
+    }
+
     // ---- Full 1-to-1 Parity Audit ----
 
     /// Performs an exhaustive 1-to-1 comparison of every user, session,
-    /// conversation, message, and read cursor — plus the custom DB secondary indexes
-    /// (`user_by_name`, `user_convs`, `user_undelivered`) — between PostgreSQL and
-    /// `db-engine`.
+    /// conversation, message, read cursor, and binary attachment — plus the custom
+    /// DB secondary indexes (`user_by_name`, `user_convs`, `user_undelivered`) —
+    /// between PostgreSQL and `db-engine`.
     ///
     /// Only one audit may run at a time; a concurrent call fails fast with
-    /// `StorageError::InvalidInput("audit already in progress")`. Message bodies and
-    /// session tokens are redacted from the report.
+    /// `StorageError::InvalidInput("audit already in progress")`. Message bodies,
+    /// raw image bytes, and session tokens are redacted from the report.
     pub async fn run_full_audit(&self) -> StorageResult<AuditReport> {
         let _permit = self
             .audit_permit
@@ -768,7 +890,60 @@ impl MirroredStore {
             &mut discrepancies,
         );
 
-        // 6. Secondary indexes
+        // 6. Attachments (metadata + exact raw byte-for-byte payload comparison)
+        let pg_att_metas = self.postgres.list_all_attachment_metas().await?;
+        let custom_att_metas = self.custom_db.list_all_attachment_metas().await?;
+        compare_maps(
+            "attachment",
+            pg_att_metas.iter().map(|a| (a.id.to_string(), a)).collect(),
+            custom_att_metas
+                .iter()
+                .map(|a| (a.id.to_string(), a))
+                .collect(),
+            |id| id.to_string(),
+            &mut discrepancies,
+        );
+        for meta in &pg_att_metas {
+            let pg_att = self.postgres.get_attachment(meta.id).await?;
+            let custom_att = self.custom_db.get_attachment(meta.id).await;
+            match (pg_att, custom_att) {
+                (Some(pg), Ok(Some(custom))) => {
+                    if pg.data != custom.data || sha256_hex(&pg.data) != pg.meta.sha256 {
+                        discrepancies.push(AuditDiscrepancy {
+                            entity_type: "attachment".into(),
+                            entity_id: meta.id.to_string(),
+                            issue: "attachment raw bytes or SHA-256 mismatch".into(),
+                            postgres_value: Some(redacted_attachment_summary(&pg)),
+                            custom_db_value: Some(redacted_attachment_summary(&custom)),
+                        });
+                    }
+                }
+                (Some(pg), Ok(None)) => {
+                    // Metadata discrepancy already recorded if meta was missing, but guard data-only drift.
+                    if custom_att_metas.iter().any(|m| m.id == meta.id) {
+                        discrepancies.push(AuditDiscrepancy {
+                            entity_type: "attachment".into(),
+                            entity_id: meta.id.to_string(),
+                            issue: "attachment raw bytes missing in custom db".into(),
+                            postgres_value: Some(redacted_attachment_summary(&pg)),
+                            custom_db_value: None,
+                        });
+                    }
+                }
+                (Some(pg), Err(err)) => {
+                    discrepancies.push(AuditDiscrepancy {
+                        entity_type: "attachment".into(),
+                        entity_id: meta.id.to_string(),
+                        issue: format!("custom db attachment read error: {err}"),
+                        postgres_value: Some(redacted_attachment_summary(&pg)),
+                        custom_db_value: None,
+                    });
+                }
+                (None, _) => {}
+            }
+        }
+
+        // 7. Secondary indexes
         self.audit_secondary_indexes(&pg_users, &pg_convs, &pg_msgs, &mut discrepancies)
             .await?;
 
@@ -792,6 +967,7 @@ impl MirroredStore {
             sessions_checked: pg_sessions.len(),
             conversations_checked: pg_convs.len(),
             messages_checked: pg_msgs.len(),
+            attachments_checked: pg_att_metas.len(),
             discrepancies,
         })
     }
@@ -981,6 +1157,22 @@ enum ReadOutcome {
     Matched,
     Mismatch(DiscrepancyEvent),
     Error(DiscrepancyEvent),
+}
+
+/// Builds a redacted, size-bounded summary of an attachment for discrepancy
+/// telemetry and audit reports without exposing raw binary bytes.
+fn redacted_attachment_summary(att: &Attachment) -> serde_json::Value {
+    serde_json::json!({
+        "id": att.meta.id,
+        "conversation_id": att.meta.conversation_id,
+        "uploader_id": att.meta.uploader_id,
+        "content_type": att.meta.content_type,
+        "filename": att.meta.filename,
+        "byte_size": att.meta.byte_size,
+        "sha256": att.meta.sha256,
+        "actual_data_sha256": sha256_hex(&att.data),
+        "data": format!("<redacted:{} bytes>", att.data.len()),
+    })
 }
 
 fn verify_read<T: PartialEq + Serialize>(
@@ -1240,6 +1432,7 @@ mod tests {
                 recipient_id: Some(bob),
                 content_type: "text/plain".into(),
                 body: secret_body.into(),
+                attachment: None,
                 created_at: utc_now_micros(),
                 delivered_at: None,
             }),

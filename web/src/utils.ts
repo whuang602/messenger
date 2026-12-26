@@ -152,10 +152,15 @@ export function formatConversationPreview(
     return { isDraft: true, text: trimmedDraft.replace(/\s+/g, ' ') }
   }
   if (lastMsg) {
-    const cleanBody = lastMsg.body.replace(/\s+/g, ' ')
+    const cleanBody = lastMsg.body.replace(/\s+/g, ' ').trim()
+    const prefix = lastMsg.sender_id === meId ? 'You: ' : ''
+    if (lastMsg.attachment) {
+      const label = cleanBody ? `Image · ${cleanBody}` : `Image: ${lastMsg.attachment.filename}`
+      return { isDraft: false, text: `${prefix}${label}` }
+    }
     return {
       isDraft: false,
-      text: `${lastMsg.sender_id === meId ? 'You: ' : ''}${cleanBody}`,
+      text: `${prefix}${cleanBody}`,
     }
   }
   if (lastSeq > 0) {

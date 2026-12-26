@@ -102,9 +102,16 @@ pub fn ws_url_for(normalized_base: &str) -> Result<String, ClientError> {
     Ok(format!("{rest}/ws"))
 }
 
-/// Maximum HTTP response payload accepted by the CLI (8 MiB).
+/// Maximum HTTP response payload accepted by the CLI (8 MiB for JSON).
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub struct DownloadedAttachment {
+    pub content_type: String,
+    pub sha256: String,
+    pub data: Vec<u8>,
+}
 
 /// Returns `true` when `normalized_url` uses unencrypted `http://` to a host
 /// other than loopback (`localhost`, `127.0.0.1`, `::1`).
@@ -337,12 +344,27 @@ impl ApiClient {
         body: &str,
         client_msg_id: Option<&str>,
     ) -> Result<Message, ClientError> {
+        self.send_message_with_attachment(token, conversation_id, body, None, client_msg_id)
+            .await
+    }
+
+    pub async fn send_message_with_attachment(
+        &self,
+        token: &str,
+        conversation_id: Uuid,
+        body: &str,
+        attachment_id: Option<Uuid>,
+        client_msg_id: Option<&str>,
+    ) -> Result<Message, ClientError> {
         let mut payload = json!({
             "conversation_id": conversation_id,
             "body": body,
         });
         if let Some(cid) = client_msg_id {
             payload["client_msg_id"] = json!(cid);
+        }
+        if let Some(att_id) = attachment_id {
+            payload["attachment_id"] = json!(att_id);
         }
 
         let resp = self
@@ -354,6 +376,88 @@ impl ApiClient {
             .await
             .map_err(|err| ClientError::Network(err.to_string()))?;
         decode_json(resp).await
+    }
+
+    pub async fn upload_image(
+        &self,
+        token: &str,
+        conversation_id: Uuid,
+        filename: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<crate::models::AttachmentMeta, ClientError> {
+        let mut req = self
+            .http
+            .post(self.url(&format!("/api/v1/conversations/{conversation_id}/images")))
+            .bearer_auth(token)
+            .header("Content-Type", content_type)
+            .body(bytes);
+        if let Ok(val) = HeaderValue::from_str(filename) {
+            req = req.header("X-Filename", val);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn download_attachment(
+        &self,
+        token: &str,
+        attachment_id: Uuid,
+    ) -> Result<DownloadedAttachment, ClientError> {
+        let resp = self
+            .http
+            .get(self.url(&format!("/api/v1/attachments/{attachment_id}")))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
+            return Err(parse_error_body(status, &text));
+        }
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let expected_sha256 = resp
+            .headers()
+            .get("x-content-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > crate::models::MAX_IMAGE_BYTES {
+                return Err(ClientError::Network(format!(
+                    "attachment download exceeded maximum size of {} bytes",
+                    crate::models::MAX_IMAGE_BYTES
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let actual_sha256 = crate::models::sha256_hex(&bytes);
+        if let Some(ref expected) = expected_sha256
+            && expected != &actual_sha256
+        {
+            return Err(ClientError::Network(format!(
+                "attachment SHA-256 mismatch during download (expected {expected}, got {actual_sha256})"
+            )));
+        }
+        Ok(DownloadedAttachment {
+            content_type,
+            sha256: actual_sha256,
+            data: bytes,
+        })
     }
 
     pub async fn storage_validation(

@@ -153,4 +153,53 @@ describe('MessengerApi', () => {
     await assert.rejects(api.listMessages('t', 'c1', { beforeSeq: 1, afterSeq: 1 }))
     assert.equal(calls.length, 2)
   })
+
+  it('uploads raw image bytes with X-Filename header', async () => {
+    const raw = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff])
+    const file = new File([raw], 'sample.png', { type: 'image/png' })
+    const meta = {
+      id: 'att-1',
+      conversation_id: 'c1',
+      uploader_id: 'u1',
+      content_type: 'image/png',
+      filename: 'sample.png',
+      byte_size: raw.byteLength,
+      sha256: 'deadbeef',
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const calls = mockFetch(201, meta)
+    const res = await new MessengerApi('http://h/').uploadImage('tok', 'c1', file)
+    assert.deepEqual(res, meta)
+    assert.equal(calls[0].url, 'http://h/api/v1/conversations/c1/images')
+    assert.equal(calls[0].init.method, 'POST')
+    const headers = calls[0].init.headers as Record<string, string>
+    assert.equal(headers.Authorization, 'Bearer tok')
+    assert.equal(headers['Content-Type'], 'image/png')
+    assert.equal(headers['X-Filename'], 'sample.png')
+    assert.equal(calls[0].init.body, file)
+  })
+
+  it('downloads exact raw attachment bytes with X-Content-SHA256 header', async () => {
+    const expected = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0xfe, 0xff])
+    const calls: Call[] = []
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      calls.push({ url, init })
+      return new Response(expected, {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Content-SHA256': 'abcd1234',
+        },
+      })
+    }) as typeof fetch
+
+    const res = await new MessengerApi('http://h').downloadAttachment('tok', 'att/1')
+    assert.equal(calls[0].url, 'http://h/api/v1/attachments/att%2F1')
+    const headers = calls[0].init.headers as Record<string, string>
+    assert.equal(headers.Authorization, 'Bearer tok')
+    assert.equal(res.sha256, 'abcd1234')
+    assert.equal(res.contentType, 'image/png')
+    const actual = new Uint8Array(await res.blob.arrayBuffer())
+    assert.deepEqual(actual, expected)
+  })
 })

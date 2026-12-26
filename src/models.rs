@@ -1,6 +1,86 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+/// Maximum accepted raw image upload size (10 MiB).
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Computes the lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Detects a supported raster image format strictly from magic bytes (never
+/// trusting untrusted `Content-Type` headers, and intentionally excluding SVG
+/// to prevent stored XSS).
+pub fn detect_image_content_type(bytes: &[u8]) -> Option<&'static str> {
+    // PNG: 8-byte signature \x89PNG\r\n\x1a\n
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    // JPEG: SOI marker \xFF\xD8\xFF
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    // GIF: GIF87a or GIF89a
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("image/gif");
+    }
+    // WebP: RIFF <4-byte size> WEBP
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+/// Default file extension for a detected image MIME type.
+pub fn default_extension_for_image(content_type: &str) -> &'static str {
+    match content_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "bin",
+    }
+}
+
+/// Sanitizes an optional client-supplied filename into a safe, single-segment
+/// display filename with no path traversal, quotes, or control characters.
+pub fn sanitize_attachment_filename(raw: Option<&str>, content_type: &str) -> String {
+    let fallback = format!("image.{}", default_extension_for_image(content_type));
+    let Some(raw) = raw else {
+        return fallback;
+    };
+    // Strip any directory prefix on either Unix or Windows paths.
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '"' | '\'' | ';' | '\0' | '/' | '\\')
+                && !is_invisible_or_blank_char(c)
+                || c == ' '
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        return fallback;
+    }
+    // Cap length at 180 chars on a valid UTF-8 boundary.
+    let truncated: String = trimmed.chars().take(180).collect();
+    if truncated.is_empty() {
+        fallback
+    } else {
+        truncated
+    }
+}
 
 /// Returns the current UTC timestamp truncated to microsecond precision.
 ///
@@ -189,6 +269,27 @@ impl std::ops::Deref for ConversationSummary {
     }
 }
 
+/// Metadata describing a lossless binary image attachment stored in PostgreSQL
+/// and mirrored 1-for-1 into `db-engine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+    pub id: Uuid,
+    pub conversation_id: Uuid,
+    pub uploader_id: Uuid,
+    pub content_type: String,
+    pub filename: String,
+    pub byte_size: i64,
+    pub sha256: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Complete image attachment including raw lossless bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub meta: AttachmentMeta,
+    pub data: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: Uuid,
@@ -197,9 +298,11 @@ pub struct Message {
     pub sender_id: Uuid,
     /// Populated for 1-1 direct messages; `None` for future group chats.
     pub recipient_id: Option<Uuid>,
-    /// Defaults to `"text/plain"`; allows future E2EE ciphertext envelopes without schema breaks.
+    /// Defaults to `"text/plain"` (or attachment MIME type); allows future E2EE ciphertext envelopes without schema breaks.
     pub content_type: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentMeta>,
     pub created_at: DateTime<Utc>,
     pub delivered_at: Option<DateTime<Utc>>,
 }
@@ -215,9 +318,12 @@ pub enum ClientWsMessage {
         recipient_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation_id: Option<Uuid>,
+        #[serde(default)]
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment_id: Option<Uuid>,
     },
     MarkRead {
         conversation_id: Uuid,

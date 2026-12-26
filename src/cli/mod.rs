@@ -329,6 +329,127 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             Ok(0)
         }
 
+        Command::SendImage {
+            target,
+            file,
+            caption,
+        } => {
+            use crate::models::{
+                MAX_IMAGE_BYTES, detect_image_content_type, sha256_hex,
+            };
+
+            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let meta = std::fs::metadata(&file).map_err(|err| {
+                CliFailure::error(format!("failed to read '{}': {err}", file.display()))
+            })?;
+            if meta.len() == 0 {
+                return Err(CliFailure::error("image file is empty"));
+            }
+            if meta.len() > MAX_IMAGE_BYTES as u64 {
+                return Err(CliFailure::error(format!(
+                    "image file exceeds maximum size of {MAX_IMAGE_BYTES} bytes"
+                )));
+            }
+            let bytes = std::fs::read(&file).map_err(|err| {
+                CliFailure::error(format!("failed to read '{}': {err}", file.display()))
+            })?;
+            let content_type = detect_image_content_type(&bytes).ok_or_else(|| {
+                CliFailure::error(
+                    "unsupported or invalid image format; supported formats: PNG, JPEG, GIF, WebP",
+                )
+            })?;
+            let caption_str = caption.unwrap_or_default();
+            if !caption_str.is_empty() {
+                validate_message_body(&caption_str)?;
+            }
+            let local_sha256 = sha256_hex(&bytes);
+            let local_len = bytes.len();
+            let filename = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image")
+                .to_string();
+
+            let resolved = resolve_target(&api, &saved, &target).await?;
+            let uploaded = api
+                .upload_image(
+                    &saved.token,
+                    resolved.conversation.id,
+                    &filename,
+                    content_type,
+                    bytes,
+                )
+                .await?;
+            if uploaded.sha256 != local_sha256 || uploaded.byte_size as usize != local_len {
+                return Err(CliFailure::error(format!(
+                    "uploaded image verification failed (expected {local_len} B / {local_sha256}, server stored {} B / {})",
+                    uploaded.byte_size, uploaded.sha256
+                )));
+            }
+
+            let client_msg_id = Uuid::new_v4().to_string();
+            let msg = api
+                .send_message_with_attachment(
+                    &saved.token,
+                    resolved.conversation.id,
+                    &caption_str,
+                    Some(uploaded.id),
+                    Some(&client_msg_id),
+                )
+                .await?;
+
+            if json_output {
+                print_json(&msg)?;
+            } else {
+                let status = if msg.delivered_at.is_some() {
+                    "✓✓ delivered"
+                } else {
+                    "✓ sent"
+                };
+                println!(
+                    "Sent image {} ({} · sha256:{}) to {} (#{} · {status})",
+                    sanitize_terminal_text(&uploaded.filename, false),
+                    crate::cli::format::format_bytes(u64::try_from(uploaded.byte_size).ok()),
+                    &uploaded.sha256[..12],
+                    sanitize_terminal_text(&resolved.peer_label, false),
+                    msg.seq
+                );
+            }
+            Ok(0)
+        }
+
+        Command::Download {
+            attachment_id,
+            output,
+        } => {
+            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let att_uuid = Uuid::parse_str(attachment_id.trim())
+                .map_err(|_| CliFailure::error(format!("invalid attachment UUID '{attachment_id}'")))?;
+            let downloaded = api.download_attachment(&saved.token, att_uuid).await?;
+            std::fs::write(&output, &downloaded.data).map_err(|err| {
+                CliFailure::error(format!("failed to write '{}': {err}", output.display()))
+            })?;
+
+            if json_output {
+                print_json(&json!({
+                    "attachment_id": att_uuid,
+                    "output": output.display().to_string(),
+                    "content_type": downloaded.content_type,
+                    "byte_size": downloaded.data.len(),
+                    "sha256": downloaded.sha256,
+                }))?;
+            } else {
+                println!(
+                    "Downloaded {} ({} · sha256:{}) to {}",
+                    att_uuid,
+                    crate::cli::format::format_bytes(Some(downloaded.data.len() as u64)),
+                    &downloaded.sha256[..12],
+                    sanitize_terminal_text(&output.display().to_string(), false)
+                );
+            }
+            Ok(0)
+        }
+
         Command::History {
             target,
             limit,
@@ -666,6 +787,7 @@ async fn run_interactive_chat(
                             conversation_id: Some(conv_id),
                             body: line.to_string(),
                             content_type: None,
+                            attachment_id: None,
                         };
                         let encoded = serde_json::to_string(&frame)
                             .map_err(|err| CliFailure::error(err.to_string()))?;

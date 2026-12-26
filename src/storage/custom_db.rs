@@ -11,12 +11,16 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::models::{Conversation, ConversationSummary, Message, ReadCursor, Session, User};
+use crate::models::{
+    Attachment, AttachmentMeta, Conversation, ConversationSummary, Message, ReadCursor, Session,
+    User,
+};
 use crate::storage::{StorageError, StorageResult};
 
 const USERS_INDEX_KEY: &str = "users:index";
 const SESSIONS_INDEX_KEY: &str = "sessions:index";
 const CONVS_INDEX_KEY: &str = "convs:index";
+const ATTACHMENTS_INDEX_KEY: &str = "attachments:index";
 const BACKFILL_STATE_KEY: &str = "meta:backfill_state";
 
 /// Maximum number of pending operations queued for the `db-engine` worker thread.
@@ -110,6 +114,7 @@ pub enum MirrorWrite {
         delivered_at: DateTime<Utc>,
     },
     PutReadCursor(ReadCursor),
+    PutAttachment(Attachment),
 }
 
 impl MirrorWrite {
@@ -125,6 +130,7 @@ impl MirrorWrite {
                 delivered_at,
             } => ops::mark_message_delivered(engine, message_id, delivered_at).map(|_| ()),
             MirrorWrite::PutReadCursor(cursor) => ops::put_read_cursor(engine, cursor),
+            MirrorWrite::PutAttachment(att) => ops::put_attachment(engine, &att),
         }
     }
 }
@@ -441,6 +447,24 @@ impl CustomDbStore {
     ) -> StorageResult<Vec<ConversationSummary>> {
         self.exec(move |engine| ops::list_user_conversation_summaries(engine, user_id))
             .await
+    }
+
+    pub async fn put_attachment(&self, att: Attachment) -> StorageResult<()> {
+        self.write(MirrorWrite::PutAttachment(att)).await
+    }
+
+    pub async fn get_attachment(&self, id: Uuid) -> StorageResult<Option<Attachment>> {
+        self.exec(move |engine| ops::get_attachment(engine, id))
+            .await
+    }
+
+    pub async fn get_attachment_meta(&self, id: Uuid) -> StorageResult<Option<AttachmentMeta>> {
+        self.exec(move |engine| ops::get_attachment_meta(engine, id))
+            .await
+    }
+
+    pub async fn list_all_attachment_metas(&self) -> StorageResult<Vec<AttachmentMeta>> {
+        self.exec(ops::list_all_attachment_metas).await
     }
 
     // ---- Secondary-index audit helpers (used by `MirroredStore::run_full_audit`) ----
@@ -1076,6 +1100,49 @@ pub(crate) mod ops {
         });
         Ok(summaries)
     }
+    pub(crate) fn put_attachment(engine: &mut Engine, att: &Attachment) -> StorageResult<()> {
+        // Store raw binary image bytes losslessly without JSON/base64 overhead,
+        // paired with JSON metadata and an index entry for full parity audits.
+        set_bytes(engine, &att_data_key(att.meta.id), &att.data)?;
+        put_json(engine, &att_meta_key(att.meta.id), &att.meta)?;
+        append_unique(engine, ATTACHMENTS_INDEX_KEY, att.meta.id)
+    }
+
+    pub(crate) fn get_attachment_meta(
+        engine: &mut Engine,
+        id: Uuid,
+    ) -> StorageResult<Option<AttachmentMeta>> {
+        get_json(engine, &att_meta_key(id))
+    }
+
+    pub(crate) fn get_attachment(
+        engine: &mut Engine,
+        id: Uuid,
+    ) -> StorageResult<Option<Attachment>> {
+        let Some(meta) = get_json::<AttachmentMeta>(engine, &att_meta_key(id))? else {
+            return Ok(None);
+        };
+        let Some(data) = get_bytes(engine, &att_data_key(id))? else {
+            return Err(StorageError::CustomDb(format!(
+                "attachment '{id}' metadata exists but raw bytes are missing"
+            )));
+        };
+        Ok(Some(Attachment { meta, data }))
+    }
+
+    pub(crate) fn list_all_attachment_metas(
+        engine: &mut Engine,
+    ) -> StorageResult<Vec<AttachmentMeta>> {
+        let ids: Vec<Uuid> = get_json(engine, ATTACHMENTS_INDEX_KEY)?.unwrap_or_default();
+        let mut metas = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(meta) = get_json::<AttachmentMeta>(engine, &att_meta_key(id))? {
+                metas.push(meta);
+            }
+        }
+        metas.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        Ok(metas)
+    }
 }
 
 fn user_key(id: Uuid) -> String {
@@ -1124,6 +1191,14 @@ fn user_undelivered_key(user_id: Uuid) -> String {
 
 fn read_cursor_key(conv_id: Uuid, user_id: Uuid) -> String {
     format!("read_cursor:{conv_id}:{user_id}")
+}
+
+fn att_meta_key(id: Uuid) -> String {
+    format!("att_meta:{id}")
+}
+
+fn att_data_key(id: Uuid) -> String {
+    format!("att_data:{id}")
 }
 
 fn set_bytes(engine: &mut Engine, key: &str, value: &[u8]) -> StorageResult<()> {

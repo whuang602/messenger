@@ -29,6 +29,17 @@ export interface ReadCursor {
   last_read_seq: number
 }
 
+export interface AttachmentMeta {
+  id: string
+  conversation_id: string
+  uploader_id: string
+  content_type: string
+  filename: string
+  byte_size: number
+  sha256: string
+  created_at: string
+}
+
 export interface Message {
   id: string
   conversation_id: string
@@ -37,6 +48,7 @@ export interface Message {
   recipient_id: string | null
   content_type: string
   body: string
+  attachment?: AttachmentMeta | null
   created_at: string
   delivered_at: string | null
 }
@@ -103,6 +115,7 @@ export interface AuditReport {
   sessions_checked: number
   conversations_checked: number
   messages_checked: number
+  attachments_checked?: number
   discrepancies: AuditDiscrepancy[]
 }
 

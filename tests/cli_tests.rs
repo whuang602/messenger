@@ -696,3 +696,107 @@ async fn cli_cross_surface_read_sync_and_own_message_echo() {
     let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
     assert_eq!(audit["in_sync"], true);
 }
+
+#[tokio::test]
+async fn cli_image_transfer_byte_for_byte_send_and_download() {
+    let srv = CliTestServer::start().await;
+
+    srv.run_json(&["--server", &srv.base_url, "--profile", "alice", "register", "alice"])
+        .await;
+    srv.run_json(&["--server", &srv.base_url, "--profile", "bob", "register", "bob"])
+        .await;
+
+    // Create a deterministic 130 KiB PNG file containing every byte value 0x00..=0xFF.
+    let tmp = tempfile::tempdir().expect("tempdir for image files");
+    let src_path = tmp.path().join("sample_lossless.png");
+    let dst_path = tmp.path().join("downloaded_lossless.png");
+
+    let mut original = Vec::with_capacity(131_072);
+    original.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    for b in 0u8..=255 {
+        original.push(b);
+    }
+    let mut prng: u32 = 0xDEADBEEF;
+    while original.len() < 131_072 {
+        prng = prng.wrapping_mul(1664525).wrapping_add(1013904223);
+        original.push((prng >> 24) as u8);
+    }
+    std::fs::write(&src_path, &original).expect("write source png");
+    let expected_sha256 = messenger_server::models::sha256_hex(&original);
+
+    // Alice sends the image with a caption via `messenger send-image`.
+    let sent = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "send-image",
+            "@bob",
+            src_path.to_str().unwrap(),
+            "byte-exact",
+            "check",
+        ])
+        .await;
+    assert_eq!(sent["body"], "byte-exact check");
+    assert_eq!(sent["attachment"]["filename"], "sample_lossless.png");
+    assert_eq!(sent["attachment"]["content_type"], "image/png");
+    assert_eq!(sent["attachment"]["byte_size"], original.len());
+    assert_eq!(sent["attachment"]["sha256"], expected_sha256);
+    let att_id = sent["attachment"]["id"].as_str().expect("attachment id");
+
+    // Bob's human-readable `history` and `chats` render the image metadata cleanly.
+    let bob_history = srv
+        .cmd()
+        .args(["--profile", "bob", "history", "@alice"])
+        .output()
+        .await
+        .unwrap();
+    assert!(bob_history.status.success());
+    let history_txt = String::from_utf8(bob_history.stdout).unwrap();
+    assert!(history_txt.contains("[image: sample_lossless.png"));
+    assert!(history_txt.contains(att_id));
+    assert!(history_txt.contains("byte-exact check"));
+
+    let bob_chats = srv
+        .cmd()
+        .args(["--profile", "bob", "chats"])
+        .output()
+        .await
+        .unwrap();
+    assert!(bob_chats.status.success());
+    let chats_txt = String::from_utf8(bob_chats.stdout).unwrap();
+    assert!(chats_txt.contains("[image: sample_lossless.png]"));
+
+    // Bob downloads the image via `messenger download` and verifies 100% byte-for-byte equality.
+    let dl_meta = srv
+        .run_json(&[
+            "--profile",
+            "bob",
+            "download",
+            att_id,
+            "--output",
+            dst_path.to_str().unwrap(),
+        ])
+        .await;
+    assert_eq!(dl_meta["byte_size"], original.len());
+    assert_eq!(dl_meta["sha256"], expected_sha256);
+
+    let downloaded = std::fs::read(&dst_path).expect("read downloaded png");
+    assert_eq!(downloaded.len(), original.len());
+    assert_eq!(
+        downloaded, original,
+        "CLI downloaded image must match original file byte-for-byte"
+    );
+
+    // Full PostgreSQL <-> db-engine audit must confirm 1-to-1 attachment parity.
+    let audit_out = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--json", "--server", &srv.base_url, "admin", "audit"])
+        .output()
+        .await
+        .unwrap();
+    assert!(audit_out.status.success());
+    let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert_eq!(audit["in_sync"], true);
+    assert_eq!(audit["attachments_checked"], 1);
+}
