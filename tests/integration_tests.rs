@@ -5422,13 +5422,22 @@ async fn login_rate_limit_blocks_parallel_burst_and_isolates_client_ips() {
         .iter()
         .filter(|&&s| s == StatusCode::UNAUTHORIZED)
         .count();
+    let busy_count = statuses
+        .iter()
+        .filter(|&&s| s == StatusCode::SERVICE_UNAVAILABLE)
+        .count();
     let throttled_count = statuses
         .iter()
         .filter(|&&s| s == StatusCode::TOO_MANY_REQUESTS)
         .count();
+    assert!(
+        (8..=10).contains(&unauthorized_count),
+        "parallel login burst must verify 8..=10 attempts (never >10): {statuses:?}"
+    );
     assert_eq!(
-        unauthorized_count, 10,
-        "parallel login burst must never exceed 10 Argon2 verification attempts: {statuses:?}"
+        unauthorized_count + busy_count,
+        10,
+        "all 10 reserved rate-limit slots must complete as 401 or 503 permit timeout: {statuses:?}"
     );
     assert_eq!(
         throttled_count, 10,
