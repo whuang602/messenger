@@ -332,7 +332,9 @@ fn parse_auth(cmd: &str, args: &[String]) -> Result<(String, PasswordSource), St
                     continue;
                 }
                 _ if arg.starts_with('-') => {
-                    return Err(format!("unknown option '{arg}' for `{cmd}`"));
+                    return Err(format!(
+                        "unknown option for `{cmd}` (supported options: --password-stdin, --password-file <PATH>)"
+                    ));
                 }
                 _ => {}
             }
@@ -702,7 +704,9 @@ fn parse_admin(args: &[String]) -> Result<Command, String> {
                 i += 1;
             }
             _ => {
-                return Err(format!("unexpected argument '{arg}' for `admin {sub}`"));
+                return Err(format!(
+                    "unexpected argument for `admin {sub}` (set ADMIN_TOKEN or pass --admin-token-stdin / --admin-token-file <PATH>)"
+                ));
             }
         }
     }
@@ -954,6 +958,10 @@ mod tests {
         assert!(parse_args(["register", "alice", "--password", "secret123"]).is_err());
         assert!(parse_args(["login", "alice", "--password=secret123"]).is_err());
         assert!(parse_args(["login", "alice", "-P", "secret123"]).is_err());
+        let unknown_flag_err = parse_args(["login", "alice", "-Psecret123"]).unwrap_err();
+        assert!(!unknown_flag_err.contains("secret123"));
+        let unknown_long_err = parse_args(["login", "alice", "--pass=secret123"]).unwrap_err();
+        assert!(!unknown_long_err.contains("secret123"));
         assert!(
             parse_args([
                 "login",
@@ -1028,6 +1036,8 @@ mod tests {
 
         assert!(parse_args(["admin", "audit", "--admin-token", "secret"]).is_err());
         assert!(parse_args(["admin", "audit", "--admin-token=secret"]).is_err());
+        let extra_arg_err = parse_args(["admin", "audit", "super-secret-admin-tok"]).unwrap_err();
+        assert!(!extra_arg_err.contains("super-secret-admin-tok"));
     }
 
     #[test]

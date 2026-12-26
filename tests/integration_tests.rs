@@ -536,6 +536,22 @@ async fn end_to_end_online_1_to_1_websocket_and_full_db_parity() {
     assert_eq!(alice_received.body, "Got it, Alice!");
     assert_eq!(alice_received.content_type, "application/x-e2ee-ciphertext");
 
+    // Wait for Bob's Delivered receipt and MessageAck so mark_message_delivered has committed.
+    let bob_frames = [
+        next_ws_frame(&mut bob_ws).await,
+        next_ws_frame(&mut bob_ws).await,
+    ];
+    assert!(bob_frames.iter().any(|f| matches!(
+        f,
+        ServerWsMessage::MessageAck { message, .. }
+            if message.id == alice_received.id && message.delivered_at.is_some()
+    )));
+    assert!(bob_frames.iter().any(|f| matches!(
+        f,
+        ServerWsMessage::Delivered { message_id, conversation_id, .. }
+            if *message_id == alice_received.id && *conversation_id == bob_received.conversation_id
+    )));
+
     // Fetch conversation list & message history via REST.
     let convs: ConversationsListResponse = server
         .client
@@ -3528,3 +3544,201 @@ async fn attachment_download_sets_private_no_store_cache_control() {
         Some("private, no-store")
     );
 }
+
+#[tokio::test]
+async fn login_overlong_password_returns_400_without_triggering_429_lockout() {
+    let server = TestServer::start().await;
+    let _alice = server.register("alice").await;
+
+    let overlong_password = "a".repeat(129);
+    // Exceed LOGIN_MAX_FAILURES_PER_WINDOW (10) with >128-byte passwords;
+    // every request must fail fast with 400 and never record a rate-limit strike.
+    for i in 0..12 {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/auth/login"))
+            .json(&json!({ "username": "alice", "password": overlong_password }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "overlong password attempt {i} must return 400, not 401/429"
+        );
+    }
+
+    // Legitimate login for alice still succeeds immediately (no 429 lockout).
+    let auth = server.login("alice").await;
+    assert_eq!(auth.user.username, "alice");
+}
+
+#[tokio::test]
+async fn ws_ticket_per_user_quota_does_not_evict_other_users_tickets() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+
+    // Mint a ticket for bob first.
+    let bob_resp = server
+        .client
+        .post(server.url("/api/v1/auth/ws-ticket"))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_resp.status(), StatusCode::OK);
+    let bob_body: Value = bob_resp.json().await.unwrap();
+    let bob_ticket = bob_body["ticket"].as_str().unwrap().to_string();
+
+    // Alice mints 20 tickets (> per-user quota of 16).
+    let mut alice_tickets = Vec::with_capacity(20);
+    for i in 0..20 {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/auth/ws-ticket"))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "alice ticket {i}");
+        let body: Value = resp.json().await.unwrap();
+        alice_tickets.push(body["ticket"].as_str().unwrap().to_string());
+    }
+
+    // Alice's oldest ticket was evicted by her own 16-ticket cap.
+    let err = connect_async(format!("{}?ticket={}", server.ws_url, alice_tickets[0]))
+        .await
+        .expect_err("alice's evicted oldest ticket must be rejected");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 for evicted ticket, got {other:?}"),
+    }
+
+    // Alice's newest ticket still connects cleanly.
+    let (mut alice_ws, _) = connect_async(format!(
+        "{}?ticket={}",
+        server.ws_url,
+        alice_tickets.last().unwrap()
+    ))
+    .await
+    .expect("alice's newest ticket must succeed");
+    assert!(matches!(
+        next_ws_frame(&mut alice_ws).await,
+        ServerWsMessage::Connected { .. }
+    ));
+    let _ = alice_ws.close(None).await;
+
+    // Bob's earlier ticket was NOT evicted by alice's ticket churn.
+    let (mut bob_ws, _) = connect_async(format!("{}?ticket={bob_ticket}", server.ws_url))
+        .await
+        .expect("bob's ticket must remain valid after alice mints >16 tickets");
+    match next_ws_frame(&mut bob_ws).await {
+        ServerWsMessage::Connected { user } => assert_eq!(user.id, bob.user.id),
+        other => panic!("expected Connected frame for bob, got {other:?}"),
+    }
+    let _ = bob_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn migrate_purges_pre_v4_custom_db_sessions_and_keeps_audit_in_sync() {
+    use messenger_server::crypto;
+    use messenger_server::models::{Session, User, utc_now_micros};
+
+    let base_db_url = base_database_url();
+    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
+    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect to postgres admin db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated test db");
+    admin_pool.close().await;
+    let _db_guard = DbGuard { admin_url, db_name };
+
+    let tempdir = tempfile::tempdir().expect("tempdir for custom db");
+    let custom_db_path = tempdir.path().join("pre_v4_custom.db");
+
+    let store = open_store(&test_db_url, &custom_db_path).await;
+
+    // Seed pre-v4 unhashed legacy sessions directly in db-engine before migrate().
+    let now = utc_now_micros();
+    store
+        .custom_db()
+        .put_session(Session {
+            token: "legacy-raw-token-no-expiry".into(),
+            user_id: Uuid::new_v4(),
+            created_at: now - chrono::Duration::days(10),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    store
+        .custom_db()
+        .put_session(Session {
+            token: "legacy-raw-token-with-expiry".into(),
+            user_id: Uuid::new_v4(),
+            created_at: now - chrono::Duration::days(1),
+            expires_at: Some(now + chrono::Duration::days(29)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.custom_db().list_sessions().await.unwrap().len(), 2);
+
+    // Running MirroredStore::migrate() applies SQL migration 0004 and purges legacy
+    // sessions from db-engine so both stores stay in sync.
+    store.migrate().await.unwrap();
+
+    assert!(store.custom_db().list_sessions().await.unwrap().is_empty());
+    assert!(store.postgres().list_sessions().await.unwrap().is_empty());
+    let audit_after_migrate = store.run_full_audit().await.unwrap();
+    assert!(
+        audit_after_migrate.in_sync,
+        "audit must be in sync after v4 migration: {:?}",
+        audit_after_migrate.discrepancies
+    );
+
+    // Subsequent migrate()/purge calls are idempotent and keep post-v4 sessions intact.
+    let user = User {
+        id: Uuid::new_v4(),
+        username: "post_v4_user".into(),
+        created_at: utc_now_micros(),
+    };
+    store.create_user(&user).await.unwrap();
+    let post_v4_session = Session {
+        token: crypto::hash_session_token(&crypto::generate_session_token()),
+        user_id: user.id,
+        created_at: utc_now_micros(),
+        expires_at: Some(utc_now_micros() + chrono::Duration::days(30)),
+    };
+    store.create_session(&post_v4_session).await.unwrap();
+
+    assert_eq!(
+        store
+            .custom_db()
+            .purge_sessions_for_migration_v4()
+            .await
+            .unwrap(),
+        0
+    );
+    store.migrate().await.unwrap();
+
+    assert_eq!(store.custom_db().list_sessions().await.unwrap().len(), 1);
+    assert_eq!(store.postgres().list_sessions().await.unwrap().len(), 1);
+    let audit_after_rerun = store.run_full_audit().await.unwrap();
+    assert!(
+        audit_after_rerun.in_sync,
+        "audit must remain in sync after idempotent re-migration: {:?}",
+        audit_after_rerun.discrepancies
+    );
+
+    store.shutdown().await;
+}
+

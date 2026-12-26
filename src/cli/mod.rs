@@ -145,10 +145,10 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             password_source,
         } => {
             let normalized = normalize_username(&username).map_err(CliFailure::error)?;
-            let password = resolve_password(password_source, true)?;
-            crypto::validate_password(&password).map_err(CliFailure::error)?;
             let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
             let api = build_client(&server_url, ca_cert.as_deref())?;
+            let password = resolve_password(password_source, true).await?;
+            crypto::validate_password(&password).map_err(CliFailure::error)?;
             let auth = api.register(&normalized, &password).await?;
             let saved = SavedSession {
                 server_url: api.base_url().to_string(),
@@ -180,12 +180,12 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             password_source,
         } => {
             let normalized = normalize_username(&username).map_err(CliFailure::error)?;
-            let password = resolve_password(password_source, false)?;
+            let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
+            let api = build_client(&server_url, ca_cert.as_deref())?;
+            let password = resolve_password(password_source, false).await?;
             if password.is_empty() {
                 return Err(CliFailure::error("password cannot be empty"));
             }
-            let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = build_client(&server_url, ca_cert.as_deref())?;
             let auth = api.login(&normalized, &password).await?;
             let saved = SavedSession {
                 server_url: api.base_url().to_string(),
@@ -1357,13 +1357,13 @@ fn resolve_ca_cert(global: &GlobalOptions) -> Option<PathBuf> {
     })
 }
 
-fn resolve_password(
+async fn resolve_password(
     source: PasswordSource,
     confirm: bool,
 ) -> Result<zeroize::Zeroizing<String>, CliFailure> {
     match source {
         PasswordSource::Stdin => {
-            let raw = zeroize::Zeroizing::new(read_bounded_secret(io::stdin(), "stdin", "password")?);
+            let raw = read_bounded_secret(io::stdin(), "stdin", "password")?;
             Ok(zeroize::Zeroizing::new(
                 strip_trailing_newline(&raw).to_string(),
             ))
@@ -1387,11 +1387,7 @@ fn resolve_password(
                     path.display()
                 ))
             })?;
-            let raw = zeroize::Zeroizing::new(read_bounded_secret(
-                file,
-                &path.display().to_string(),
-                "password",
-            )?);
+            let raw = read_bounded_secret(file, &path.display().to_string(), "password")?;
             Ok(zeroize::Zeroizing::new(
                 strip_trailing_newline(&raw).to_string(),
             ))
@@ -1407,9 +1403,9 @@ fn resolve_password(
                     "missing password: set MESSENGER_PASSWORD, pass --password-stdin / --password-file <PATH>, or run interactively in a terminal",
                 ));
             }
-            let first = prompt_hidden_password("Password: ")?;
+            let first = prompt_hidden_password("Password: ").await?;
             if confirm {
-                let second = prompt_hidden_password("Confirm password: ")?;
+                let second = prompt_hidden_password("Confirm password: ").await?;
                 if *first != *second {
                     return Err(CliFailure::error("passwords do not match"));
                 }
@@ -1425,53 +1421,154 @@ fn strip_trailing_newline(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-fn prompt_hidden_password(prompt: &str) -> Result<zeroize::Zeroizing<String>, CliFailure> {
-    #[cfg(unix)]
-    struct EchoGuard(bool);
+#[cfg(unix)]
+async fn prompt_hidden_password(prompt: &str) -> Result<zeroize::Zeroizing<String>, CliFailure> {
+    use std::process::Stdio;
+    use tokio::signal::unix::{SignalKind, signal};
 
-    #[cfg(unix)]
-    impl Drop for EchoGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                let _ = std::process::Command::new("stty").arg("echo").status();
+    struct EchoGuard {
+        saved_state: Option<String>,
+        active: bool,
+    }
+
+    impl EchoGuard {
+        fn restore(&mut self) {
+            if !self.active {
+                return;
             }
+            self.active = false;
+            if let Some(ref state) = self.saved_state {
+                let restored = std::process::Command::new("stty")
+                    .arg(state)
+                    .stdin(Stdio::inherit())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if restored {
+                    return;
+                }
+            }
+            let _ = std::process::Command::new("stty")
+                .arg("echo")
+                .stdin(Stdio::inherit())
+                .status();
         }
     }
 
-    #[cfg(unix)]
-    let _guard = {
-        let disabled = std::process::Command::new("stty")
-            .arg("-echo")
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !disabled {
-            return Err(CliFailure::error(
-                "refusing to prompt for password because terminal echo could not be disabled; use --password-stdin or --password-file <PATH>",
-            ));
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            self.restore();
         }
-        EchoGuard(true)
+    }
+
+    // Install SIGINT/SIGTERM listeners before disabling echo so Ctrl-C at any
+    // point during the prompt restores the saved terminal state cleanly.
+    let mut sigint = signal(SignalKind::interrupt())
+        .map_err(|err| CliFailure::error(format!("failed to install SIGINT handler: {err}")))?;
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+
+    let saved_state = std::process::Command::new("stty")
+        .arg("-g")
+        .stdin(Stdio::inherit())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let disabled = std::process::Command::new("stty")
+        .arg("-echo")
+        .stdin(Stdio::inherit())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !disabled {
+        return Err(CliFailure::error(
+            "refusing to prompt for password because terminal echo could not be disabled; use --password-stdin or --password-file <PATH>",
+        ));
+    }
+    let mut guard = EchoGuard {
+        saved_state,
+        active: true,
     };
 
     eprint!("{prompt}");
     let _ = io::stderr().flush();
 
-    let mut line = zeroize::Zeroizing::new(String::new());
-    let res = io::stdin().read_line(&mut line);
-    eprintln!();
-    res.map_err(|err| CliFailure::error(format!("failed to read password: {err}")))?;
+    // Run blocking stdin read on a detached OS thread rather than Tokio's
+    // blocking pool so exiting on Ctrl-C never hangs waiting for runtime drain.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("cli-password-prompt".into())
+        .spawn(move || {
+            let mut line = zeroize::Zeroizing::new(String::new());
+            let res = io::stdin().read_line(&mut line).map(|_| line);
+            let _ = tx.send(res);
+        })
+        .map_err(|err| {
+            guard.restore();
+            CliFailure::error(format!("failed to start password prompt reader: {err}"))
+        })?;
+
+    let line = tokio::select! {
+        biased;
+        _ = sigint.recv() => {
+            guard.restore();
+            eprintln!();
+            return Err(CliFailure::code(130, "interrupted"));
+        }
+        _ = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            guard.restore();
+            eprintln!();
+            return Err(CliFailure::code(143, "terminated"));
+        }
+        res = rx => {
+            guard.restore();
+            eprintln!();
+            match res {
+                Ok(Ok(line)) => line,
+                Ok(Err(err)) => {
+                    return Err(CliFailure::error(format!("failed to read password: {err}")));
+                }
+                Err(_) => {
+                    return Err(CliFailure::error("password prompt reader terminated unexpectedly"));
+                }
+            }
+        }
+    };
+
     Ok(zeroize::Zeroizing::new(
         strip_trailing_newline(&line).to_string(),
     ))
 }
 
-fn resolve_admin_token(source: AdminTokenSource) -> Result<String, CliFailure> {
+#[cfg(not(unix))]
+async fn prompt_hidden_password(_prompt: &str) -> Result<zeroize::Zeroizing<String>, CliFailure> {
+    Err(CliFailure::error(
+        "refusing to prompt for password because terminal echo suppression is not supported on this platform; set MESSENGER_PASSWORD or pass --password-stdin / --password-file <PATH>",
+    ))
+}
+
+fn resolve_admin_token(
+    source: AdminTokenSource,
+) -> Result<zeroize::Zeroizing<String>, CliFailure> {
     let raw = match source {
-        AdminTokenSource::Env => std::env::var("ADMIN_TOKEN").ok().ok_or_else(|| {
-            CliFailure::error(
-                "missing admin token: set ADMIN_TOKEN, or pass --admin-token-stdin / --admin-token-file <PATH>",
-            )
-        })?,
+        AdminTokenSource::Env => std::env::var("ADMIN_TOKEN")
+            .ok()
+            .map(zeroize::Zeroizing::new)
+            .ok_or_else(|| {
+                CliFailure::error(
+                    "missing admin token: set ADMIN_TOKEN, or pass --admin-token-stdin / --admin-token-file <PATH>",
+                )
+            })?,
         AdminTokenSource::Stdin => read_bounded_secret(io::stdin(), "stdin", "admin token")?,
         AdminTokenSource::File(path) => {
             let meta = std::fs::symlink_metadata(&path).map_err(|err| {
@@ -1496,7 +1593,7 @@ fn resolve_admin_token(source: AdminTokenSource) -> Result<String, CliFailure> {
         }
     };
 
-    let token = raw.trim().to_string();
+    let token = zeroize::Zeroizing::new(raw.trim().to_string());
     if token.is_empty() {
         return Err(CliFailure::error("admin token cannot be empty"));
     }
@@ -1507,8 +1604,8 @@ fn read_bounded_secret<R: Read>(
     reader: R,
     label: &str,
     secret_name: &str,
-) -> Result<String, CliFailure> {
-    let mut buf = Vec::new();
+) -> Result<zeroize::Zeroizing<String>, CliFailure> {
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(MAX_ADMIN_TOKEN_BYTES + 1));
     reader
         .take((MAX_ADMIN_TOKEN_BYTES + 1) as u64)
         .read_to_end(&mut buf)
@@ -1520,11 +1617,16 @@ fn read_bounded_secret<R: Read>(
             "{secret_name} from {label} exceeds maximum size of {MAX_ADMIN_TOKEN_BYTES} bytes"
         )));
     }
-    String::from_utf8(buf).map_err(|err| {
-        CliFailure::error(format!(
-            "{secret_name} from {label} is not valid UTF-8: {err}"
-        ))
-    })
+    let bytes = std::mem::take(&mut *buf);
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(zeroize::Zeroizing::new(s)),
+        Err(err) => {
+            let msg = format!("{secret_name} from {label} is not valid UTF-8: {err}");
+            let mut raw = err.into_bytes();
+            zeroize::Zeroize::zeroize(&mut raw);
+            Err(CliFailure::error(msg))
+        }
+    }
 }
 
 fn require_session(

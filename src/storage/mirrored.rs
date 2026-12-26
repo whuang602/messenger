@@ -175,7 +175,32 @@ impl MirroredStore {
     }
 
     pub async fn migrate(&self) -> StorageResult<()> {
-        self.postgres.migrate().await
+        self.postgres.migrate().await?;
+        let now = utc_now_micros();
+        let pg_deleted = self.postgres.delete_expired_sessions(now).await?;
+        if self.mode.mirrors_writes() {
+            let purged = self.custom_db.purge_sessions_for_migration_v4().await?;
+            if purged > 0 {
+                tracing::info!(
+                    purged,
+                    "purged legacy sessions from custom db for auth v4 migration"
+                );
+            }
+            let custom_deleted = self.custom_db.delete_expired_sessions(now).await?;
+            if pg_deleted > 0 || custom_deleted > 0 {
+                tracing::info!(
+                    postgres_deleted = pg_deleted,
+                    custom_db_deleted = custom_deleted,
+                    "cleaned up expired sessions on startup"
+                );
+            }
+        } else if pg_deleted > 0 {
+            tracing::info!(
+                postgres_deleted = pg_deleted,
+                "cleaned up expired sessions on startup"
+            );
+        }
+        Ok(())
     }
 
     pub async fn ping_postgres(&self) -> StorageResult<()> {
@@ -440,7 +465,10 @@ impl MirroredStore {
 
     pub async fn create_session(&self, session: &Session) -> StorageResult<()> {
         let this = self.clone();
-        let session = session.clone();
+        let mut session = session.clone();
+        if session.expires_at.is_none() {
+            session.expires_at = Some(session.created_at + chrono::Duration::days(30));
+        }
         detached(async move {
             let t0 = Instant::now();
             this.postgres.create_session(&session).await?;
@@ -818,7 +846,7 @@ impl MirroredStore {
                 .await
             {
                 (Ok(custom_val), custom_elapsed) => {
-                    let mut guard = self.telemetry.lock().expect("telemetry mutex poisoned");
+                    let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
                     guard.reads_checked += 1;
                     guard.total_pg_read_us += pg_elapsed.as_micros();
                     guard.total_custom_read_us += custom_elapsed.as_micros();
@@ -846,7 +874,7 @@ impl MirroredStore {
                     }
                 }
                 (Err(err), custom_elapsed) => {
-                    let mut guard = self.telemetry.lock().expect("telemetry mutex poisoned");
+                    let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
                     guard.reads_checked += 1;
                     guard.read_errors += 1;
                     guard.total_pg_read_us += pg_elapsed.as_micros();

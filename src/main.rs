@@ -115,20 +115,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_hub = shutdown_hub.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown triggered; closing active websocket connections");
+        let closed_ws = signal_hub.shutdown_all();
+        if closed_ws > 0 {
+            tracing::info!(closed_ws, "signaled active websocket connections to close");
+        }
+        let _ = shutdown_tx.send(true);
+    });
+
+    let wait_shutdown = {
+        let mut rx = shutdown_rx;
+        async move {
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+        }
+    };
+
     if let Some(tls_config) = tls_config {
         tracing::info!(addr = %local_addr, "listening for HTTPS and WSS connections");
-        tls::serve_tls(listener, app, tls_config, shutdown_signal()).await?;
+        tls::serve_tls(listener, app, tls_config, wait_shutdown).await?;
     } else {
         tracing::info!(addr = %local_addr, "listening for HTTP and WebSocket connections");
         axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(wait_shutdown)
             .await?;
     }
 
-    tracing::info!("closing active websocket connections and shutting down storage");
+    tracing::info!("closing remaining websocket connections and shutting down storage");
     let closed_ws = shutdown_hub.shutdown_all();
     if closed_ws > 0 {
-        tracing::info!(closed_ws, "signaled active websocket connections to close");
+        tracing::info!(closed_ws, "signaled remaining websocket connections to close");
     }
     mirrored.shutdown().await;
     pool.close().await;

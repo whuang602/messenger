@@ -7,6 +7,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
@@ -25,9 +26,17 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct WsQuery {
     pub ticket: Option<String>,
+}
+
+impl std::fmt::Debug for WsQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsQuery")
+            .field("ticket", &self.ticket.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 struct UnregisterGuard {
@@ -59,7 +68,7 @@ pub async fn ws_handler(
     Query(query): Query<WsQuery>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
-    let (user, token_hash) = if let Some(raw_token) = extract_bearer_token(&headers) {
+    let (user, token_hash, expires_at) = if let Some(raw_token) = extract_bearer_token(&headers) {
         state.authenticate_session(&raw_token).await?
     } else if let Some(ticket) = query
         .ticket
@@ -76,22 +85,76 @@ pub async fn ws_handler(
     Ok(ws
         .max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, user, token_hash)))
+        .on_upgrade(move |socket| handle_socket(socket, state, user, token_hash, expires_at)))
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_token_hash: String) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    user: User,
+    session_token_hash: String,
+    expires_at: DateTime<Utc>,
+) {
     let user_id = user.id;
-    let (conn_id, mut rx, hub_shutdown_rx) =
-        state.hub.register_with_session(user_id, session_token_hash);
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+
+    let (conn_id, mut rx, hub_shutdown_rx) = match state
+        .hub
+        .try_register_with_session(user_id, session_token_hash.clone())
+    {
+        Ok(reg) => reg,
+        Err(reason) => {
+            let _ = send_frame(
+                &mut ws_sender,
+                &ServerWsMessage::Error {
+                    client_msg_id: None,
+                    code: "too_many_connections".into(),
+                    message: reason.into(),
+                },
+            )
+            .await;
+            close_ws_sink(&mut ws_sender).await;
+            return;
+        }
+    };
     let _unregister_guard = UnregisterGuard {
         hub: state.hub.clone(),
         user_id,
         conn_id,
     };
 
-    tracing::info!(user_id = %user_id, username = %user.username, conn_id, "websocket connected");
+    // Re-verify session existence and expiry AFTER registering in the hub so a logout
+    // racing the HTTP 101 upgrade cannot leave a revoked socket open.
+    let session_valid = match state.store.get_session(&session_token_hash).await {
+        Ok(Some(session)) => session
+            .expires_at
+            .is_some_and(|exp| exp > utc_now_micros()),
+        Ok(None) => false,
+        Err(err) => {
+            tracing::warn!(
+                user_id = %user_id,
+                conn_id,
+                error = %err,
+                "failed to re-verify session after websocket upgrade"
+            );
+            false
+        }
+    };
+    if !session_valid || expires_at <= utc_now_micros() || *hub_shutdown_rx.borrow() {
+        let _ = send_frame(
+            &mut ws_sender,
+            &ServerWsMessage::Error {
+                client_msg_id: None,
+                code: "unauthorized".into(),
+                message: "session expired or revoked".into(),
+            },
+        )
+        .await;
+        close_ws_sink(&mut ws_sender).await;
+        return;
+    }
 
-    let (mut ws_sender, mut ws_receiver) = socket.split();
+    tracing::info!(user_id = %user_id, username = %user.username, conn_id, "websocket connected");
 
     // 1. Send initial Connected frame.
     if send_frame(&mut ws_sender, &ServerWsMessage::Connected { user: user.clone() })
@@ -104,9 +167,17 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
     // 2. Deliver any pending undelivered messages stored while the user was offline.
     // Only mark delivered AFTER the frame has been successfully written to the socket.
     let mut already_delivered = HashSet::<Uuid>::new();
+    if *hub_shutdown_rx.borrow() || expires_at <= utc_now_micros() {
+        close_ws_sink(&mut ws_sender).await;
+        return;
+    }
     match state.store.list_undelivered_messages(user_id).await {
         Ok(pending) => {
             for msg in pending {
+                if *hub_shutdown_rx.borrow() || expires_at <= utc_now_micros() {
+                    close_ws_sink(&mut ws_sender).await;
+                    return;
+                }
                 if send_frame(&mut ws_sender, &ServerWsMessage::Message { message: msg.clone() })
                     .await
                     .is_err()
@@ -159,11 +230,23 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
 
     // 3. Sequential per-connection command worker so disconnecting mid-send never aborts
     // an in-flight Postgres + db-engine write, while keeping message & read-cursor ordering
-    // intact and keeping the reader responsive to Ping/Pong/Close frames.
+    // intact, honoring session revocation/expiry, and keeping the reader responsive to Ping/Pong/Close.
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<PendingCommand>(INBOUND_SEND_QUEUE_CAPACITY);
     let worker_state = state.clone();
+    let mut worker_hub_shutdown = hub_shutdown_rx.clone();
     tokio::spawn(async move {
-        while let Some(cmd) = cmd_rx.recv().await {
+        loop {
+            let cmd = tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut worker_hub_shutdown) => break,
+                maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
+            if *worker_hub_shutdown.borrow() || expires_at <= utc_now_micros() {
+                break;
+            }
             match cmd {
                 PendingCommand::SendMessage {
                     client_msg_id,
@@ -266,6 +349,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
                         already_delivered.clear();
                         cleared_dedup = true;
                     }
+                    if expires_at <= utc_now_micros() {
+                        tracing::info!(user_id = %user_id, conn_id, "closing websocket after session expiry");
+                        break;
+                    }
                     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let last_ms = writer_last_seen.load(Ordering::Relaxed);
                     if elapsed_ms.saturating_sub(last_ms) > u64::try_from(HEARTBEAT_TIMEOUT.as_millis()).unwrap_or(u64::MAX) {
@@ -303,8 +390,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
             }
         }
 
-        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sender.send(WsMessage::Close(None))).await;
-        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sender.close()).await;
+        close_ws_sink(&mut ws_sender).await;
         let _ = writer_shutdown_tx.send(true);
     });
 
@@ -324,6 +410,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
                 _ = wait_shutdown(&mut reader_local_shutdown) => break,
                 _ = wait_shutdown(&mut reader_hub_shutdown) => break,
             };
+
+            if expires_at <= utc_now_micros() {
+                tracing::info!(user_id = %user_id, conn_id, "closing websocket reader after session expiry");
+                break;
+            }
 
             let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             reader_last_seen.store(elapsed_ms, Ordering::Relaxed);
@@ -427,6 +518,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_t
 
     let _ = tokio::join!(reader_task, writer_task);
     tracing::info!(user_id = %user_id, conn_id, "websocket disconnected");
+}
+
+async fn close_ws_sink(sender: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>) {
+    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, sender.send(WsMessage::Close(None))).await;
+    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, sender.close()).await;
 }
 
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {

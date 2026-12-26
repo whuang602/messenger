@@ -49,7 +49,13 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve()
 }
 
-function makeSocket(opts: { random?: () => number; fetchTicket?: () => Promise<string> } = {}) {
+function makeSocket(
+  opts: {
+    random?: () => number
+    fetchTicket?: (signal?: AbortSignal) => Promise<string>
+    ticketTimeoutMs?: number
+  } = {},
+) {
   const statuses: SocketStatus[] = []
   const frames: unknown[] = []
   const disconnects: Array<[boolean, number]> = []
@@ -64,6 +70,7 @@ function makeSocket(opts: { random?: () => number; fetchTicket?: () => Promise<s
     },
     {
       random: opts.random ?? (() => 0.5),
+      ticketTimeoutMs: opts.ticketTimeoutMs,
       fetchTicket: opts.fetchTicket ?? (async () => `tkt-${++ticketCounter}`),
     },
   )
@@ -262,6 +269,52 @@ describe('MessengerSocket', () => {
     await flushMicrotasks()
     assert.equal(MockWebSocket.instances.length, 1)
     assert.equal(MockWebSocket.instances[0].url, 'ws://h:8080/ws?ticket=tkt-recovered')
+    sock.close()
+  })
+
+  it('aborts a hung ticket fetch after ticketTimeoutMs and retries with backoff', async () => {
+    let calls = 0
+    let firstAborted = false
+    const { sock, disconnects } = makeSocket({
+      fetchTicket: (signal) => {
+        calls += 1
+        if (calls === 1) {
+          return new Promise<string>((_, reject) => {
+            signal?.addEventListener('abort', () => {
+              firstAborted = true
+              reject(new DOMException('Aborted', 'AbortError'))
+            })
+          })
+        }
+        return Promise.resolve('tkt-after-timeout')
+      },
+    })
+
+    sock.connect()
+    await flushMicrotasks()
+    assert.equal(calls, 1)
+    assert.equal(firstAborted, false)
+    assert.equal(MockWebSocket.instances.length, 0)
+
+    // Still pending just before the default 15s ticket timeout.
+    mock.timers.tick(14_999)
+    await flushMicrotasks()
+    assert.equal(firstAborted, false)
+    assert.deepEqual(disconnects, [])
+
+    // At 15s, the hung request is aborted once and enters normal reconnect backoff.
+    mock.timers.tick(1)
+    await flushMicrotasks()
+    assert.equal(firstAborted, true)
+    assert.deepEqual(disconnects, [[false, 1]])
+    assert.equal(MockWebSocket.instances.length, 0)
+
+    // After 1s reconnect backoff, a fresh ticket fetch succeeds and opens the socket.
+    mock.timers.tick(1000)
+    await flushMicrotasks()
+    assert.equal(calls, 2)
+    assert.equal(MockWebSocket.instances.length, 1)
+    assert.equal(MockWebSocket.instances[0].url, 'ws://h:8080/ws?ticket=tkt-after-timeout')
     sock.close()
   })
 })

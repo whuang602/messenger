@@ -49,9 +49,15 @@ function AttachmentImage({
     let cancelled = false
 
     void fetchAttachment(attachment.id, controller.signal)
-      .then(({ blob }) => {
+      .then(({ blob, contentType }) => {
         if (cancelled) return
-        objectUrl = URL.createObjectURL(blob)
+        const validatedMime = contentType.split(';', 1)[0].trim().toLowerCase()
+        if (!ACCEPTED_IMAGE_TYPES.has(validatedMime)) {
+          setError(`Unsupported image type: ${validatedMime || 'unknown'}`)
+          return
+        }
+        const safeBlob = new Blob([blob], { type: validatedMime })
+        objectUrl = URL.createObjectURL(safeBlob)
         setBlobUrl(objectUrl)
         setError(null)
       })

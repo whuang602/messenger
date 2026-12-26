@@ -143,26 +143,21 @@ impl Config {
             Err(_) => 16,
         };
 
-        let static_dir = match env::var("STATIC_DIR") {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(validate_static_dir(trimmed, &custom_db_path)?)
-                }
-            }
-            Err(_) => None,
-        };
-
         let backfill_custom_db_on_start = match env::var("MIRROR_BACKFILL_ON_START") {
             Ok(raw) => parse_bool_env("MIRROR_BACKFILL_ON_START", &raw)?,
             Err(_) => true,
         };
 
         let data_cipher = match env::var("DATA_ENCRYPTION_KEY") {
-            Ok(raw) if !raw.trim().is_empty() => Some(DataCipher::from_encoded(&raw)?),
-            _ => None,
+            Ok(raw) => {
+                let raw = zeroize::Zeroizing::new(raw);
+                if raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(DataCipher::from_encoded(&raw)?)
+                }
+            }
+            Err(_) => None,
         };
 
         let tls_cert_path = env::var("TLS_CERT_PATH")
@@ -191,6 +186,23 @@ impl Config {
             }
             (None, None) => {}
         }
+
+        let static_dir = match env::var("STATIC_DIR") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(validate_static_dir(
+                        trimmed,
+                        &custom_db_path,
+                        tls_cert_path.as_deref(),
+                        tls_key_path.as_deref(),
+                    )?)
+                }
+            }
+            Err(_) => None,
+        };
 
         Ok(Self {
             bind_addr,
@@ -249,8 +261,14 @@ fn parse_bool_env(name: &str, raw: &str) -> Result<bool, String> {
 /// Validates and canonicalizes `STATIC_DIR`.
 ///
 /// Requires that the directory exists, contains a regular `index.html` strictly
-/// inside the canonical directory, and does not enclose `custom_db_path`.
-pub fn validate_static_dir(raw: &str, custom_db_path: &Path) -> Result<PathBuf, String> {
+/// inside the canonical directory, and does not enclose `custom_db_path`,
+/// `tls_cert_path`, or `tls_key_path`.
+pub fn validate_static_dir(
+    raw: &str,
+    custom_db_path: &Path,
+    tls_cert_path: Option<&Path>,
+    tls_key_path: Option<&Path>,
+) -> Result<PathBuf, String> {
     let raw_path = Path::new(raw);
     let canonical_dir = std::fs::canonicalize(raw_path).map_err(|e| {
         format!(
@@ -291,6 +309,28 @@ pub fn validate_static_dir(raw: &str, custom_db_path: &Path) -> Result<PathBuf, 
         return Err(format!(
             "CUSTOM_DB_PATH '{}' must not reside inside STATIC_DIR '{}'",
             custom_db_path.display(),
+            canonical_dir.display()
+        ));
+    }
+
+    if let Some(cert_path) = tls_cert_path
+        && let Ok(resolved_cert) = resolve_path_for_containment(cert_path)
+        && resolved_cert.starts_with(&canonical_dir)
+    {
+        return Err(format!(
+            "TLS_CERT_PATH '{}' must not reside inside STATIC_DIR '{}'",
+            cert_path.display(),
+            canonical_dir.display()
+        ));
+    }
+
+    if let Some(key_path) = tls_key_path
+        && let Ok(resolved_key) = resolve_path_for_containment(key_path)
+        && resolved_key.starts_with(&canonical_dir)
+    {
+        return Err(format!(
+            "TLS_KEY_PATH '{}' must not reside inside STATIC_DIR '{}'",
+            key_path.display(),
             canonical_dir.display()
         ));
     }
@@ -358,27 +398,57 @@ mod tests {
     }
 
     #[test]
-    fn validate_static_dir_requires_index_and_blocks_custom_db_overlap() {
+    fn validate_static_dir_requires_index_and_blocks_sensitive_overlap() {
         let base = tempfile::tempdir().unwrap();
         let static_dir = base.path().join("dist");
         std::fs::create_dir(&static_dir).unwrap();
         let outside_db = base.path().join("messenger_custom.db");
+        let outside_cert = base.path().join("cert.pem");
+        let outside_key = base.path().join("key.pem");
 
         // Missing index.html -> rejected.
-        assert!(validate_static_dir(static_dir.to_str().unwrap(), &outside_db).is_err());
+        assert!(validate_static_dir(static_dir.to_str().unwrap(), &outside_db, None, None).is_err());
 
         std::fs::write(static_dir.join("index.html"), "<html></html>").unwrap();
 
-        // Valid static dir with DB outside -> accepted and canonicalized.
-        let canonical = validate_static_dir(static_dir.to_str().unwrap(), &outside_db).unwrap();
+        // Valid static dir with DB and TLS files outside -> accepted and canonicalized.
+        let canonical = validate_static_dir(
+            static_dir.to_str().unwrap(),
+            &outside_db,
+            Some(&outside_cert),
+            Some(&outside_key),
+        )
+        .unwrap();
         assert_eq!(canonical, std::fs::canonicalize(&static_dir).unwrap());
 
         // DB inside STATIC_DIR (even before file creation) -> rejected.
         let inside_db = static_dir.join("messenger_custom.db");
-        assert!(validate_static_dir(static_dir.to_str().unwrap(), &inside_db).is_err());
+        assert!(validate_static_dir(static_dir.to_str().unwrap(), &inside_db, None, None).is_err());
 
         let nested_db = static_dir.join("sub").join("messenger_custom.db");
-        assert!(validate_static_dir(static_dir.to_str().unwrap(), &nested_db).is_err());
+        assert!(validate_static_dir(static_dir.to_str().unwrap(), &nested_db, None, None).is_err());
+
+        // TLS cert or key inside STATIC_DIR -> rejected.
+        let inside_cert = static_dir.join("cert.pem");
+        assert!(
+            validate_static_dir(
+                static_dir.to_str().unwrap(),
+                &outside_db,
+                Some(&inside_cert),
+                Some(&outside_key),
+            )
+            .is_err()
+        );
+        let inside_key = static_dir.join("key.pem");
+        assert!(
+            validate_static_dir(
+                static_dir.to_str().unwrap(),
+                &outside_db,
+                Some(&outside_cert),
+                Some(&inside_key),
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -392,6 +462,6 @@ mod tests {
         std::os::unix::fs::symlink(&outside_secret, static_dir.join("index.html")).unwrap();
 
         let outside_db = base.path().join("messenger_custom.db");
-        assert!(validate_static_dir(static_dir.to_str().unwrap(), &outside_db).is_err());
+        assert!(validate_static_dir(static_dir.to_str().unwrap(), &outside_db, None, None).is_err());
     }
 }

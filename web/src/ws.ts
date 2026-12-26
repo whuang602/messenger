@@ -23,6 +23,8 @@ export interface SocketOptions {
   pingIntervalMs?: number
   /** Close and reconnect when nothing (not even a pong) arrives for this long (default 60s). */
   activityTimeoutMs?: number
+  /** Abort a hung /ws-ticket request after this long (default 15s) and retry with backoff. */
+  ticketTimeoutMs?: number
   /** Random source in [0, 1) for jitter; injectable for tests. */
   random?: () => number
   /** Fetches a short-lived single-use WS ticket; defaults to POST /api/v1/auth/ws-ticket. */
@@ -61,6 +63,7 @@ export class MessengerSocket {
   private reconnectTimer: Timer | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private activityTimer: Timer | null = null
+  private ticketTimer: Timer | null = null
   private openSeq = 0
   private ticketAbort: AbortController | null = null
 
@@ -79,6 +82,7 @@ export class MessengerSocket {
       jitterRatio: options.jitterRatio ?? 0.2,
       pingIntervalMs: options.pingIntervalMs ?? 25_000,
       activityTimeoutMs: options.activityTimeoutMs ?? 60_000,
+      ticketTimeoutMs: options.ticketTimeoutMs ?? 15_000,
       random: options.random ?? Math.random,
       fetchTicket:
         options.fetchTicket ??
@@ -170,22 +174,33 @@ export class MessengerSocket {
 
     const ctrl = new AbortController()
     this.ticketAbort = ctrl
+    this.ticketTimer = setTimeout(() => {
+      this.ticketTimer = null
+      if (this.ticketAbort !== ctrl || this.closedManually || seq !== this.openSeq) return
+      this.ticketAbort = null
+      ctrl.abort()
+      this.ws = null
+      this.handleUnexpectedClose()
+    }, this.opts.ticketTimeoutMs)
 
     void this.opts
       .fetchTicket(ctrl.signal)
       .then(
         (ticket) => {
+          this.clearTicketTimer()
           if (this.ticketAbort === ctrl) {
             this.ticketAbort = null
           }
-          if (this.closedManually || seq !== this.openSeq) return
+          if (this.closedManually || seq !== this.openSeq || ctrl.signal.aborted) return
           this.openWebSocketWithTicket(ticket)
         },
         () => {
-          if (this.ticketAbort === ctrl) {
+          this.clearTicketTimer()
+          const wasActive = this.ticketAbort === ctrl
+          if (wasActive) {
             this.ticketAbort = null
           }
-          if (this.closedManually || seq !== this.openSeq) return
+          if (this.closedManually || seq !== this.openSeq || !wasActive) return
           this.ws = null
           this.handleUnexpectedClose()
         },
@@ -247,9 +262,17 @@ export class MessengerSocket {
   }
 
   private abortTicketFetch(): void {
+    this.clearTicketTimer()
     if (this.ticketAbort !== null) {
       this.ticketAbort.abort()
       this.ticketAbort = null
+    }
+  }
+
+  private clearTicketTimer(): void {
+    if (this.ticketTimer !== null) {
+      clearTimeout(this.ticketTimer)
+      this.ticketTimer = null
     }
   }
 
@@ -309,6 +332,7 @@ export class MessengerSocket {
   }
 
   private clearTimers(): void {
+    this.clearTicketTimer()
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null

@@ -108,6 +108,18 @@ pub fn verify_password(password: &str, phc_hash: &str) -> bool {
     {
         return false;
     }
+    let Some(ref salt) = parsed.salt else {
+        return false;
+    };
+    if salt.as_ref().len() < 16 {
+        return false;
+    }
+    let Some(ref hash) = parsed.hash else {
+        return false;
+    };
+    if hash.len() != 32 {
+        return false;
+    }
     argon2_instance()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok()
@@ -162,13 +174,19 @@ impl fmt::Debug for DataCipher {
 }
 
 impl DataCipher {
-    /// Constructs a `DataCipher` from a 32-byte key (zeroizing the input buffer).
-    pub fn from_bytes(key: [u8; 32]) -> Self {
-        let key = Zeroizing::new(key);
+    /// Constructs a `DataCipher` from a borrowed 32-byte key without copying the key
+    /// onto the stack prior to key-schedule expansion.
+    pub fn from_key_ref(key: &[u8; 32]) -> Self {
         let cipher = Aes256Gcm::new_from_slice(&key[..]).expect("32-byte AES-256 key");
         Self {
             cipher: Arc::new(cipher),
         }
+    }
+
+    /// Constructs a `DataCipher` from a 32-byte key (zeroizing the input buffer).
+    pub fn from_bytes(key: [u8; 32]) -> Self {
+        let key = Zeroizing::new(key);
+        Self::from_key_ref(&key)
     }
 
     /// Parses a 32-byte key from either 64 hexadecimal characters or standard/URL-safe base64.
@@ -181,7 +199,7 @@ impl DataCipher {
                 key[idx] = u8::from_str_radix(s, 16)
                     .map_err(|_| "DATA_ENCRYPTION_KEY contains invalid hex")?;
             }
-            return Ok(Self::from_bytes(*key));
+            return Ok(Self::from_key_ref(&key));
         }
         let decoded = Zeroizing::new(
             BASE64_STD
@@ -197,7 +215,7 @@ impl DataCipher {
         }
         let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&decoded);
-        Ok(Self::from_bytes(*key))
+        Ok(Self::from_key_ref(&key))
     }
 
     /// Encrypts a message body using AES-256-GCM with AAD bound to `(message_id, conversation_id)`.
@@ -564,6 +582,16 @@ mod tests {
         assert!(!verify_password(
             "password123",
             "$argon2id$v=19$m=19456,t=100,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAA"
+        ));
+        // Short salt (< 16 bytes; 8 bytes -> 11 b64 chars) rejected
+        assert!(!verify_password(
+            "password123",
+            "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ));
+        // Truncated output hash (!= 32 bytes; 16 bytes -> 22 b64 chars) rejected
+        assert!(!verify_password(
+            "password123",
+            "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAA"
         ));
     }
 }

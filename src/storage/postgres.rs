@@ -164,13 +164,16 @@ impl PostgresStore {
     }
 
     pub async fn create_session(&self, session: &Session) -> StorageResult<()> {
+        let expires_at = session
+            .expires_at
+            .unwrap_or_else(|| session.created_at + chrono::Duration::days(30));
         sqlx::query(
             "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
         )
         .bind(&session.token)
         .bind(session.user_id)
         .bind(session.created_at)
-        .bind(session.expires_at)
+        .bind(expires_at)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -198,6 +201,16 @@ impl PostgresStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Deletes all sessions whose `expires_at` is at or before `now`, returning
+    /// the number of rows removed.
+    pub async fn delete_expired_sessions(&self, now: DateTime<Utc>) -> StorageResult<u64> {
+        let res = sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
     }
 
     pub async fn list_sessions(&self) -> StorageResult<Vec<Session>> {

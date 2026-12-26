@@ -9,7 +9,7 @@ use hyper::server::conn::http1::Builder as Http1Builder;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
@@ -39,15 +39,25 @@ where
 {
     let acceptor = TlsAcceptor::from(tls_config);
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_CONNS));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut active_conns = JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
 
     loop {
-        // Reap any finished connection tasks so JoinSet stays bounded.
-        while active_conns.try_join_next().is_some() {}
+        // Reap any finished connection tasks so JoinSet stays bounded and log panics.
+        while let Some(res) = active_conns.try_join_next() {
+            if let Err(err) = res {
+                if err.is_panic() {
+                    tracing::error!(error = %err, "TLS connection task panicked");
+                } else {
+                    tracing::debug!(error = %err, "TLS connection task aborted");
+                }
+            }
+        }
 
         let (stream, remote_addr) = tokio::select! {
             _ = &mut shutdown => {
+                let _ = shutdown_tx.send(true);
                 break;
             }
             accepted = listener.accept() => {
@@ -70,23 +80,26 @@ where
 
         let acceptor = acceptor.clone();
         let service = app.clone();
+        let mut conn_shutdown = shutdown_rx.clone();
 
         active_conns.spawn(async move {
             let _permit = permit;
-            let tls_stream = match tokio::time::timeout(
-                TLS_HANDSHAKE_TIMEOUT,
-                acceptor.accept(stream),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(err)) => {
-                    tracing::debug!(peer = %remote_addr, error = %err, "TLS handshake failed");
+            let tls_stream = tokio::select! {
+                _ = wait_shutdown(&mut conn_shutdown) => {
                     return;
                 }
-                Err(_) => {
-                    tracing::debug!(peer = %remote_addr, "TLS handshake timed out");
-                    return;
+                res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => {
+                    match res {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(err)) => {
+                            tracing::debug!(peer = %remote_addr, error = %err, "TLS handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!(peer = %remote_addr, "TLS handshake timed out");
+                            return;
+                        }
+                    }
                 }
             };
 
@@ -96,13 +109,21 @@ where
                 async move { svc.call(request).await }
             });
 
-            if let Err(err) = Http1Builder::new()
+            let conn = Http1Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
                 .serve_connection(io, hyper_service)
-                .with_upgrades()
-                .await
-            {
+                .with_upgrades();
+            tokio::pin!(conn);
+
+            let result = tokio::select! {
+                res = &mut conn => res,
+                _ = wait_shutdown(&mut conn_shutdown) => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
+            if let Err(err) = result {
                 tracing::debug!(peer = %remote_addr, error = %err, "HTTPS connection ended with error");
             }
         });
@@ -114,11 +135,28 @@ where
             "draining active TLS connections before shutdown"
         );
         let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
-            while active_conns.join_next().await.is_some() {}
+            while let Some(res) = active_conns.join_next().await {
+                if let Err(err) = res
+                    && err.is_panic()
+                {
+                    tracing::error!(error = %err, "TLS connection task panicked during shutdown");
+                }
+            }
         })
         .await;
         active_conns.abort_all();
     }
 
     Ok(())
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
