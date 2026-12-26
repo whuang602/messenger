@@ -2,72 +2,47 @@
 
 A fast, real-time **1-1 chat server** written in Rust (`axum` + `tokio`), paired with a responsive **React/TypeScript web app** and a native **Rust CLI (`messenger`)**.
 
-Every write is stored in **PostgreSQL** (source of truth) and mirrored **1-for-1** into [`whuang602/database`](https://github.com/whuang602/database) (`db-engine`) for backup and continuous parity validation against our custom storage engine.
+Every write is persisted to **PostgreSQL** (source of truth) and mirrored **1-for-1** into [`whuang602/database`](https://github.com/whuang602/database) (`db-engine`) for backup and continuous parity validation against our external custom database engine.
+
+## Goal
+
+Build a lean, security-first, **self-hostable private messenger** designed to run on a local Linux machine or Raspberry Pi (over LAN or Tailscale), while continuously stress-testing and validating our custom storage engine in real workloads. Near-term capabilities cover encrypted 1-1 messaging, lossless image transfer, multi-surface sync across web and CLI, native TLS, and AES-256-GCM encryption at rest; future milestones target group chats and client-side end-to-end encryption.
+
+## Architecture
 
 ![Messenger System Architecture](docs/architecture.png)
 
-## What's Inside
-
-- **Core Server (`src/`)** — HTTP REST API, WebSocket `ConnectionHub` with multi-surface fan-out (sibling tabs/CLI sync, delivery receipts, private read cursors, offline backlog drain), and optional single-origin static SPA serving (`STATIC_DIR`).
-- **Mirrored Storage (`src/storage/`)** — Writes PostgreSQL first, mirrors every user, session, conversation, message, and read cursor into external `db-engine`, shadow-verifies reads with redacted drift telemetry, and supports repeatable-read startup backfill + full parity audits.
-- **Web Client (`web/`)** — Desktop & mobile React/TypeScript SPA with live WebSocket delivery, date dividers, grouped bubbles, per-thread drafts, conversation search, and a built-in DB Parity inspector.
-- **Native CLI (`src/cli/`)** — Scriptable & interactive `messenger` binary supporting multi-profile `0600` sessions, live `chat`/`watch`, `--json` output, and `admin` parity checks.
-
-> `db-engine` stays external via Cargo git dependency (`whuang602/database`). Pull updates with `cargo update -p db-engine`, or override locally in `.cargo/config.toml` with `[patch."https://github.com/whuang602/database.git"]`.
-
 ## Quick Start
 
-### 1. Start PostgreSQL & the Server
+### One-Command Setup (Linux / macOS / Raspberry Pi)
 
 ```bash
+./scripts/bootstrap.sh --start                        # Installs deps, starts Postgres, builds web + Rust, runs on :8080
+./scripts/bootstrap.sh --pg=native --release --start  # Bare-metal / Raspberry Pi release build
+```
+
+### Manual Setup
+
+```bash
+# 1. Start PostgreSQL and the server (applies migrations automatically)
 docker compose up -d
 export DATABASE_URL="postgres://messenger:messenger_dev_password@localhost:5432/messenger"
-export ADMIN_TOKEN="$(openssl rand -hex 32)"   # optional: enables /api/v1/storage/*
 cargo run
-```
 
-The server listens on `0.0.0.0:8080` (`MESSENGER_BIND_ADDR` or `PORT`), applies SQL migrations automatically, and creates `./messenger_custom.db` (`CUSTOM_DB_PATH`).
-
-### 2. Run the Web App
-
-```bash
+# 2. (Optional) Start the web dev server on http://127.0.0.1:5173
 cd web && npm ci && npm run dev
-```
 
-Or build once (`npm run build`) and serve directly from `messenger-server` via `STATIC_DIR=./web/dist`.
-
-### 3. Use the CLI
-
-```bash
+# 3. (Optional) Install the native CLI
 cargo install --path . --bin messenger
-
-messenger --server http://127.0.0.1:8080 --profile alice register alice
-messenger --server http://127.0.0.1:8080 --profile bob register bob
-messenger --profile alice send @bob "Hey from the terminal!"
-messenger --profile alice chat @bob
 ```
 
-## Key Environment Variables
+To serve the web app directly from `messenger-server` on a single origin, build `web/` (`npm run build`) and set `STATIC_DIR=./web/dist`.
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `DATABASE_URL` | `postgres://messenger:...@localhost:5432/messenger` | Authoritative PostgreSQL database |
-| `CUSTOM_DB_PATH` | `./messenger_custom.db` | Mirrored `db-engine` file (exclusively locked, `0600`) |
-| `MESSENGER_BIND_ADDR` / `PORT` | `0.0.0.0:8080` | Server listen address / fallback port |
-| `STATIC_DIR` | *(unset)* | Optional built `web/dist` directory to serve on one origin |
-| `MIRROR_MODE` | `sync` | `sync`, `async`, `write_only`, or `disabled` |
-| `ADMIN_TOKEN` | *(unset)* | Bearer token enabling `/api/v1/storage/*` parity & audit APIs |
+## Component Guides
 
-## Testing
+Nuanced configuration, security controls, CLI workflows, and testing instructions live in each component's directory:
 
-```bash
-# Rust unit + standalone db-engine tests (no Postgres required)
-cargo test --lib && cargo test --test custom_db_tests
-
-# Full Rust suite (server, WebSocket, CLI, Postgres <-> db-engine parity)
-DATABASE_URL="postgres://messenger:messenger_dev_password@localhost:5432/messenger" cargo test
-cargo clippy --all-targets -- -D warnings
-
-# Web client tests, lint & build
-cd web && npm test && npm run lint && npm run build
-```
+- **[`src/README.md`](src/README.md)** — Core server, Argon2id auth, native TLS, AES-256-GCM at-rest encryption, mirrored storage (`db-engine`), environment variables, and CI/testing.
+- **[`src/cli/README.md`](src/cli/README.md)** — Native `messenger` CLI usage, `--ca-cert` TLS pinning, lossless `--image` send/download, profiles, and `admin` parity commands.
+- **[`web/README.md`](web/README.md)** — React/TypeScript web client architecture, single-use WS tickets, lossless images, mobile support, and npm security checks.
+- **[`scripts/README.md`](scripts/README.md)** — Fresh-machine bootstrap script flags, Docker vs. native PostgreSQL modes, and Raspberry Pi setup.
