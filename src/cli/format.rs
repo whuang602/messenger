@@ -1,0 +1,358 @@
+use std::collections::HashMap;
+
+use chrono::{DateTime, Local, Utc};
+use uuid::Uuid;
+
+use crate::cli::client::HealthStatus;
+use crate::models::{Conversation, Message, User};
+use crate::storage::{AuditReport, ValidationStats};
+
+/// Strips ANSI CSI/OSC/DCS/2-byte escape sequences, C0/C1 control characters,
+/// DEL, and Unicode BiDi override/isolate formatting characters so untrusted
+/// remote text cannot spoof terminal output or execute terminal control sequences.
+pub fn sanitize_terminal_text(input: &str, allow_newlines: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            // 7-bit ESC sequences (CSI, OSC, DCS/SOS/PM/APC, or 2-byte ESC sequences)
+            '\x1b' => {
+                match chars.peek().copied() {
+                    // CSI: ESC [ <params/intermediates 0x20..=0x3F>* <final 0x40..=0x7E>
+                    Some('[') => {
+                        chars.next();
+                        for c in chars.by_ref() {
+                            if ('\x40'..='\x7e').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    // OSC: ESC ] ... (BEL | ST)
+                    Some(']') => {
+                        chars.next();
+                        consume_string_terminator(&mut chars, true);
+                    }
+                    // DCS (P), SOS (X), PM (^), APC (_): terminated by ST (ESC \)
+                    Some('P' | 'X' | '^' | '_') => {
+                        chars.next();
+                        consume_string_terminator(&mut chars, false);
+                    }
+                    // Other 2-byte (or intermediate + final) ESC sequence
+                    Some(_) => {
+                        let next = chars.next().unwrap();
+                        if (' '..='/').contains(&next) {
+                            for c in chars.by_ref() {
+                                if ('0'..='~').contains(&c) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            // 8-bit C1 CSI
+            '\u{009b}' => {
+                for c in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 OSC / DCS / SOS / PM / APC
+            '\u{009d}' => consume_string_terminator(&mut chars, true),
+            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                consume_string_terminator(&mut chars, false);
+            }
+            '\n' => {
+                if allow_newlines {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+            }
+            '\t' => out.push(' '),
+            c if is_unsafe_terminal_char(c) => {}
+            c => out.push(c),
+        }
+    }
+
+    out
+}
+
+fn consume_string_terminator<I: Iterator<Item = char>>(
+    chars: &mut std::iter::Peekable<I>,
+    allow_bel: bool,
+) {
+    while let Some(c) = chars.next() {
+        if (allow_bel && c == '\x07') || c == '\u{009c}' {
+            break;
+        }
+        if c == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+fn is_unsafe_terminal_char(c: char) -> bool {
+    let cp = c as u32;
+    // C0 controls (0x00..=0x1F), DEL (0x7F), C1 controls (0x80..=0x9F)
+    if cp <= 0x1F || (0x7F..=0x9F).contains(&cp) {
+        return true;
+    }
+    // Unicode bidirectional formatting / override / isolate controls
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+pub fn format_local_time(ts: DateTime<Utc>) -> String {
+    ts.with_timezone(&Local).format("%H:%M").to_string()
+}
+
+pub fn format_local_date(ts: DateTime<Utc>) -> String {
+    ts.with_timezone(&Local).format("%Y-%m-%d").to_string()
+}
+
+pub fn format_bytes(bytes: Option<u64>) -> String {
+    match bytes {
+        None => "-".into(),
+        Some(b) if b < 1024 => format!("{b} B"),
+        Some(b) if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
+        Some(b) => format!("{:.2} MB", b as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+pub fn format_health(server_url: &str, h: &HealthStatus) -> String {
+    format!(
+        "Server:       {}\n\
+         Status:       {}\n\
+         PostgreSQL:   {}\n\
+         Online users: {}\n\
+         db-engine:    {}",
+        sanitize_terminal_text(server_url, false),
+        sanitize_terminal_text(&h.status, false),
+        sanitize_terminal_text(&h.postgres, false),
+        h.online_users,
+        format_bytes(h.custom_db_file_bytes)
+    )
+}
+
+pub fn format_users(users: &[User], me_id: Uuid) -> String {
+    if users.is_empty() {
+        return "No registered users.".into();
+    }
+    let mut lines = Vec::with_capacity(users.len() + 1);
+    lines.push(format!("{:<24} {:<38} CREATED", "USERNAME", "ID"));
+    for u in users {
+        let marker = if u.id == me_id { " (you)" } else { "" };
+        let clean_name = sanitize_terminal_text(&u.username, false);
+        let name = format!("@{clean_name}{marker}");
+        lines.push(format!(
+            "{:<24} {:<38} {}",
+            name,
+            u.id,
+            u.created_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn format_conversations(
+    convs: &[Conversation],
+    me_id: Uuid,
+    users_by_id: &HashMap<Uuid, String>,
+) -> String {
+    if convs.is_empty() {
+        return "No conversations yet. Send a message with `messenger send @<user> <msg>`.".into();
+    }
+    let mut lines = Vec::with_capacity(convs.len() + 1);
+    lines.push(format!(
+        "{:<22} {:<8} {:<38} CREATED",
+        "PEER", "MSGS", "CONVERSATION ID"
+    ));
+    for c in convs {
+        let peer = c
+            .other_direct_member(me_id)
+            .map(|id| {
+                users_by_id
+                    .get(&id)
+                    .map(|name| format!("@{}", sanitize_terminal_text(name, false)))
+                    .unwrap_or_else(|| id.to_string())
+            })
+            .unwrap_or_else(|| "(group)".into());
+        lines.push(format!(
+            "{:<22} {:<8} {:<38} {}",
+            peer,
+            c.last_seq,
+            c.id,
+            c.created_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn format_message_line(
+    msg: &Message,
+    me_id: Uuid,
+    users_by_id: &HashMap<Uuid, String>,
+) -> String {
+    let time = format_local_time(msg.created_at);
+    let sender = if msg.sender_id == me_id {
+        "you".to_string()
+    } else {
+        users_by_id
+            .get(&msg.sender_id)
+            .map(|name| format!("@{}", sanitize_terminal_text(name, false)))
+            .unwrap_or_else(|| msg.sender_id.to_string()[..8].to_string())
+    };
+    let receipt = if msg.sender_id == me_id {
+        if msg.delivered_at.is_some() {
+            "  [✓✓]"
+        } else {
+            "  [✓]"
+        }
+    } else {
+        ""
+    };
+    let safe_body = sanitize_terminal_text(&msg.body, true);
+    format!("[{time}] #{:<4} {}: {safe_body}{receipt}", msg.seq, sender)
+}
+
+pub fn format_history(
+    peer_label: &str,
+    messages: &[Message],
+    has_more: bool,
+    me_id: Uuid,
+    users_by_id: &HashMap<Uuid, String>,
+) -> String {
+    let safe_peer = sanitize_terminal_text(peer_label, false);
+    if messages.is_empty() {
+        return format!("No messages with {safe_peer} yet.");
+    }
+    let mut lines = Vec::new();
+    let mut last_date = String::new();
+    for msg in messages {
+        let date = format_local_date(msg.created_at);
+        if date != last_date {
+            lines.push(format!("--- {date} ---"));
+            last_date = date;
+        }
+        lines.push(format_message_line(msg, me_id, users_by_id));
+    }
+    if has_more
+        && let Some(oldest) = messages.first()
+    {
+        lines.push(format!(
+            "(more messages exist — pass `--before-seq {}` or `--after-seq {}` to page)",
+            oldest.seq,
+            messages.last().map(|m| m.seq).unwrap_or(oldest.seq)
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn format_validation_stats(stats: &ValidationStats) -> String {
+    let mut out = format!(
+        "Mirror mode:   {}\n\
+         Writes:        {}/{} succeeded ({} errors)\n\
+         Reads checked: {}/{} matched ({} mismatches, {} errors)\n\
+         Avg write ms:  PG {:.2} ms | db-engine {:.2} ms\n\
+         Avg read ms:   PG {:.2} ms | db-engine {:.2} ms\n\
+         db-engine:     {} (queue depth: {})",
+        stats.mirror_mode,
+        stats.writes_succeeded,
+        stats.writes_attempted,
+        stats.write_errors,
+        stats.reads_matched,
+        stats.reads_checked,
+        stats.read_mismatches,
+        stats.read_errors,
+        stats.avg_postgres_write_ms,
+        stats.avg_custom_db_write_ms,
+        stats.avg_postgres_read_ms,
+        stats.avg_custom_db_read_ms,
+        format_bytes(stats.custom_db_file_bytes),
+        stats.custom_db_queue_depth,
+    );
+
+    if !stats.recent_discrepancies.is_empty() {
+        out.push_str(&format!(
+            "\n\nRecent discrepancies ({}):",
+            stats.recent_discrepancies.len()
+        ));
+        for ev in &stats.recent_discrepancies {
+            out.push_str(&format!(
+                "\n  - [{}] {:?} on {} ({}): {}",
+                ev.timestamp.to_rfc3339(),
+                ev.kind,
+                sanitize_terminal_text(&ev.operation, false),
+                sanitize_terminal_text(&ev.key_or_id, false),
+                sanitize_terminal_text(&ev.details, false)
+            ));
+        }
+    }
+    out
+}
+
+pub fn format_audit_report(report: &AuditReport) -> String {
+    let status = if report.in_sync {
+        "IN SYNC (100% 1-to-1 parity between PostgreSQL and db-engine)"
+    } else {
+        "OUT OF SYNC (discrepancies detected)"
+    };
+    let mut out = format!(
+        "Audit status:  {status}\n\
+         Checked at:    {}\n\
+         Counts:        users={} sessions={} conversations={} messages={}",
+        report.checked_at.to_rfc3339(),
+        report.users_checked,
+        report.sessions_checked,
+        report.conversations_checked,
+        report.messages_checked,
+    );
+    if !report.discrepancies.is_empty() {
+        out.push_str(&format!(
+            "\n\nDiscrepancies ({}):",
+            report.discrepancies.len()
+        ));
+        for d in &report.discrepancies {
+            out.push_str(&format!(
+                "\n  - {}:{} — {}",
+                sanitize_terminal_text(&d.entity_type, false),
+                sanitize_terminal_text(&d.entity_id, false),
+                sanitize_terminal_text(&d.issue, false)
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_ansi_csi_osc_c0_c1_and_bidi() {
+        let evil = "hi \x1b[31mred\x1b[0m \x1b]52;c;YWJj\x07 \x1b]0;title\x1b\\ \r\x08\x07\u{009b}2J\u{202e}spoof\u{202c}\u{2066}iso\u{2069} ok";
+        let cleaned = sanitize_terminal_text(evil, false);
+        assert_eq!(cleaned, "hi red   spoofiso ok");
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\r'));
+        assert!(!cleaned.contains('\x07'));
+        assert!(!cleaned.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn sanitize_respects_allow_newlines() {
+        assert_eq!(sanitize_terminal_text("line1\nline2\t!", true), "line1\nline2 !");
+        assert_eq!(sanitize_terminal_text("line1\nline2\t!", false), "line1 line2 !");
+    }
+}

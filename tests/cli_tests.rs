@@ -1,0 +1,602 @@
+//! End-to-end tests for the `messenger` CLI binary against a live server backed by
+//! PostgreSQL and mirrored `db-engine` storage.
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::Value;
+use sqlx::postgres::PgPoolOptions;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use messenger_server::routes::{AppState, build_router};
+use messenger_server::storage::custom_db::CustomDbStore;
+use messenger_server::storage::mirrored::MirroredStore;
+use messenger_server::storage::postgres::PostgresStore;
+
+const ADMIN_TOKEN: &str = "cli-test-admin-secret-0123456789";
+
+fn base_database_url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "CLI integration tests require PostgreSQL: set TEST_DATABASE_URL or DATABASE_URL \
+                 (e.g. postgres://messenger:messenger_dev_password@localhost:5432/messenger)"
+            )
+        })
+}
+
+fn replace_db_name(url: &str, new_db: &str) -> String {
+    let (without_query, query) = match url.split_once('?') {
+        Some((base, q)) => (base, Some(q)),
+        None => (url, None),
+    };
+    let (prefix, _) = without_query
+        .rsplit_once('/')
+        .expect("DATABASE_URL must contain /<database>");
+    match query {
+        Some(q) => format!("{prefix}/{new_db}?{q}"),
+        None => format!("{prefix}/{new_db}"),
+    }
+}
+
+struct DbGuard {
+    admin_url: String,
+    db_name: String,
+}
+
+impl Drop for DbGuard {
+    fn drop(&mut self) {
+        let admin_url = self.admin_url.clone();
+        let db_name = self.db_name.clone();
+        let cleanup = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("cleanup runtime");
+            rt.block_on(async move {
+                if let Ok(pool) = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&admin_url)
+                    .await
+                {
+                    let _ = sqlx::query(&format!(
+                        r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#
+                    ))
+                    .execute(&pool)
+                    .await;
+                    pool.close().await;
+                }
+            });
+        });
+        let _ = cleanup.join();
+    }
+}
+
+struct CliTestServer {
+    base_url: String,
+    config_dir: TempDir,
+    server_task: JoinHandle<()>,
+    _db_tempdir: TempDir,
+    _db_guard: DbGuard,
+}
+
+impl CliTestServer {
+    async fn start() -> Self {
+        let base = base_database_url();
+        let admin_url = replace_db_name(&base, "postgres");
+        let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
+
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&admin_url)
+            .await
+            .expect("connect to postgres admin database");
+        sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+            .execute(&admin_pool)
+            .await
+            .expect("create isolated test database");
+        admin_pool.close().await;
+
+        let db_guard = DbGuard {
+            admin_url,
+            db_name: db_name.clone(),
+        };
+        let db_url = replace_db_name(&base, &db_name);
+
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&db_url)
+            .await
+            .expect("connect test postgres");
+        let pg = PostgresStore::new(pool);
+        pg.migrate().await.expect("run migrations");
+
+        let db_tempdir = TempDir::new().expect("create custom db tempdir");
+        let custom_path = db_tempdir.path().join("cli_test.db");
+        let custom = CustomDbStore::open(&custom_path).expect("open custom db");
+        let store = MirroredStore::new(pg, custom, 100);
+        let state = AppState::with_admin_token(store, Some(ADMIN_TOKEN.to_string()));
+        let app = build_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            config_dir: TempDir::new().expect("create cli config tempdir"),
+            server_task,
+            _db_tempdir: db_tempdir,
+            _db_guard: db_guard,
+        }
+    }
+
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_messenger"));
+        cmd.arg("--config-dir").arg(self.config_dir.path());
+        cmd.env_remove("MESSENGER_SERVER_URL");
+        cmd.env_remove("MESSENGER_PROFILE");
+        cmd.env_remove("ADMIN_TOKEN");
+        cmd
+    }
+
+    async fn run_ok(&self, args: &[&str]) -> String {
+        let output = self
+            .cmd()
+            .args(args)
+            .output()
+            .await
+            .expect("spawn messenger binary");
+        assert!(
+            output.status.success(),
+            "command {:?} failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+            args,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("utf-8 stdout")
+    }
+
+    async fn run_json(&self, args: &[&str]) -> Value {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push("--json");
+        full.extend_from_slice(args);
+        let stdout = self.run_ok(&full).await;
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON from {:?}: {e}\noutput:\n{stdout}", args))
+    }
+}
+
+impl Drop for CliTestServer {
+    fn drop(&mut self) {
+        self.server_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn cli_end_to_end_rest_profiles_and_admin_parity() {
+    let srv = CliTestServer::start().await;
+
+    // 1. Health check
+    let health = srv.run_json(&["--server", &srv.base_url, "health"]).await;
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["postgres"], "connected");
+
+    // 2. Register two independent profiles against this server
+    let alice_reg = srv
+        .run_json(&[
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "alice",
+            "register",
+            "alice",
+        ])
+        .await;
+    assert_eq!(alice_reg["user"]["username"], "alice");
+
+    let bob_reg = srv
+        .run_json(&[
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "bob",
+            "register",
+            "bob",
+        ])
+        .await;
+    assert_eq!(bob_reg["user"]["username"], "bob");
+
+    // Verify 0600 permissions on saved session file (Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let session_path = srv.config_dir.path().join("sessions").join("alice.json");
+        let mode = std::fs::metadata(&session_path)
+            .expect("session metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 3. Origin-binding safety: refuse to send alice's token to a different server URL.
+    let mismatch = srv
+        .cmd()
+        .args(["--profile", "alice", "--server", "http://127.0.0.1:1", "whoami"])
+        .output()
+        .await
+        .expect("run mismatched whoami");
+    assert!(!mismatch.status.success());
+    let mismatch_err = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        mismatch_err.contains("refusing to send its token"),
+        "unexpected stderr: {mismatch_err}"
+    );
+
+    // 4. Subsequent commands automatically use the profile's saved server_url.
+    let me = srv.run_json(&["--profile", "alice", "whoami"]).await;
+    assert_eq!(me["user"]["username"], "alice");
+
+    let users = srv.run_json(&["--profile", "alice", "users"]).await;
+    assert_eq!(users["users"].as_array().unwrap().len(), 2);
+
+    // 5. Send messages (positional args + piped stdin).
+    let m1 = srv
+        .run_json(&["--profile", "alice", "send", "@bob", "Hello", "Bob!"])
+        .await;
+    assert_eq!(m1["seq"], 1);
+    assert_eq!(m1["body"], "Hello Bob!");
+
+    let mut piped_child = srv
+        .cmd()
+        .args(["--json", "--profile", "bob", "send", "@alice", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn piped send");
+    {
+        let mut stdin = piped_child.stdin.take().unwrap();
+        stdin.write_all(b"Reply from stdin\n").await.unwrap();
+    }
+    let piped_out = piped_child.wait_with_output().await.unwrap();
+    assert!(piped_out.status.success());
+    let m2: Value = serde_json::from_slice(&piped_out.stdout).unwrap();
+    assert_eq!(m2["seq"], 2);
+    assert_eq!(m2["body"], "Reply from stdin");
+
+    // 6. List chats & query history with pagination cursors.
+    let chats = srv.run_json(&["--profile", "alice", "chats"]).await;
+    assert_eq!(chats["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(chats["conversations"][0]["last_seq"], 2);
+
+    let full_hist = srv
+        .run_json(&["--profile", "alice", "history", "@bob"])
+        .await;
+    assert_eq!(full_hist["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(full_hist["messages"][0]["body"], "Hello Bob!");
+    assert_eq!(full_hist["messages"][1]["body"], "Reply from stdin");
+
+    let page_before = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "history",
+            "@bob",
+            "--limit",
+            "1",
+            "--before-seq",
+            "2",
+        ])
+        .await;
+    assert_eq!(page_before["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(page_before["messages"][0]["seq"], 1);
+    assert_eq!(page_before["has_more"], false);
+
+    // 7. Admin validation (via ADMIN_TOKEN env) & 1-to-1 parity audit (via --admin-token-file).
+    let stats_out = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--json", "--server", &srv.base_url, "admin", "validation"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        stats_out.status.success(),
+        "admin validation failed: {}",
+        String::from_utf8_lossy(&stats_out.stderr)
+    );
+    let stats: Value = serde_json::from_slice(&stats_out.stdout).unwrap();
+    assert_eq!(stats["write_errors"], 0);
+    assert_eq!(stats["read_mismatches"], 0);
+
+    let token_file = srv.config_dir.path().join("admin_token.txt");
+    std::fs::write(&token_file, format!("{ADMIN_TOKEN}\n")).unwrap();
+    let audit = srv
+        .run_json(&[
+            "--server",
+            &srv.base_url,
+            "admin",
+            "audit",
+            "--admin-token-file",
+            token_file.to_str().unwrap(),
+        ])
+        .await;
+    assert_eq!(audit["in_sync"], true);
+    assert_eq!(audit["users_checked"], 2);
+    assert_eq!(audit["messages_checked"], 2);
+
+    // 8. Logout revokes token & removes session file; login re-establishes session.
+    let logged_out = srv.run_json(&["--profile", "alice", "logout"]).await;
+    assert_eq!(logged_out["logged_out"], true);
+
+    let after_logout = srv
+        .cmd()
+        .args(["--profile", "alice", "whoami"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!after_logout.status.success());
+
+    let relogin = srv
+        .run_json(&[
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "alice",
+            "login",
+            "alice",
+        ])
+        .await;
+    assert_eq!(relogin["user"]["username"], "alice");
+}
+
+#[tokio::test]
+async fn cli_interactive_chat_and_live_watch_over_websocket() {
+    let srv = CliTestServer::start().await;
+
+    srv.run_ok(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice",
+        "register",
+        "alice",
+    ])
+    .await;
+    srv.run_ok(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "bob",
+        "register",
+        "bob",
+    ])
+    .await;
+
+    // Start Bob's live `watch --json` stream.
+    let mut bob_watch = srv
+        .cmd()
+        .args(["--json", "--profile", "bob", "watch"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bob watch");
+    let bob_stdout = bob_watch.stdout.take().expect("bob stdout");
+    let mut bob_lines = BufReader::new(bob_stdout).lines();
+
+    // Wait for Bob's Connected frame so Bob is live in ConnectionHub.
+    let first_line = tokio::time::timeout(Duration::from_secs(5), bob_lines.next_line())
+        .await
+        .expect("timeout waiting for bob connected")
+        .expect("read bob stdout")
+        .expect("bob stdout eof");
+    let connected_frame: Value = serde_json::from_str(&first_line).expect("parse connected");
+    assert_eq!(connected_frame["type"], "connected");
+    assert_eq!(connected_frame["user"]["username"], "bob");
+
+    // Run Alice's interactive `chat @bob --json` with piped input.
+    let mut alice_chat = srv
+        .cmd()
+        .args(["--json", "--profile", "alice", "chat", "@bob", "--history", "0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn alice chat");
+    {
+        let mut stdin = alice_chat.stdin.take().unwrap();
+        stdin
+            .write_all(b"Live over WebSocket!\n/ping\n/quit\n")
+            .await
+            .unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    // Bob should immediately receive Alice's message frame.
+    let msg_line = tokio::time::timeout(Duration::from_secs(5), bob_lines.next_line())
+        .await
+        .expect("timeout waiting for bob message")
+        .expect("read bob message")
+        .expect("bob eof before message");
+    let msg_frame: Value = serde_json::from_str(&msg_line).expect("parse message frame");
+    assert_eq!(msg_frame["type"], "message");
+    assert_eq!(msg_frame["message"]["body"], "Live over WebSocket!");
+
+    // Alice's chat process should exit cleanly and emit message_ack (and connected).
+    let alice_out = tokio::time::timeout(Duration::from_secs(5), alice_chat.wait_with_output())
+        .await
+        .expect("timeout waiting for alice chat exit")
+        .expect("wait alice chat");
+    assert!(
+        alice_out.status.success(),
+        "alice chat failed: {}",
+        String::from_utf8_lossy(&alice_out.stderr)
+    );
+    let alice_frames: Vec<Value> = String::from_utf8(alice_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse alice ndjson"))
+        .collect();
+    assert!(
+        alice_frames
+            .iter()
+            .any(|f| f["type"] == "message_ack" && f["message"]["body"] == "Live over WebSocket!"),
+        "expected message_ack in alice frames: {alice_frames:?}"
+    );
+
+    let _ = bob_watch.kill().await;
+    let _ = bob_watch.wait().await;
+
+    // Verify full PostgreSQL <-> db-engine parity after WS chat (via --admin-token-stdin).
+    let mut audit_cmd = srv
+        .cmd()
+        .args([
+            "--json",
+            "--server",
+            &srv.base_url,
+            "admin",
+            "audit",
+            "--admin-token-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = audit_cmd.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{ADMIN_TOKEN}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let audit_out = audit_cmd.wait_with_output().await.unwrap();
+    assert!(
+        audit_out.status.success(),
+        "admin audit via stdin failed: {}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert_eq!(audit["in_sync"], true);
+    assert_eq!(audit["messages_checked"], 1);
+}
+
+#[tokio::test]
+async fn cli_security_hardening_admin_isolation_and_terminal_sanitization() {
+    let srv = CliTestServer::start().await;
+
+    // Register profiles against srv.base_url (non-default port).
+    srv.run_ok(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice",
+        "register",
+        "alice",
+    ])
+    .await;
+    srv.run_ok(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "bob",
+        "register",
+        "bob",
+    ])
+    .await;
+
+    // 1. Passing --admin-token on argv MUST be rejected.
+    let rejected = srv
+        .cmd()
+        .args([
+            "--server",
+            &srv.base_url,
+            "admin",
+            "audit",
+            "--admin-token",
+            ADMIN_TOKEN,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!rejected.status.success());
+
+    // 2. Omitting --server on `admin audit` MUST NOT fall back to the default profile's server_url.
+    //    Point a listener on an unused port (nothing listens on 127.0.0.1:8080 in this test, OR
+    //    confirm our test server does NOT receive the request by checking its failure / explicit server).
+    //    Specifically, if we register default profile against a decoy listener and omit --server,
+    //    the decoy must NEVER receive ADMIN_TOKEN.
+    let decoy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_addr = decoy.local_addr().unwrap();
+    let decoy_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let decoy_flag = decoy_seen.clone();
+    let decoy_task = tokio::spawn(async move {
+        if let Ok((_stream, _)) = decoy.accept().await {
+            decoy_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    // Save a session pointing at the decoy server under profile "rogue".
+    let rogue_session = messenger_server::cli::session::SavedSession {
+        server_url: format!("http://{decoy_addr}"),
+        token: "unused-token".into(),
+        user: messenger_server::models::User {
+            id: Uuid::new_v4(),
+            username: "rogue".into(),
+            created_at: messenger_server::models::utc_now_micros(),
+        },
+    };
+    messenger_server::cli::session::save_session(srv.config_dir.path(), "rogue", &rogue_session)
+        .unwrap();
+
+    let _ = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--profile", "rogue", "admin", "audit"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !decoy_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "admin command leaked ADMIN_TOKEN to profile's saved server_url"
+    );
+    decoy_task.abort();
+
+    // 3. Terminal escape sequences and BiDi overrides in message bodies are stripped in human output.
+    let evil_body = "hello \x1b[31mRED\x1b[0m \x1b]52;c;YWJj\x07 \u{202e}spoof";
+    srv.run_ok(&["--profile", "alice", "send", "@bob", evil_body])
+        .await;
+
+    let human_hist = srv
+        .run_ok(&["--profile", "bob", "history", "@alice"])
+        .await;
+    assert!(human_hist.contains("hello RED  spoof"), "got: {human_hist:?}");
+    assert!(!human_hist.contains('\x1b'));
+    assert!(!human_hist.contains('\x07'));
+    assert!(!human_hist.contains('\u{202e}'));
+
+    // Raw body is still intact in --json (JSON-escaped safely by serde_json).
+    let json_hist = srv
+        .run_json(&["--profile", "bob", "history", "@alice"])
+        .await;
+    assert_eq!(json_hist["messages"][0]["body"], evil_body);
+}

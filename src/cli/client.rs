@@ -1,0 +1,491 @@
+use std::time::Duration;
+
+use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::{StatusCode, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use uuid::Uuid;
+
+use crate::models::{Conversation, Message, User};
+use crate::routes::{
+    AuthResponse, ConversationsListResponse, MessagesListResponse, UsersListResponse,
+};
+use crate::storage::{AuditReport, ValidationStats};
+
+pub type WsConnection = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthStatus {
+    pub status: String,
+    pub postgres: String,
+    pub custom_db_file_bytes: Option<u64>,
+    pub online_users: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorEnvelope {
+    error: ApiErrorBody,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiErrorBody {
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("invalid server URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("network error: {0}")]
+    Network(String),
+
+    #[error("server error ({status} {code}): {message}")]
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+
+    #[error("invalid server response: {0}")]
+    Decode(String),
+
+    #[error("websocket error: {0}")]
+    WebSocket(String),
+}
+
+pub fn normalize_server_url(raw: &str) -> Result<String, ClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::InvalidUrl("URL cannot be empty".into()));
+    }
+    let parsed =
+        Url::parse(trimmed).map_err(|err| ClientError::InvalidUrl(format!("{trimmed}: {err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ClientError::InvalidUrl(format!(
+            "unsupported scheme '{}' (expected http or https)",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(ClientError::InvalidUrl("URL must include a host".into()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ClientError::InvalidUrl(
+            "server URL must not contain embedded credentials".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ClientError::InvalidUrl(
+            "server URL must not contain query parameters or fragments".into(),
+        ));
+    }
+
+    let normalized = parsed.as_str().trim_end_matches('/').to_string();
+    Ok(normalized)
+}
+
+pub fn ws_url_for(normalized_base: &str) -> Result<String, ClientError> {
+    let rest = if let Some(r) = normalized_base.strip_prefix("https://") {
+        format!("wss://{r}")
+    } else if let Some(r) = normalized_base.strip_prefix("http://") {
+        format!("ws://{r}")
+    } else {
+        return Err(ClientError::InvalidUrl(format!(
+            "expected normalized http(s) URL, got '{normalized_base}'"
+        )));
+    };
+    Ok(format!("{rest}/ws"))
+}
+
+/// Maximum HTTP response payload accepted by the CLI (8 MiB).
+pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Returns `true` when `normalized_url` uses unencrypted `http://` to a host
+/// other than loopback (`localhost`, `127.0.0.1`, `::1`).
+pub fn is_cleartext_non_loopback(normalized_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(normalized_url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return !ip.is_loopback();
+    }
+    true
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiClient {
+    base_url: String,
+    http: reqwest::Client,
+}
+
+impl ApiClient {
+    pub fn new(raw_base_url: &str) -> Result<Self, ClientError> {
+        let base_url = normalize_server_url(raw_base_url)?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        Ok(Self { base_url, http })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    pub async fn health(&self) -> Result<(StatusCode, HealthStatus), ClientError> {
+        let resp = self
+            .http
+            .get(self.url("/health"))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        let status = resp.status();
+        let text = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
+        if (status.is_success() || status == StatusCode::SERVICE_UNAVAILABLE)
+            && let Ok(parsed) = serde_json::from_str::<HealthStatus>(&text)
+        {
+            return Ok((status, parsed));
+        }
+        Err(parse_error_body(status, &text))
+    }
+
+    pub async fn register(&self, username: &str) -> Result<AuthResponse, ClientError> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/users/register"))
+            .json(&json!({ "username": username }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn login(&self, username: &str) -> Result<AuthResponse, ClientError> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/auth/login"))
+            .json(&json!({ "username": username }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn logout(&self, token: &str) -> Result<(), ClientError> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/auth/logout"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
+        Err(parse_error_body(status, &text))
+    }
+
+    pub async fn get_me(&self, token: &str) -> Result<User, ClientError> {
+        let resp = self
+            .http
+            .get(self.url("/api/v1/users/me"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn list_users(&self, token: &str) -> Result<Vec<User>, ClientError> {
+        let resp = self
+            .http
+            .get(self.url("/api/v1/users"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        let list: UsersListResponse = decode_json(resp).await?;
+        Ok(list.users)
+    }
+
+    pub async fn list_conversations(&self, token: &str) -> Result<Vec<Conversation>, ClientError> {
+        let resp = self
+            .http
+            .get(self.url("/api/v1/conversations"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        let list: ConversationsListResponse = decode_json(resp).await?;
+        Ok(list.conversations)
+    }
+
+    pub async fn create_direct_by_username(
+        &self,
+        token: &str,
+        peer_username: &str,
+    ) -> Result<Conversation, ClientError> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/conversations/direct"))
+            .bearer_auth(token)
+            .json(&json!({ "peer_username": peer_username }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn create_direct_by_user_id(
+        &self,
+        token: &str,
+        peer_user_id: Uuid,
+    ) -> Result<Conversation, ClientError> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/conversations/direct"))
+            .bearer_auth(token)
+            .json(&json!({ "peer_user_id": peer_user_id }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn list_messages(
+        &self,
+        token: &str,
+        conversation_id: Uuid,
+        limit: Option<usize>,
+        before_seq: Option<i64>,
+        after_seq: Option<i64>,
+    ) -> Result<MessagesListResponse, ClientError> {
+        let mut req = self
+            .http
+            .get(self.url(&format!("/api/v1/conversations/{conversation_id}/messages")))
+            .bearer_auth(token);
+
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        if let Some(before) = before_seq {
+            params.push(("before_seq", before.to_string()));
+        }
+        if let Some(after) = after_seq {
+            params.push(("after_seq", after.to_string()));
+        }
+        if !params.is_empty() {
+            req = req.query(&params);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn send_message(
+        &self,
+        token: &str,
+        conversation_id: Uuid,
+        body: &str,
+        client_msg_id: Option<&str>,
+    ) -> Result<Message, ClientError> {
+        let mut payload = json!({
+            "conversation_id": conversation_id,
+            "body": body,
+        });
+        if let Some(cid) = client_msg_id {
+            payload["client_msg_id"] = json!(cid);
+        }
+
+        let resp = self
+            .http
+            .post(self.url("/api/v1/messages"))
+            .bearer_auth(token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn storage_validation(
+        &self,
+        admin_token: &str,
+    ) -> Result<ValidationStats, ClientError> {
+        let resp = self
+            .http
+            .get(self.url("/api/v1/storage/validation"))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn storage_audit(&self, admin_token: &str) -> Result<AuditReport, ClientError> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/storage/audit"))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    /// Connects to `/ws` using `Authorization: Bearer <token>` (never puts the token in a query string).
+    pub async fn connect_ws(&self, token: &str) -> Result<WsConnection, ClientError> {
+        let ws_url = ws_url_for(&self.base_url)?;
+        let mut request = ws_url
+            .into_client_request()
+            .map_err(|err| ClientError::WebSocket(err.to_string()))?;
+        let mut auth_val = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|err| ClientError::WebSocket(format!("invalid bearer token header: {err}")))?;
+        auth_val.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, auth_val);
+
+        let (stream, _) = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(request))
+            .await
+            .map_err(|_| {
+                ClientError::WebSocket(format!(
+                    "connection timed out after {}s",
+                    WS_CONNECT_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(|err| ClientError::WebSocket(err.to_string()))?;
+        Ok(stream)
+    }
+}
+
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, ClientError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(ClientError::Decode(format!(
+            "server response exceeds maximum size of {max_bytes} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| ClientError::Network(err.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ClientError::Decode(format!(
+                "server response exceeds maximum size of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf)
+        .map_err(|err| ClientError::Decode(format!("invalid UTF-8 response body: {err}")))
+}
+
+async fn decode_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, ClientError> {
+    let status = resp.status();
+    let text = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
+    if status.is_success() {
+        serde_json::from_str::<T>(&text).map_err(|err| ClientError::Decode(err.to_string()))
+    } else {
+        Err(parse_error_body(status, &text))
+    }
+}
+
+fn parse_error_body(status: StatusCode, body: &str) -> ClientError {
+    if let Ok(env) = serde_json::from_str::<ErrorEnvelope>(body) {
+        return ClientError::Api {
+            status: status.as_u16(),
+            code: env.error.code,
+            message: env.error.message,
+        };
+    }
+    let snippet = body.trim();
+    ClientError::Api {
+        status: status.as_u16(),
+        code: "http_error".into(),
+        message: if snippet.is_empty() {
+            status
+                .canonical_reason()
+                .unwrap_or("request failed")
+                .to_string()
+        } else {
+            snippet.chars().take(200).collect()
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_and_validates_urls() {
+        assert_eq!(
+            normalize_server_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_server_url("  https://chat.example.com/// ").unwrap(),
+            "https://chat.example.com"
+        );
+        assert!(normalize_server_url("ftp://example.com").is_err());
+        assert!(normalize_server_url("http://user:pass@localhost:8080").is_err());
+        assert!(normalize_server_url("http://localhost:8080?foo=bar").is_err());
+    }
+
+    #[test]
+    fn derives_ws_urls() {
+        assert_eq!(
+            ws_url_for("http://127.0.0.1:8080").unwrap(),
+            "ws://127.0.0.1:8080/ws"
+        );
+        assert_eq!(
+            ws_url_for("https://chat.example.com").unwrap(),
+            "wss://chat.example.com/ws"
+        );
+    }
+
+    #[test]
+    fn detects_cleartext_non_loopback_urls() {
+        assert!(!is_cleartext_non_loopback("http://127.0.0.1:8080"));
+        assert!(!is_cleartext_non_loopback("http://localhost:8080"));
+        assert!(!is_cleartext_non_loopback("http://[::1]:8080"));
+        assert!(!is_cleartext_non_loopback("https://chat.example.com"));
+        assert!(is_cleartext_non_loopback("http://192.168.1.50:8080"));
+        assert!(is_cleartext_non_loopback("http://chat.example.com"));
+    }
+}

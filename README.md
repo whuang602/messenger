@@ -158,18 +158,65 @@ Also accepts `Authorization: Bearer <token>`. An invalid, missing or revoked tok
 - `{"type": "pong"}` — only to the pinging connection
 - `{"type": "error", "client_msg_id": "opt-id", "code": "...", "message": "..."}` — only to the originating connection. `client_msg_id` is present when the failed frame carried one. `code` is one of the REST error codes above, or `invalid_frame`, `rate_limited`, `connection_closing`.
 
+## CLI Client (`messenger`)
+
+This repository also ships a native Rust CLI client (`messenger`) that talks to the same REST and WebSocket API (`Authorization: Bearer` header on `/ws`, no `?token=` query string) and stores session tokens with `0600` permissions in `$XDG_CONFIG_HOME/messenger/sessions/<profile>.json` (or `~/.config/messenger/sessions/<profile>.json`).
+
+```bash
+# Run directly with Cargo
+cargo run --bin messenger -- --help
+
+# Or install `messenger` into ~/.cargo/bin
+cargo install --path . --bin messenger
+```
+
+### Quick Walkthrough
+
+```bash
+# 1. Check server health
+messenger --server http://127.0.0.1:8080 health
+
+# 2. Register two local profiles (great for testing in two terminals)
+messenger --server http://127.0.0.1:8080 --profile alice register alice
+messenger --server http://127.0.0.1:8080 --profile bob register bob
+
+# 3. Send a one-off message (or pipe from stdin with `-`)
+messenger --profile alice send @bob "Hey Bob, from the terminal!"
+echo "Piped note" | messenger --profile bob send @alice -
+
+# 4. List users, conversations, and paginated history
+messenger --profile alice users
+messenger --profile alice chats
+messenger --profile alice history @bob --limit 20
+
+# 5. Interactive live 1-1 WebSocket chat (supports /history, /sync, /ping, /quit)
+messenger --profile alice chat @bob
+
+# 6. Stream all live WebSocket events (NDJSON with --json)
+messenger --profile bob --json watch
+
+# 7. Check PostgreSQL <-> db-engine parity (exits with code 2 if audit detects drift)
+ADMIN_TOKEN="dev-admin-secret" messenger admin validation
+ADMIN_TOKEN="dev-admin-secret" messenger admin audit
+
+# 8. Sign out (revokes token on server and removes local session file)
+messenger --profile alice logout
+```
+
+Global options (`--server` / `MESSENGER_SERVER_URL`, `--profile` / `MESSENGER_PROFILE`, `--config-dir` / `MESSENGER_CONFIG_DIR`, `--json`) work with every command. Saved session tokens are strictly bound to the server URL that issued them and are never sent to a different `--server`.
+
 ## Running Tests
 
-- **Unit & `db-engine` standalone tests** (no Postgres required): file locking, permissions, `last_seq` / `delivered_at` semantics, pagination, and `ConnectionHub` behaviour:
+- **Unit & `db-engine` standalone tests** (no Postgres required): file locking, permissions, `last_seq` / `delivered_at` semantics, pagination, CLI argument/session/URL helpers, and `ConnectionHub` behaviour:
   ```bash
   cargo test --lib
   cargo test --test custom_db_tests
   ```
-- **Full suite including PostgreSQL + WebSocket + parity validation tests**:
+- **Full suite including PostgreSQL + WebSocket + CLI + parity validation tests**:
   ```bash
   DATABASE_URL="postgres://messenger:messenger_dev_password@localhost:5432/messenger" cargo test
   ```
-  `integration_tests` **require** `TEST_DATABASE_URL` or `DATABASE_URL` and **fail (they do not skip)** when neither is set. The role must have the `CREATEDB` privilege (or be a superuser): every test creates an isolated `messenger_test_<uuid>` database and drops it with `DROP DATABASE ... WITH (FORCE)` when it finishes — also when an assertion fails. If a test process is killed outright (`SIGKILL`), leftover databases can be removed with:
+  `integration_tests` and `cli_tests` **require** `TEST_DATABASE_URL` or `DATABASE_URL` and **fail (they do not skip)** when neither is set. The role must have the `CREATEDB` privilege (or be a superuser): every test creates an isolated `messenger_test_<uuid>` database and drops it with `DROP DATABASE ... WITH (FORCE)` when it finishes — also when an assertion fails. If a test process is killed outright (`SIGKILL`), leftover databases can be removed with:
   ```bash
   psql "$DATABASE_URL" -Atc "select datname from pg_database where datname like 'messenger_test_%'"
   ```
