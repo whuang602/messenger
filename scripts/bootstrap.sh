@@ -159,10 +159,39 @@ run_sudo() {
   fi
 }
 
+run_as_postgres() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if have runuser; then
+      runuser -u postgres -- "$@"
+    else
+      local cmd="" arg
+      for arg in "$@"; do
+        cmd+=" $(printf '%q' "$arg")"
+      done
+      su -s /bin/sh postgres -c "${cmd# }"
+    fi
+  elif have sudo; then
+    sudo -u postgres "$@"
+  else
+    die "Root privileges required to run as postgres: $*"
+  fi
+}
+
+prepend_brew_keg_bin() {
+  local formula="$1"
+  [[ "$OS" == "Darwin" ]] && have brew || return 0
+  local prefix bin_dir
+  prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+  bin_dir="${prefix}/bin"
+  if [[ -n "$prefix" && -d "$bin_dir" && ":$PATH:" != *":${bin_dir}:"* ]]; then
+    export PATH="${bin_dir}:${PATH}"
+  fi
+}
+
 APT_UPDATED=0
 install_sys_packages() {
+  [[ $# -gt 0 ]] || return 0
   local pkgs=("$@")
-  [[ ${#pkgs[@]} -gt 0 ]] || return 0
   case "$PKG_MGR" in
     apt)
       if [[ "$APT_UPDATED" -eq 0 ]]; then
@@ -170,7 +199,7 @@ install_sys_packages() {
         APT_UPDATED=1
       fi
       if [[ "$YES_MODE" -eq 1 ]]; then
-        run_sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"
+        run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"
       else
         run_sudo apt-get install -y "${pkgs[@]}"
       fi
@@ -240,6 +269,7 @@ ensure_base_tools() {
     if ! xcode-select -p >/dev/null 2>&1; then
       if [[ "$CHECK_ONLY" -eq 1 ]]; then
         warn "Xcode Command Line Tools: missing (run: xcode-select --install)"
+        return 1
       else
         die "Xcode Command Line Tools are required. Run 'xcode-select --install' and re-run this script."
       fi
@@ -333,6 +363,8 @@ ensure_node() {
     return 0
   fi
 
+  prepend_brew_keg_bin "node@22"
+
   if node_version_ok; then
     ok "Node.js ready: $(node -v) (npm $(npm -v))"
     return 0
@@ -363,11 +395,7 @@ ensure_node() {
       ;;
     brew)
       install_sys_packages node@22
-      local brew_node_bin
-      brew_node_bin="$(brew --prefix node@22)/bin"
-      if [[ -d "$brew_node_bin" ]]; then
-        export PATH="${brew_node_bin}:${PATH}"
-      fi
+      prepend_brew_keg_bin "node@22"
       ;;
     *)
       die "Please install Node.js >= ${MIN_NODE_MAJOR} manually (https://nodejs.org) or re-run with --no-web."
@@ -378,26 +406,18 @@ ensure_node() {
   ok "Node.js ready: $(node -v) (npm $(npm -v))"
 }
 
-wait_for_postgres() {
+wait_for_docker_postgres() {
+  local compose="$1"
   local tries=30
-  info "Waiting for PostgreSQL at ${PG_HOST}:${PG_PORT}..."
+  info "Waiting for Docker PostgreSQL at ${PG_HOST}:${PG_PORT}..."
   for _ in $(seq 1 "$tries"); do
-    if have pg_isready && pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
+    if (cd "$REPO_ROOT" && $compose exec -T postgres pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1); then
       ok "PostgreSQL accepting connections at ${PG_HOST}:${PG_PORT}/${PG_DB}"
       return 0
     fi
-    if have bash && (exec 3<>"/dev/tcp/${PG_HOST}/${PG_PORT}") 2>/dev/null; then
-      exec 3>&-
-      # Give Docker postgres a brief beat if pg_isready isn't installed locally.
-      if ! have pg_isready; then
-        sleep 1
-        ok "PostgreSQL port ${PG_HOST}:${PG_PORT} is reachable"
-        return 0
-      fi
-    fi
     sleep 1
   done
-  die "PostgreSQL did not become ready at ${PG_HOST}:${PG_PORT} within ${tries}s"
+  die "Docker PostgreSQL did not become ready within ${tries}s"
 }
 
 provision_postgres_docker() {
@@ -405,31 +425,70 @@ provision_postgres_docker() {
   local compose
   compose="$(docker_compose_cmd)"
   info "Starting PostgreSQL 16 via '${compose} up -d postgres'..."
-  (cd "$REPO_ROOT" && $compose up -d postgres)
-  wait_for_postgres
+  if ! (cd "$REPO_ROOT" && $compose up -d --wait postgres 2>/dev/null); then
+    (cd "$REPO_ROOT" && $compose up -d postgres)
+  fi
+  wait_for_docker_postgres "$compose"
+}
+
+configure_fedora_pg_hba() {
+  local hba="/var/lib/pgsql/data/pg_hba.conf"
+  run_sudo test -f "$hba" || return 1
+  if run_sudo grep -Eq '^(host[[:space:]]+all[[:space:]]+all[[:space:]]+(127\.0\.0\.1/32|::1/128)[[:space:]]+)ident([[:space:]]|$)' "$hba"; then
+    info "Updating Fedora pg_hba.conf localhost auth from ident to scram-sha-256..."
+    run_sudo sed -i -E \
+      's/^(host[[:space:]]+all[[:space:]]+all[[:space:]]+(127\.0\.0\.1\/32|::1\/128)[[:space:]]+)ident([[:space:]]|$)/\1scram-sha-256\3/' \
+      "$hba"
+    return 0
+  fi
+  return 1
 }
 
 provision_postgres_native() {
+  prepend_brew_keg_bin "postgresql@16"
+
   if ! have psql || ! have pg_isready; then
     info "Installing native PostgreSQL server & client..."
     case "$PKG_MGR" in
       apt)    install_sys_packages postgresql postgresql-client ;;
       dnf)    install_sys_packages postgresql-server postgresql ;;
       pacman) install_sys_packages postgresql ;;
-      brew)   install_sys_packages postgresql@16 ;;
+      brew)
+        install_sys_packages postgresql@16
+        prepend_brew_keg_bin "postgresql@16"
+        ;;
       *)      die "Cannot auto-install native PostgreSQL on this OS; install it manually or use --pg=docker." ;;
     esac
   fi
 
-  # Ensure service is running.
+  # Initialize data directory and ensure service is running.
+  local hba_changed=0
   if [[ "$OS" == "Linux" ]]; then
-    if [[ "$PKG_MGR" == "dnf" ]] && [[ ! -f /var/lib/pgsql/data/PG_VERSION ]]; then
-      run_sudo postgresql-setup --initdb
+    if [[ "$PKG_MGR" == "dnf" ]]; then
+      if [[ ! -f /var/lib/pgsql/data/PG_VERSION ]]; then
+        run_sudo postgresql-setup --initdb
+      fi
+      if configure_fedora_pg_hba; then
+        hba_changed=1
+      fi
+    elif [[ "$PKG_MGR" == "pacman" ]] && [[ ! -f /var/lib/postgres/data/PG_VERSION ]]; then
+      info "Initializing PostgreSQL data directory for Arch Linux..."
+      run_sudo mkdir -p /var/lib/postgres/data
+      run_sudo chown postgres:postgres /var/lib/postgres/data
+      run_as_postgres initdb -D /var/lib/postgres/data --locale=C.UTF-8 --encoding=UTF8 \
+        || run_as_postgres initdb -D /var/lib/postgres/data --locale=C --encoding=UTF8
     fi
+
     if have systemctl && systemctl list-unit-files postgresql.service >/dev/null 2>&1; then
       run_sudo systemctl enable --now postgresql >/dev/null 2>&1 || run_sudo service postgresql start
+      if [[ "$hba_changed" -eq 1 ]]; then
+        run_sudo systemctl reload postgresql >/dev/null 2>&1 || true
+      fi
     elif have service; then
       run_sudo service postgresql start
+      if [[ "$hba_changed" -eq 1 ]]; then
+        run_sudo service postgresql reload >/dev/null 2>&1 || true
+      fi
     fi
   elif [[ "$OS" == "Darwin" ]] && have brew; then
     brew services start postgresql@16 >/dev/null 2>&1 || true
@@ -456,7 +515,7 @@ provision_postgres_native() {
   info "Ensuring PostgreSQL role '${PG_USER}' and database '${PG_DB}' exist..."
   local psql_admin=()
   if [[ "$OS" == "Linux" ]] && id postgres >/dev/null 2>&1; then
-    psql_admin=(run_sudo -u postgres psql -v ON_ERROR_STOP=1)
+    psql_admin=(run_as_postgres psql -v ON_ERROR_STOP=1)
   else
     psql_admin=(psql -h "$PG_HOST" -p "$PG_PORT" -d postgres -v ON_ERROR_STOP=1)
   fi
@@ -488,6 +547,8 @@ ensure_postgres() {
     info "Skipping PostgreSQL provisioning (--pg=skip)"
     return 0
   fi
+
+  prepend_brew_keg_bin "postgresql@16"
 
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     if have pg_isready && pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
@@ -550,7 +611,7 @@ build_rust_binaries() {
   info "Building Rust binaries (messenger-server, messenger) [${target_sub}]..."
   (
     cd "$REPO_ROOT"
-    cargo build --bins "${profile_flag[@]}"
+    cargo build --bins ${profile_flag[@]+"${profile_flag[@]}"}
   )
   ok "Built ${REPO_ROOT}/target/${target_sub}/messenger-server and messenger"
 
@@ -587,13 +648,12 @@ main() {
   detect_os
   info "Detected platform: ${OS} (package manager: ${PKG_MGR})"
 
-  local check_failed=0
-  ensure_base_tools || check_failed=1
-  ensure_rust       || check_failed=1
-  ensure_node       || check_failed=1
-  ensure_postgres   || check_failed=1
-
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    local check_failed=0
+    ensure_base_tools || check_failed=1
+    ensure_rust       || check_failed=1
+    ensure_node       || check_failed=1
+    ensure_postgres   || check_failed=1
     if [[ "$check_failed" -ne 0 ]]; then
       warn "One or more prerequisites are missing. Run './scripts/bootstrap.sh' to install them."
       exit 1
@@ -601,6 +661,12 @@ main() {
     ok "All prerequisites satisfied."
     exit 0
   fi
+
+  # Call directly (never on the left-hand side of `||`) so `set -e` stays active inside each step.
+  ensure_base_tools
+  ensure_rust
+  ensure_node
+  ensure_postgres
 
   build_web_frontend
   build_rust_binaries
