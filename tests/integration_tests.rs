@@ -3167,6 +3167,7 @@ async fn native_tls_serves_https_hsts_and_wss_with_end_to_end_messaging() {
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
 
     let server_params = rcgen::CertificateParams::new(vec![
         "localhost".to_string(),
@@ -3175,7 +3176,7 @@ async fn native_tls_serves_https_hsts_and_wss_with_end_to_end_messaging() {
     .unwrap();
     let server_key = rcgen::KeyPair::generate().unwrap();
     let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
+        .signed_by(&server_key, &ca_issuer)
         .unwrap();
 
     let ca_path = cert_dir.path().join("ca.pem");

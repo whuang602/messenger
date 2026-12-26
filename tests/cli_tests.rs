@@ -830,6 +830,7 @@ async fn cli_end_to_end_tls_ca_cert_password_sources_and_encrypted_storage() {
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
 
     let server_params = rcgen::CertificateParams::new(vec![
         "localhost".to_string(),
@@ -838,7 +839,7 @@ async fn cli_end_to_end_tls_ca_cert_password_sources_and_encrypted_storage() {
     .unwrap();
     let server_key = rcgen::KeyPair::generate().unwrap();
     let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
+        .signed_by(&server_key, &ca_issuer)
         .unwrap();
 
     let ca_path = cert_dir.path().join("ca.pem");

@@ -2,10 +2,10 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
-use argon2::password_hash::rand_core::{OsRng, RngCore};
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use aes_gcm::aead::{Aead, Generate, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
@@ -71,14 +71,13 @@ fn argon2_instance() -> Argon2<'static> {
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
 }
 
-/// Hashes a password with Argon2id and a fresh 128-bit cryptographic salt.
+/// Hashes a password with Argon2id and a fresh 128-bit cryptographic salt from OS CSPRNG.
 ///
 /// Call this inside `tokio::task::spawn_blocking` from async handlers.
 pub fn hash_password(password: &str) -> Result<String, String> {
     validate_password(password)?;
-    let salt = SaltString::generate(&mut OsRng);
     argon2_instance()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| format!("password hashing failed: {e}"))
 }
@@ -134,11 +133,10 @@ pub fn dummy_verify_password(password: &str) {
     let _ = verify_password(password, dummy_hash());
 }
 
-/// Generates a 256-bit cryptographically random URL-safe bearer session token.
+/// Generates a 256-bit cryptographically random URL-safe bearer session token from OS CSPRNG.
 pub fn generate_session_token() -> String {
-    let mut raw = [0u8; 32];
-    OsRng.fill_bytes(&mut raw);
-    BASE64_URL.encode(raw)
+    let raw: Zeroizing<[u8; 32]> = Zeroizing::new(Key::<Aes256Gcm>::generate().into());
+    BASE64_URL.encode(&raw[..])
 }
 
 /// Hashes a raw bearer session token with SHA-256 for storage at rest in PostgreSQL
@@ -209,13 +207,13 @@ impl DataCipher {
         conversation_id: Uuid,
         plaintext: &str,
     ) -> Result<String, String> {
-        let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::try_generate()
+            .map_err(|_| "OS cryptographic RNG unavailable for message nonce".to_string())?;
         let aad = format!("msg:v1:{message_id}:{conversation_id}");
         let ciphertext = self
             .cipher
             .encrypt(
-                Nonce::from_slice(&nonce_bytes),
+                &nonce,
                 Payload {
                     msg: plaintext.as_bytes(),
                     aad: aad.as_bytes(),
@@ -223,7 +221,7 @@ impl DataCipher {
             )
             .map_err(|_| "AES-256-GCM encryption failed for message body".to_string())?;
         let mut combined = Vec::with_capacity(AES_GCM_NONCE_LEN + ciphertext.len());
-        combined.extend_from_slice(&nonce_bytes);
+        combined.extend_from_slice(&nonce);
         combined.extend_from_slice(&ciphertext);
         Ok(format!(
             "{ENCRYPTED_BODY_PREFIX}{}",
@@ -251,11 +249,13 @@ impl DataCipher {
             return Err("corrupted encrypted message body (truncated)".into());
         }
         let (nonce_bytes, ciphertext) = combined.split_at(AES_GCM_NONCE_LEN);
+        let nonce = Nonce::try_from(nonce_bytes)
+            .map_err(|_| "corrupted encrypted message body (invalid nonce)".to_string())?;
         let aad = format!("msg:v1:{message_id}:{conversation_id}");
         let plaintext = self
             .cipher
             .decrypt(
-                Nonce::from_slice(nonce_bytes),
+                &nonce,
                 Payload {
                     msg: ciphertext,
                     aad: aad.as_bytes(),
@@ -276,23 +276,24 @@ impl DataCipher {
         conversation_id: Uuid,
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::try_generate()
+            .map_err(|_| "OS cryptographic RNG unavailable for attachment nonce".to_string())?;
         let aad = format!("att:v1:{attachment_id}:{conversation_id}");
         let ciphertext = self
             .cipher
             .encrypt(
-                Nonce::from_slice(&nonce_bytes),
+                &nonce,
                 Payload {
                     msg: raw,
                     aad: aad.as_bytes(),
                 },
             )
             .map_err(|_| "AES-256-GCM encryption failed for attachment".to_string())?;
-        let mut out =
-            Vec::with_capacity(ENCRYPTED_ATTACHMENT_MAGIC.len() + AES_GCM_NONCE_LEN + ciphertext.len());
+        let mut out = Vec::with_capacity(
+            ENCRYPTED_ATTACHMENT_MAGIC.len() + AES_GCM_NONCE_LEN + ciphertext.len(),
+        );
         out.extend_from_slice(ENCRYPTED_ATTACHMENT_MAGIC);
-        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&nonce);
         out.extend_from_slice(&ciphertext);
         Ok(out)
     }
@@ -311,10 +312,12 @@ impl DataCipher {
             return Err("corrupted encrypted attachment payload (truncated)".into());
         }
         let (nonce_bytes, ciphertext) = rest.split_at(AES_GCM_NONCE_LEN);
+        let nonce = Nonce::try_from(nonce_bytes)
+            .map_err(|_| "corrupted encrypted attachment payload (invalid nonce)".to_string())?;
         let aad = format!("att:v1:{attachment_id}:{conversation_id}");
         self.cipher
             .decrypt(
-                Nonce::from_slice(nonce_bytes),
+                &nonce,
                 Payload {
                     msg: ciphertext,
                     aad: aad.as_bytes(),
