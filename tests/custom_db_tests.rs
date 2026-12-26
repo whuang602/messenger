@@ -1288,5 +1288,388 @@ async fn custom_db_attachment_max_seq_sentinel_zero_and_linking() {
     store.shutdown().await;
 }
 
+// ---------------------------------------------------------------------------
+// db-engine v0.2 (Format v2) features: v1 rejection, O_NOFOLLOW, compaction,
+// torn-tail crash recovery, pointer-based latest msg, concurrent reads/writes
+// ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn rejects_legacy_format_v1_file_with_actionable_error() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy_v1.db");
+    std::fs::write(&db_path, b"DBKV\x01\x00\x00\x00").expect("write legacy v1 header");
 
+    let err = CustomDbStore::open(&db_path).expect_err("legacy Format v1 file must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Format v1") && msg.contains("Format v2") && msg.contains("PostgreSQL"),
+        "expected actionable v1-incompatibility message, got: {msg}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_symlink_database_path() {
+    let dir = tempdir().expect("tempdir");
+    let real_path = dir.path().join("real.db");
+    let link_path = dir.path().join("link.db");
+    std::fs::write(&real_path, b"").expect("create target file");
+    std::os::unix::fs::symlink(&real_path, &link_path).expect("create symlink");
+
+    let err = CustomDbStore::open(&link_path).expect_err("symlink database path must be refused");
+    assert!(
+        matches!(err, StorageError::CustomDb(_)),
+        "expected CustomDb error for symlink path, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn pointer_based_latest_message_and_no_legacy_global_indexes() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("v2_layout.db");
+    let store = CustomDbStore::open(&db_path).expect("open custom db");
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    store.put_user(alice.clone()).await.unwrap();
+    store.put_user(bob.clone()).await.unwrap();
+
+    let session = Session {
+        token: Uuid::new_v4().to_string(),
+        user_id: alice.id,
+        created_at: utc_now_micros(),
+        expires_at: None,
+    };
+    store.put_session(session).await.unwrap();
+
+    let conv = make_conversation(alice.id, bob.id);
+    store.put_conversation(conv.clone()).await.unwrap();
+
+    let msg = make_message(&conv, alice.id, bob.id, 1);
+    store.put_message(msg.clone()).await.unwrap();
+
+    // Legacy global JSON indexes must no longer be written in Format v2.
+    for legacy_key in [
+        "users:index",
+        "sessions:index",
+        "convs:index",
+        "attachments:index",
+    ] {
+        assert_eq!(
+            store.debug_get_raw_key(legacy_key.into()).await.unwrap(),
+            None,
+            "legacy global index '{legacy_key}' should not exist"
+        );
+    }
+
+    // `conv_latest_msg:{conv_id}` must store only the 36-byte message UUID pointer.
+    let latest_raw = store
+        .debug_get_raw_key(format!("conv_latest_msg:{}", conv.id))
+        .await
+        .unwrap()
+        .expect("conv_latest_msg key must exist");
+    assert_eq!(latest_raw.len(), 36);
+    assert_eq!(latest_raw, msg.id.to_string().as_bytes());
+
+    // Marking the message delivered updates `msg:{id}` and is automatically reflected
+    // in conversation summaries via the pointer lookup.
+    let delivered_at = utc_now_micros();
+    store
+        .mark_message_delivered(msg.id, delivered_at)
+        .await
+        .unwrap();
+    let summaries = store.list_user_conversation_summaries(bob.id).await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(
+        summaries[0].last_message.as_ref().and_then(|m| m.delivered_at),
+        Some(delivered_at)
+    );
+
+    store.shutdown().await;
+}
+
+#[tokio::test]
+async fn online_compact_reclaims_dead_bytes_and_preserves_all_live_data() {
+    use messenger_server::models::{Attachment, AttachmentMeta, ReadCursor, sha256_hex};
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("compact.db");
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    let conv = make_conversation(alice.id, bob.id);
+    let kept_session = Session {
+        token: "kept-session-token".into(),
+        user_id: alice.id,
+        created_at: utc_now_micros(),
+        expires_at: None,
+    };
+    let png = b"\x89PNG\r\n\x1a\ncompact-attachment-payload".to_vec();
+    let att = Attachment {
+        meta: AttachmentMeta {
+            id: Uuid::new_v4(),
+            conversation_id: conv.id,
+            uploader_id: alice.id,
+            content_type: "image/png".into(),
+            filename: "compact.png".into(),
+            byte_size: png.len() as i64,
+            sha256: sha256_hex(&png),
+            created_at: utc_now_micros(),
+        },
+        data: png.clone(),
+    };
+    let msg1 = make_message(&conv, alice.id, bob.id, 1);
+    let msg2 = make_message(&conv, bob.id, alice.id, 2);
+
+    {
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+        store.put_user(alice.clone()).await.unwrap();
+        store.put_user(bob.clone()).await.unwrap();
+        store.put_session(kept_session.clone()).await.unwrap();
+        store.put_conversation(conv.clone()).await.unwrap();
+        store.put_attachment(att.clone()).await.unwrap();
+        store.put_message(msg1.clone()).await.unwrap();
+        store.put_message(msg2.clone()).await.unwrap();
+
+        // Accumulate obsolete records & tombstones via repeated updates and deletes.
+        for i in 0..40 {
+            let tmp_tok = format!("ephemeral-session-{i:03}-{}", "x".repeat(64));
+            store
+                .put_session(Session {
+                    token: tmp_tok.clone(),
+                    user_id: bob.id,
+                    created_at: utc_now_micros(),
+                    expires_at: None,
+                })
+                .await
+                .unwrap();
+            store.delete_session(tmp_tok).await.unwrap();
+        }
+        store
+            .put_read_cursor(ReadCursor {
+                conversation_id: conv.id,
+                user_id: alice.id,
+                last_read_seq: 1,
+            })
+            .await
+            .unwrap();
+        store
+            .put_read_cursor(ReadCursor {
+                conversation_id: conv.id,
+                user_id: alice.id,
+                last_read_seq: 2,
+            })
+            .await
+            .unwrap();
+
+        let before = store.stats().expect("stats before compact");
+        assert!(before.dead_bytes > 0, "expected dead bytes before compaction");
+        assert_eq!(store.compactions(), 0);
+
+        let report = store.compact().await.expect("online compact");
+        assert!(
+            report.bytes_after < report.bytes_before,
+            "compaction must shrink file: before={}, after={}",
+            report.bytes_before,
+            report.bytes_after
+        );
+        assert_eq!(store.compactions(), 1);
+
+        let after = store.stats().expect("stats after compact");
+        assert_eq!(after.live_keys, report.live_keys);
+        assert_eq!(after.file_bytes, report.bytes_after);
+        assert!(
+            after.dead_bytes < before.dead_bytes,
+            "dead bytes must drop after compaction: before={}, after={}",
+            before.dead_bytes,
+            after.dead_bytes
+        );
+
+        // Verify 100% of live data is intact immediately after compaction.
+        assert_eq!(store.list_users().await.unwrap().len(), 2);
+        assert_eq!(store.list_sessions().await.unwrap(), vec![kept_session.clone()]);
+        assert_eq!(store.list_messages(conv.id, 0, 10).await.unwrap(), vec![msg1.clone(), msg2.clone()]);
+        assert_eq!(store.get_attachment(att.meta.id).await.unwrap(), Some(att.clone()));
+        assert_eq!(
+            store.get_read_cursor(conv.id, alice.id).await.unwrap().unwrap().last_read_seq,
+            2
+        );
+
+        store.shutdown().await;
+    }
+
+    // Reopen from disk and confirm compacted file loads cleanly with all live data intact.
+    let reopened = CustomDbStore::open(&db_path).expect("reopen compacted db");
+    assert_eq!(reopened.list_users().await.unwrap().len(), 2);
+    assert_eq!(reopened.list_sessions().await.unwrap(), vec![kept_session]);
+    assert_eq!(reopened.list_messages(conv.id, 0, 10).await.unwrap(), vec![msg1, msg2]);
+    assert_eq!(reopened.get_attachment(att.meta.id).await.unwrap(), Some(att));
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn torn_tail_crash_recovery_preserves_committed_records() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("torn_tail.db");
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    let conv = make_conversation(alice.id, bob.id);
+    let msg1 = make_message(&conv, alice.id, bob.id, 1);
+    let msg2 = make_message(&conv, bob.id, alice.id, 2);
+
+    let len_after_msg1 = {
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+        store.put_user(alice.clone()).await.unwrap();
+        store.put_user(bob.clone()).await.unwrap();
+        store.put_conversation(conv.clone()).await.unwrap();
+        store.put_message(msg1.clone()).await.unwrap();
+        store.shutdown().await;
+        std::fs::metadata(&db_path).expect("stat after msg1").len()
+    };
+
+    // Commit msg2 cleanly, then truncate the file halfway through msg2's frame
+    // to simulate power loss mid-write of an atomic WriteBatch.
+    let torn_len = {
+        let store = CustomDbStore::open(&db_path).expect("reopen to write msg2");
+        store.put_message(msg2.clone()).await.unwrap();
+        store.shutdown().await;
+        let len_after_msg2 = std::fs::metadata(&db_path).expect("stat after msg2").len();
+        assert!(len_after_msg2 > len_after_msg1 + 16);
+        let partial_bytes = (len_after_msg2 - len_after_msg1) / 2;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&db_path)
+            .expect("open for truncate");
+        f.set_len(len_after_msg1 + partial_bytes)
+            .expect("truncate mid-frame");
+        f.sync_data().expect("sync truncated file");
+        partial_bytes
+    };
+
+    let recovered = CustomDbStore::open(&db_path).expect("open with torn-tail recovery");
+    let stats = recovered.stats().expect("stats after recovery");
+    assert_eq!(
+        stats.recovered_bytes, torn_len,
+        "recovered_bytes must match truncated torn tail length"
+    );
+
+    // All previously committed records remain intact and the torn msg2 batch is completely rolled back.
+    assert_eq!(recovered.get_user_by_id(alice.id).await.unwrap(), Some(alice.clone()));
+    assert_eq!(recovered.get_user_by_id(bob.id).await.unwrap(), Some(bob.clone()));
+    assert_eq!(recovered.get_message(msg2.id).await.unwrap(), None);
+    assert_eq!(recovered.list_messages(conv.id, 0, 10).await.unwrap(), vec![msg1.clone()]);
+
+    // Subsequent writes succeed and persist cleanly across reopen.
+    recovered.put_message(msg2.clone()).await.unwrap();
+    recovered.shutdown().await;
+
+    let reopened = CustomDbStore::open(&db_path).expect("reopen after recovery + write");
+    assert_eq!(reopened.stats().unwrap().recovered_bytes, 0);
+    assert_eq!(
+        reopened.list_messages(conv.id, 0, 10).await.unwrap(),
+        vec![msg1, msg2]
+    );
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_parallel_reads_alongside_concurrent_writes() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("concurrent_rw.db");
+    let store = CustomDbStore::open(&db_path).expect("open custom db");
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    store.put_user(alice.clone()).await.unwrap();
+    store.put_user(bob.clone()).await.unwrap();
+    let conv = make_conversation(alice.id, bob.id);
+    store.put_conversation(conv.clone()).await.unwrap();
+    store
+        .put_message(make_message(&conv, alice.id, bob.id, 1))
+        .await
+        .unwrap();
+
+    let mut handles = Vec::new();
+
+    // 8 parallel reader tasks exercising concurrent `Arc<Engine>` pread lookups & prefix scans.
+    for _ in 0..8 {
+        let s = store.clone();
+        let aid = alice.id;
+        let bid = bob.id;
+        let cid = conv.id;
+        handles.push(tokio::spawn(async move {
+            for _ in 0..40 {
+                assert_eq!(s.get_user_by_id(aid).await.unwrap().unwrap().id, aid);
+                assert!(s.list_users().await.unwrap().len() >= 2);
+                assert!(s.get_conversation(cid).await.unwrap().is_some());
+                assert!(!s.list_messages(cid, 0, 100).await.unwrap().is_empty());
+                assert!(!s.list_user_conversation_summaries(bid).await.unwrap().is_empty());
+                assert!(s.stats().unwrap().live_keys > 0);
+            }
+        }));
+    }
+
+    // 4 parallel writer tasks + an online compaction running alongside readers.
+    for w in 0..4usize {
+        let s = store.clone();
+        let c = conv.clone();
+        let aid = alice.id;
+        let bid = bob.id;
+        handles.push(tokio::spawn(async move {
+            for j in 0..10usize {
+                let seq = (w * 10 + j + 2) as i64;
+                s.put_message(make_message(&c, aid, bid, seq))
+                    .await
+                    .unwrap();
+                let tok = format!("concurrent-session-{w}-{j}");
+                s.put_session(Session {
+                    token: tok.clone(),
+                    user_id: aid,
+                    created_at: utc_now_micros(),
+                    expires_at: None,
+                })
+                .await
+                .unwrap();
+                if j % 2 == 0 {
+                    s.delete_session(tok).await.unwrap();
+                }
+            }
+            if w == 0 {
+                s.compact().await.unwrap();
+            }
+        }));
+    }
+
+    for h in handles {
+        h.await.expect("concurrent task must complete with 0 errors");
+    }
+
+    let all_msgs = store.list_messages(conv.id, 0, 100).await.unwrap();
+    assert_eq!(all_msgs.len(), 41);
+    assert_eq!(store.list_sessions().await.unwrap().len(), 20);
+    assert!(store.compactions() >= 1);
+
+    store.shutdown().await;
+}
+
+#[tokio::test]
+async fn put_conversation_sorts_and_deduplicates_members() {
+    let dir = tempdir().expect("tempdir");
+    let store = CustomDbStore::open(dir.path().join("dedup.db")).expect("open");
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    store.put_user(alice.clone()).await.unwrap();
+    store.put_user(bob.clone()).await.unwrap();
+
+    let mut conv = make_conversation(alice.id, bob.id);
+    conv.members = vec![bob.id, alice.id, bob.id, alice.id];
+    store.put_conversation(conv.clone()).await.unwrap();
+
+    let stored = store.get_conversation(conv.id).await.unwrap().unwrap();
+    let mut expected = vec![alice.id, bob.id];
+    expected.sort();
+    assert_eq!(stored.members, expected);
+    store.shutdown().await;
+}

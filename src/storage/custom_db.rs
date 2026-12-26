@@ -1,14 +1,16 @@
-use std::fs::{File, OpenOptions};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use time::OffsetDateTime;
-use db_engine::Engine;
+use db_engine::{
+    CompactionReport, Engine, Error as EngineError, OpenOptions, Stats, WriteBatch,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::{mpsc, oneshot};
+use time::OffsetDateTime;
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::models::{
@@ -17,14 +19,10 @@ use crate::models::{
 };
 use crate::storage::{StorageError, StorageResult};
 
-const USERS_INDEX_KEY: &str = "users:index";
-const SESSIONS_INDEX_KEY: &str = "sessions:index";
-const CONVS_INDEX_KEY: &str = "convs:index";
-const ATTACHMENTS_INDEX_KEY: &str = "attachments:index";
 const BACKFILL_STATE_KEY: &str = "meta:backfill_state";
 const AUTH_V4_MIGRATED_KEY: &str = "meta:auth_v4_migrated";
 
-/// Maximum number of pending operations queued for the `db-engine` worker thread.
+/// Maximum number of pending write operations queued for the `db-engine` worker thread.
 ///
 /// Bounds memory and provides backpressure: once the queue is full, callers wait
 /// (asynchronously, without occupying a Tokio worker or blocking-pool thread) for
@@ -35,57 +33,160 @@ pub const WORKER_QUEUE_CAPACITY: usize = 1024;
 /// to drain its queue and release the file lock.
 const DROP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-type Job = Box<dyn FnOnce(&mut Engine) + Send + 'static>;
+/// Minimum reclaimable dead bytes before automatic online compaction can trigger (2 MiB).
+const AUTO_COMPACT_MIN_DEAD_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Result of a job executed on the worker thread, plus the time the job itself
-/// took on the worker (excluding queueing delay).
+/// Absolute dead-byte ceiling that triggers automatic online compaction regardless
+/// of dead-to-file ratio (16 MiB).
+const AUTO_COMPACT_MAX_DEAD_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Base exponential backoff after a failed automatic online compaction (30 seconds).
+const AUTO_COMPACT_ERROR_BACKOFF_BASE: Duration = Duration::from_secs(30);
+
+/// Maximum exponential backoff after repeated automatic online compaction failures (10 minutes).
+const AUTO_COMPACT_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// Cooldown after a successful automatic online compaction that did not bring dead
+/// bytes below the auto-compaction threshold (60 seconds).
+const AUTO_COMPACT_NON_SHRINK_COOLDOWN: Duration = Duration::from_secs(60);
+
+type Job = Box<dyn FnOnce(&Engine) + Send + 'static>;
+
+/// Result of an operation executed against `db-engine`, plus the time the operation
+/// itself took (excluding queueing delay).
 type Timed<R> = (StorageResult<R>, Duration);
 
+/// Tracks in-flight `spawn_blocking` readers holding a cloned `Arc<Engine>` so
+/// `shutdown()` and `Drop` can wait until every reader has dropped its clone and
+/// the OS file lock is guaranteed released.
+struct ActiveReaders {
+    count: Mutex<usize>,
+    zero: Condvar,
+}
+
+impl ActiveReaders {
+    fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            zero: Condvar::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> ActiveReaderGuard {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        ActiveReaderGuard {
+            readers: Arc::clone(self),
+        }
+    }
+
+    fn wait_zero(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                tracing::warn!(
+                    active_readers = *count,
+                    "timed out waiting for in-flight db-engine readers to finish during shutdown"
+                );
+                break;
+            };
+            let (guard, wait_res) = self
+                .zero
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+            if wait_res.timed_out() && *count > 0 {
+                tracing::warn!(
+                    active_readers = *count,
+                    "timed out waiting for in-flight db-engine readers to finish during shutdown"
+                );
+                break;
+            }
+        }
+    }
+}
+
+struct ActiveReaderGuard {
+    readers: Arc<ActiveReaders>,
+}
+
+impl Drop for ActiveReaderGuard {
+    fn drop(&mut self) {
+        let mut count = self.readers.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.readers.zero.notify_all();
+        }
+    }
+}
+
 enum Command {
-    /// Run a closure against the engine. The closure sends its own reply.
+    /// Run a write closure against the engine. The closure sends its own reply.
     Job(Job),
+    /// Run an online compaction on the write worker and return its report.
+    Compact(oneshot::Sender<StorageResult<CompactionReport>>),
     /// Reply once every previously enqueued command has been processed.
     Barrier(oneshot::Sender<()>),
     /// Process everything enqueued before this command, release the engine and
-    /// the file lock, reply, and exit the worker thread.
+    /// OS file lock, reply, and exit the worker thread.
     Shutdown(oneshot::Sender<()>),
 }
 
 struct Inner {
-    /// Bounded FIFO queue into the single `db-engine` worker thread.
+    /// Shared thread-safe `db-engine` handle for lock-free concurrent positional reads
+    /// (`pread` on Unix) and instant in-memory stats queries. Cleared to `None` when
+    /// the write worker exits so the OS file lock is released immediately on `shutdown()`
+    /// or `Drop` and post-shutdown calls fail cleanly.
+    engine: Arc<RwLock<Option<Arc<Engine>>>>,
+    /// Tracks active `spawn_blocking` readers holding an `Arc<Engine>` clone.
+    active_readers: Arc<ActiveReaders>,
+    /// Bounded FIFO queue into the single `db-engine` write worker thread.
     tx: mpsc::Sender<Command>,
-    /// Signalled by the worker thread after it has released the engine + lock.
-    exited_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    /// Signalled by the worker thread after it has dropped its `Arc<Engine>`,
+    /// cleared `engine`, and waited for active readers to drain.
+    exited_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+    /// Async notification that the worker has exited and released the OS file lock.
+    exited_watch: watch::Receiver<bool>,
+    /// Number of online compactions completed since this handle was opened.
+    compactions: Arc<AtomicU64>,
     path: PathBuf,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         // Close our sender so the worker drains the remaining queue and exits, then
-        // wait (bounded) for it to release the file lock. This guarantees that a
-        // subsequent `CustomDbStore::open` on the same path in this process (e.g.
-        // reopen-after-drop in tests) does not spuriously fail on the advisory lock.
+        // wait (bounded) for it to release the engine + OS file lock. This guarantees
+        // that a subsequent `CustomDbStore::open` on the same path in this process
+        // (e.g. reopen-after-drop in tests) does not spuriously fail on the lock.
+        let deadline = Instant::now() + DROP_DRAIN_TIMEOUT;
         let (dummy_tx, _dummy_rx) = mpsc::channel(1);
         drop(std::mem::replace(&mut self.tx, dummy_tx));
         if let Ok(rx) = self.exited_rx.get_mut() {
             let _ = rx.recv_timeout(DROP_DRAIN_TIMEOUT);
         }
+        {
+            let mut guard = self.engine.write().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            self.active_readers.wait_zero(remaining);
+        }
     }
 }
 
-/// Mirrored storage adapter built directly on `whuang602/database` (`db-engine`).
+/// Mirrored storage adapter built directly on `whuang602/database` (`db-engine` v0.2, Format v2).
 ///
-/// `db-engine` is a single-writer, append-only key-value engine whose operations
-/// perform blocking `sync_data` disk I/O and full-file scans. To avoid starving
-/// Tokio's blocking pool and to guarantee FIFO ordering of mirrored operations,
-/// **all** engine access is funnelled through one dedicated OS thread that owns the
-/// `Engine` exclusively and receives commands over a bounded channel, replying via
-/// `oneshot` channels.
+/// `db-engine` v0.2 provides an in-memory `BTreeMap` index, atomic CRC-32 `WriteBatch`
+/// commits, online compaction, torn-tail crash recovery, built-in OS file locking,
+/// `0600` permissions, and `O_NOFOLLOW` symlink refusal:
 ///
-/// On open, the database file is created with owner-only permissions (`0600` on
-/// Unix) and an exclusive, non-blocking advisory lock is taken on it, so a second
-/// server process pointed at the same file fails fast instead of interleaving
-/// appends and corrupting the log.
+/// - **Writes** (`MirrorWrite`, `Compact`, `Barrier`, `Shutdown`) are serialized in exact
+///   FIFO order through one dedicated OS worker thread (`db-engine-worker`) over a bounded
+///   channel, automatically triggering online compaction when dead bytes cross thresholds.
+/// - **Reads** run concurrently directly against the shared `Arc<Engine>` via
+///   `tokio::task::spawn_blocking` (lock-free positional `pread` I/O on Unix), never
+///   queueing behind blocking `sync_data()` writes.
 #[derive(Clone)]
 pub struct CustomDbStore {
     inner: Arc<Inner>,
@@ -97,12 +198,13 @@ impl std::fmt::Debug for CustomDbStore {
             .field("path", &self.inner.path)
             .field("queue_capacity", &self.inner.tx.max_capacity())
             .field("queue_available", &self.inner.tx.capacity())
+            .field("compactions", &self.compactions())
             .finish()
     }
 }
 
-/// A mirrored write operation, applied atomically (with respect to other queued
-/// operations) on the `db-engine` worker thread.
+/// A mirrored write operation, applied atomically in a single `WriteBatch` (and
+/// serialized in FIFO order with other queued operations) on the `db-engine` worker thread.
 #[derive(Debug, Clone)]
 pub enum MirrorWrite {
     PutUser(User),
@@ -130,7 +232,7 @@ pub enum MirrorWrite {
 }
 
 impl MirrorWrite {
-    fn apply(self, engine: &mut Engine) -> StorageResult<()> {
+    fn apply(self, engine: &Engine) -> StorageResult<()> {
         match self {
             MirrorWrite::PutUser(user) => ops::put_user(engine, &user),
             MirrorWrite::PutUserCredentials(creds) => ops::put_user_credentials(engine, &creds),
@@ -231,6 +333,23 @@ fn worker_gone() -> StorageError {
     StorageError::CustomDb("db-engine worker is shut down".into())
 }
 
+fn map_open_error(path: &Path, err: EngineError) -> StorageError {
+    match err {
+        EngineError::UnsupportedVersion { version } => StorageError::CustomDb(format!(
+            "custom db file '{}' uses Format v{version}, which is incompatible with db-engine v0.2 (Format v2); remove or archive the legacy file and restart to auto-backfill it from PostgreSQL",
+            path.display()
+        )),
+        EngineError::Locked => StorageError::CustomDb(format!(
+            "custom db file '{}' is locked by another process (is another server instance running?)",
+            path.display()
+        )),
+        other => StorageError::CustomDb(format!(
+            "failed to open custom db file '{}': {other}",
+            path.display()
+        )),
+    }
+}
+
 impl CustomDbStore {
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
         let path = path.as_ref().to_path_buf();
@@ -241,34 +360,62 @@ impl CustomDbStore {
                 .map_err(|e| StorageError::CustomDb(format!("create_dir_all failed: {e}")))?;
         }
 
-        // Create (or open) the file ourselves first so it gets owner-only
-        // permissions, then hold an exclusive advisory lock on it for the whole
-        // lifetime of the worker thread.
-        let lock_file = open_restricted(&path)?;
-        lock_file.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => StorageError::CustomDb(format!(
-                "custom db file '{}' is locked by another process (is another server instance running?)",
-                path.display()
-            )),
-            std::fs::TryLockError::Error(err) => StorageError::CustomDb(format!(
-                "failed to lock custom db file '{}': {err}",
-                path.display()
-            )),
-        })?;
+        let mut opts = OpenOptions::new()
+            .lock(true)
+            .no_follow(true)
+            .recover_torn_tail(true);
+        #[cfg(unix)]
+        {
+            opts = opts.mode(0o600);
+        }
 
-        let engine = Engine::open(&path).map_err(|e| StorageError::CustomDb(e.to_string()))?;
+        let engine = Engine::open_with_options(&path, opts).map_err(|e| map_open_error(&path, e))?;
+
+        let initial_stats = engine.stats();
+        if initial_stats.recovered_bytes > 0 {
+            tracing::warn!(
+                path = %path.display(),
+                recovered_bytes = initial_stats.recovered_bytes,
+                live_keys = initial_stats.live_keys,
+                "recovered torn tail on custom db open"
+            );
+        }
+
+        let engine = Arc::new(engine);
+        let engine_slot = Arc::new(RwLock::new(Some(Arc::clone(&engine))));
+        let active_readers = Arc::new(ActiveReaders::new());
+        let compactions = Arc::new(AtomicU64::new(0));
 
         let (tx, rx) = mpsc::channel::<Command>(WORKER_QUEUE_CAPACITY);
         let (exited_tx, exited_rx) = std::sync::mpsc::channel::<()>();
+        let (exited_watch_tx, exited_watch) = watch::channel(false);
+
+        let worker_slot = Arc::clone(&engine_slot);
+        let worker_readers = Arc::clone(&active_readers);
+        let worker_compactions = Arc::clone(&compactions);
         std::thread::Builder::new()
             .name("db-engine-worker".into())
-            .spawn(move || worker_loop(engine, lock_file, rx, exited_tx))
+            .spawn(move || {
+                worker_loop(
+                    engine,
+                    worker_slot,
+                    worker_readers,
+                    worker_compactions,
+                    rx,
+                    exited_tx,
+                    exited_watch_tx,
+                )
+            })
             .map_err(|e| StorageError::CustomDb(format!("failed to spawn db-engine worker: {e}")))?;
 
         Ok(Self {
             inner: Arc::new(Inner {
+                engine: engine_slot,
+                active_readers,
                 tx,
-                exited_rx: std::sync::Mutex::new(exited_rx),
+                exited_rx: Mutex::new(exited_rx),
+                exited_watch,
+                compactions,
                 path,
             }),
         })
@@ -278,20 +425,99 @@ impl CustomDbStore {
         &self.inner.path
     }
 
-    pub fn file_size_bytes(&self) -> Option<u64> {
-        std::fs::metadata(&self.inner.path).ok().map(|m| m.len())
+    /// Returns an in-memory snapshot of `db-engine` storage and compaction metrics.
+    pub fn stats(&self) -> StorageResult<Stats> {
+        let guard = self.inner.engine.read().unwrap_or_else(|e| e.into_inner());
+        let engine = guard.as_ref().ok_or_else(worker_gone)?;
+        Ok(engine.stats())
     }
 
-    /// Number of operations currently queued for (or running on) the worker.
+    /// Returns the number of online compactions completed since this store was opened.
+    pub fn compactions(&self) -> u64 {
+        self.inner.compactions.load(Ordering::Relaxed)
+    }
+
+    /// Triggers an online compaction on the write worker thread, reclaiming dead
+    /// space without blocking concurrent readers on Unix.
+    pub async fn compact(&self) -> StorageResult<CompactionReport> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner
+            .tx
+            .send(Command::Compact(reply_tx))
+            .await
+            .map_err(|_| worker_gone())?;
+        reply_rx.await.map_err(|_| worker_gone())?
+    }
+
+    pub fn file_size_bytes(&self) -> Option<u64> {
+        self.stats()
+            .ok()
+            .map(|s| s.file_bytes)
+            .or_else(|| std::fs::metadata(&self.inner.path).ok().map(|m| m.len()))
+    }
+
+    /// Number of write operations currently queued for (or running on) the worker.
     pub fn queue_depth(&self) -> usize {
         self.inner.tx.max_capacity() - self.inner.tx.capacity()
     }
 
-    /// Runs `f` on the worker thread, returning its result and the time spent
-    /// executing it on the worker (excluding queueing delay).
-    pub(crate) async fn exec_timed<F, R>(&self, f: F) -> Timed<R>
+    fn engine(&self) -> StorageResult<Arc<Engine>> {
+        let guard = self.inner.engine.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(Arc::clone).ok_or_else(worker_gone)
+    }
+
+    /// Runs a read closure concurrently against the shared `Arc<Engine>` on
+    /// Tokio's blocking pool (lock-free positional `pread` on Unix), returning
+    /// its result and execution duration.
+    pub(crate) async fn read_timed<F, R>(&self, f: F) -> Timed<R>
     where
-        F: FnOnce(&mut Engine) -> StorageResult<R> + Send + 'static,
+        F: FnOnce(&Engine) -> StorageResult<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        // Acquire the active-reader guard BEFORE cloning `Arc<Engine>` so
+        // `worker_loop` shutdown (which clears `engine_slot` and then waits for
+        // `active_readers == 0`) cannot miss this reader.
+        let reader_guard = self.inner.active_readers.acquire();
+        let engine = match self.engine() {
+            Ok(e) => e,
+            Err(err) => return (Err(err), Duration::ZERO),
+        };
+        match tokio::task::spawn_blocking(move || {
+            // Locals drop in reverse declaration order (even on panic unwind),
+            // guaranteeing `engine` is dropped BEFORE `_reader_guard` decrements
+            // the active-reader count and wakes shutdown.
+            let _reader_guard = reader_guard;
+            let engine = engine;
+            let started = Instant::now();
+            let result = f(&engine);
+            drop(engine);
+            (result, started.elapsed())
+        })
+        .await
+        {
+            Ok(timed) => timed,
+            Err(err) => (
+                Err(StorageError::Join(format!(
+                    "db-engine read task failed: {err}"
+                ))),
+                Duration::ZERO,
+            ),
+        }
+    }
+
+    async fn read<F, R>(&self, f: F) -> StorageResult<R>
+    where
+        F: FnOnce(&Engine) -> StorageResult<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.read_timed(f).await.0
+    }
+
+    /// Runs a write closure on the serialized FIFO worker thread, returning its
+    /// result and the time spent executing it on the worker (excluding queueing delay).
+    async fn exec_write_timed<F, R>(&self, f: F) -> Timed<R>
+    where
+        F: FnOnce(&Engine) -> StorageResult<R> + Send + 'static,
         R: Send + 'static,
     {
         let (cmd, rx) = make_job(f);
@@ -303,12 +529,12 @@ impl CustomDbStore {
         await_reply(rx).await
     }
 
-    async fn exec<F, R>(&self, f: F) -> StorageResult<R>
+    async fn exec_write<F, R>(&self, f: F) -> StorageResult<R>
     where
-        F: FnOnce(&mut Engine) -> StorageResult<R> + Send + 'static,
+        F: FnOnce(&Engine) -> StorageResult<R> + Send + 'static,
         R: Send + 'static,
     {
-        self.exec_timed(f).await.0
+        self.exec_write_timed(f).await.0
     }
 
     /// Submits a mirrored write without awaiting. If the queue has capacity the
@@ -333,7 +559,7 @@ impl CustomDbStore {
         self.submit_write(write).wait().await.0
     }
 
-    /// Waits until every operation enqueued before this call has been applied.
+    /// Waits until every write operation enqueued before this call has been applied.
     pub async fn flush(&self) -> StorageResult<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.inner
@@ -344,14 +570,17 @@ impl CustomDbStore {
         reply_rx.await.map_err(|_| worker_gone())
     }
 
-    /// Gracefully drains all pending operations, releases the engine and the file
-    /// lock, and stops the worker thread. Subsequent operations fail with a
-    /// `CustomDb("... shut down")` error. Calling this more than once is harmless.
+    /// Gracefully drains all pending write operations, stops the worker thread,
+    /// and drops the shared `Engine` handle (releasing the OS file lock immediately).
+    /// Subsequent reads and writes fail cleanly with a `CustomDb("... shut down")`
+    /// error. Calling this more than once is harmless.
     pub async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self.inner.tx.send(Command::Shutdown(reply_tx)).await.is_ok() {
             let _ = reply_rx.await;
         }
+        let mut watch_rx = self.inner.exited_watch.clone();
+        let _ = watch_rx.wait_for(|&exited| exited).await;
     }
 
     pub async fn put_user(&self, user: User) -> StorageResult<()> {
@@ -363,11 +592,11 @@ impl CustomDbStore {
     }
 
     pub async fn get_user_by_id(&self, id: Uuid) -> StorageResult<Option<User>> {
-        self.exec(move |engine| ops::get_user_by_id(engine, id)).await
+        self.read(move |engine| ops::get_user_by_id(engine, id)).await
     }
 
     pub async fn get_user_by_username(&self, username: String) -> StorageResult<Option<User>> {
-        self.exec(move |engine| ops::get_user_by_username(engine, &username))
+        self.read(move |engine| ops::get_user_by_username(engine, &username))
             .await
     }
 
@@ -375,16 +604,16 @@ impl CustomDbStore {
         &self,
         username: String,
     ) -> StorageResult<Option<UserCredentials>> {
-        self.exec(move |engine| ops::get_user_credentials_by_username(engine, &username))
+        self.read(move |engine| ops::get_user_credentials_by_username(engine, &username))
             .await
     }
 
     pub async fn list_users(&self) -> StorageResult<Vec<User>> {
-        self.exec(ops::list_users).await
+        self.read(ops::list_users).await
     }
 
     pub async fn list_user_credentials(&self) -> StorageResult<Vec<UserCredentials>> {
-        self.exec(ops::list_user_credentials).await
+        self.read(ops::list_user_credentials).await
     }
 
     pub async fn put_session(&self, session: Session) -> StorageResult<()> {
@@ -392,7 +621,8 @@ impl CustomDbStore {
     }
 
     pub async fn get_session(&self, token: String) -> StorageResult<Option<Session>> {
-        self.exec(move |engine| ops::get_session(engine, &token)).await
+        self.read(move |engine| ops::get_session(engine, &token))
+            .await
     }
 
     pub async fn delete_session(&self, token: String) -> StorageResult<()> {
@@ -400,20 +630,20 @@ impl CustomDbStore {
     }
 
     pub async fn list_sessions(&self) -> StorageResult<Vec<Session>> {
-        self.exec(ops::list_sessions).await
+        self.read(ops::list_sessions).await
     }
 
     /// Idempotently purges all pre-v4 sessions from `db-engine` once (gated on
     /// `meta:auth_v4_migrated`) so upgraded deployments never retain raw legacy
     /// bearer tokens or drift from PostgreSQL migration `0004_auth_passwords.sql`.
     pub async fn purge_sessions_for_migration_v4(&self) -> StorageResult<usize> {
-        self.exec(ops::purge_sessions_for_migration_v4).await
+        self.exec_write(ops::purge_sessions_for_migration_v4).await
     }
 
     /// Removes all sessions whose `expires_at` is missing or at/before `now`,
     /// returning the number of session records deleted.
     pub async fn delete_expired_sessions(&self, now: OffsetDateTime) -> StorageResult<usize> {
-        self.exec(move |engine| ops::delete_expired_sessions(engine, now))
+        self.exec_write(move |engine| ops::delete_expired_sessions(engine, now))
             .await
     }
 
@@ -458,16 +688,17 @@ impl CustomDbStore {
     }
 
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
-        self.exec(move |engine| ops::get_conversation(engine, id)).await
+        self.read(move |engine| ops::get_conversation(engine, id))
+            .await
     }
 
     pub async fn list_user_conversations(&self, user_id: Uuid) -> StorageResult<Vec<Conversation>> {
-        self.exec(move |engine| ops::list_user_conversations(engine, user_id))
+        self.read(move |engine| ops::list_user_conversations(engine, user_id))
             .await
     }
 
     pub async fn list_all_conversations(&self) -> StorageResult<Vec<Conversation>> {
-        self.exec(ops::list_all_conversations).await
+        self.read(ops::list_all_conversations).await
     }
 
     /// Stores a message, preserving an already-recorded `delivered_at`.
@@ -476,7 +707,7 @@ impl CustomDbStore {
     }
 
     pub async fn get_message(&self, id: Uuid) -> StorageResult<Option<Message>> {
-        self.exec(move |engine| ops::get_message(engine, id)).await
+        self.read(move |engine| ops::get_message(engine, id)).await
     }
 
     pub async fn list_messages(
@@ -485,7 +716,7 @@ impl CustomDbStore {
         after_seq: i64,
         limit: usize,
     ) -> StorageResult<Vec<Message>> {
-        self.exec(move |engine| ops::list_messages(engine, conversation_id, after_seq, limit))
+        self.read(move |engine| ops::list_messages(engine, conversation_id, after_seq, limit))
             .await
     }
 
@@ -497,7 +728,7 @@ impl CustomDbStore {
         before_seq: i64,
         limit: usize,
     ) -> StorageResult<Vec<Message>> {
-        self.exec(move |engine| {
+        self.read(move |engine| {
             ops::list_messages_before(engine, conversation_id, before_seq, limit)
         })
         .await
@@ -510,7 +741,7 @@ impl CustomDbStore {
         after_seq: i64,
         limit: usize,
     ) -> StorageResult<Vec<Message>> {
-        self.exec(move |engine| {
+        self.read(move |engine| {
             ops::list_messages_for_user(engine, conversation_id, viewer_id, after_seq, limit)
         })
         .await
@@ -523,7 +754,7 @@ impl CustomDbStore {
         before_seq: i64,
         limit: usize,
     ) -> StorageResult<Vec<Message>> {
-        self.exec(move |engine| {
+        self.read(move |engine| {
             ops::list_messages_before_for_user(
                 engine,
                 conversation_id,
@@ -536,11 +767,11 @@ impl CustomDbStore {
     }
 
     pub async fn list_all_messages(&self) -> StorageResult<Vec<Message>> {
-        self.exec(ops::list_all_messages).await
+        self.read(ops::list_all_messages).await
     }
 
     pub async fn list_undelivered_messages(&self, recipient_id: Uuid) -> StorageResult<Vec<Message>> {
-        self.exec(move |engine| ops::list_undelivered_messages(engine, recipient_id))
+        self.read(move |engine| ops::list_undelivered_messages(engine, recipient_id))
             .await
     }
 
@@ -554,7 +785,7 @@ impl CustomDbStore {
         message_id: Uuid,
         delivered_at: OffsetDateTime,
     ) -> StorageResult<Option<Message>> {
-        self.exec(move |engine| ops::mark_message_delivered(engine, message_id, delivered_at))
+        self.exec_write(move |engine| ops::mark_message_delivered(engine, message_id, delivered_at))
             .await
             .map(Some)
     }
@@ -568,12 +799,12 @@ impl CustomDbStore {
         conversation_id: Uuid,
         user_id: Uuid,
     ) -> StorageResult<Option<ReadCursor>> {
-        self.exec(move |engine| ops::get_read_cursor(engine, conversation_id, user_id))
+        self.read(move |engine| ops::get_read_cursor(engine, conversation_id, user_id))
             .await
     }
 
     pub async fn list_all_read_cursors(&self) -> StorageResult<Vec<ReadCursor>> {
-        self.exec(ops::list_all_read_cursors).await
+        self.read(ops::list_all_read_cursors).await
     }
 
     pub async fn get_member_visible_from_seq(
@@ -581,12 +812,12 @@ impl CustomDbStore {
         conversation_id: Uuid,
         user_id: Uuid,
     ) -> StorageResult<Option<i64>> {
-        self.exec(move |engine| ops::get_member_visible_from_seq(engine, conversation_id, user_id))
+        self.read(move |engine| ops::get_member_visible_from_seq(engine, conversation_id, user_id))
             .await
     }
 
     pub async fn list_all_member_visibilities(&self) -> StorageResult<Vec<MemberVisibility>> {
-        self.exec(ops::list_all_member_visibilities).await
+        self.read(ops::list_all_member_visibilities).await
     }
 
     pub async fn get_attachment_max_message_seq(
@@ -594,7 +825,7 @@ impl CustomDbStore {
         conversation_id: Uuid,
         attachment_id: Uuid,
     ) -> StorageResult<Option<i64>> {
-        self.exec(move |engine| {
+        self.read(move |engine| {
             ops::get_attachment_max_message_seq(engine, conversation_id, attachment_id)
         })
         .await
@@ -604,7 +835,7 @@ impl CustomDbStore {
         &self,
         user_id: Uuid,
     ) -> StorageResult<Vec<ConversationSummary>> {
-        self.exec(move |engine| ops::list_user_conversation_summaries(engine, user_id))
+        self.read(move |engine| ops::list_user_conversation_summaries(engine, user_id))
             .await
     }
 
@@ -613,17 +844,17 @@ impl CustomDbStore {
     }
 
     pub async fn get_attachment(&self, id: Uuid) -> StorageResult<Option<Attachment>> {
-        self.exec(move |engine| ops::get_attachment(engine, id))
+        self.read(move |engine| ops::get_attachment(engine, id))
             .await
     }
 
     pub async fn get_attachment_meta(&self, id: Uuid) -> StorageResult<Option<AttachmentMeta>> {
-        self.exec(move |engine| ops::get_attachment_meta(engine, id))
+        self.read(move |engine| ops::get_attachment_meta(engine, id))
             .await
     }
 
     pub async fn list_all_attachment_metas(&self) -> StorageResult<Vec<AttachmentMeta>> {
-        self.exec(ops::list_all_attachment_metas).await
+        self.read(ops::list_all_attachment_metas).await
     }
 
     // ---- Secondary-index audit helpers (used by `MirroredStore::run_full_audit`) ----
@@ -634,7 +865,7 @@ impl CustomDbStore {
         &self,
         usernames: Vec<String>,
     ) -> StorageResult<Vec<Option<Uuid>>> {
-        self.exec(move |engine| {
+        self.read(move |engine| {
             usernames
                 .iter()
                 .map(|name| get_uuid(engine, &user_by_name_key(name)))
@@ -648,7 +879,7 @@ impl CustomDbStore {
         &self,
         user_ids: Vec<Uuid>,
     ) -> StorageResult<Vec<Vec<Uuid>>> {
-        self.exec(move |engine| {
+        self.read(move |engine| {
             user_ids
                 .iter()
                 .map(|&id| Ok(get_json(engine, &user_convs_key(id))?.unwrap_or_default()))
@@ -662,7 +893,7 @@ impl CustomDbStore {
         &self,
         user_ids: Vec<Uuid>,
     ) -> StorageResult<Vec<Vec<Uuid>>> {
-        self.exec(move |engine| {
+        self.read(move |engine| {
             user_ids
                 .iter()
                 .map(|&id| Ok(get_json(engine, &user_undelivered_key(id))?.unwrap_or_default()))
@@ -672,7 +903,7 @@ impl CustomDbStore {
     }
 
     pub async fn get_backfill_state(&self) -> StorageResult<Option<String>> {
-        self.exec(|engine| match engine.get(BACKFILL_STATE_KEY.as_bytes()) {
+        self.read(|engine| match engine.get(BACKFILL_STATE_KEY.as_bytes()) {
             Ok(Some(bytes)) => String::from_utf8(bytes)
                 .map(Some)
                 .map_err(|e| StorageError::CustomDb(format!("invalid utf-8 backfill state: {e}"))),
@@ -683,7 +914,7 @@ impl CustomDbStore {
     }
 
     pub async fn set_backfill_state(&self, state: &'static str) -> StorageResult<()> {
-        self.exec(move |engine| {
+        self.exec_write(move |engine| {
             engine
                 .set(BACKFILL_STATE_KEY.as_bytes(), state.as_bytes())
                 .map_err(|e| StorageError::CustomDb(e.to_string()))
@@ -696,7 +927,7 @@ impl CustomDbStore {
     /// Not part of the supported API.
     #[doc(hidden)]
     pub async fn debug_delete_raw_key(&self, key: String) -> StorageResult<()> {
-        self.exec(move |engine| {
+        self.exec_write(move |engine| {
             engine
                 .delete(key.as_bytes())
                 .map_err(|e| StorageError::CustomDb(e.to_string()))
@@ -708,7 +939,7 @@ impl CustomDbStore {
     /// Not part of the supported API.
     #[doc(hidden)]
     pub async fn debug_get_raw_key(&self, key: String) -> StorageResult<Option<Vec<u8>>> {
-        self.exec(move |engine| {
+        self.read(move |engine| {
             engine
                 .get(key.as_bytes())
                 .map_err(|e| StorageError::CustomDb(e.to_string()))
@@ -719,11 +950,11 @@ impl CustomDbStore {
 
 fn make_job<F, R>(f: F) -> (Command, oneshot::Receiver<Timed<R>>)
 where
-    F: FnOnce(&mut Engine) -> StorageResult<R> + Send + 'static,
+    F: FnOnce(&Engine) -> StorageResult<R> + Send + 'static,
     R: Send + 'static,
 {
     let (reply_tx, reply_rx) = oneshot::channel();
-    let job: Job = Box::new(move |engine: &mut Engine| {
+    let job: Job = Box::new(move |engine: &Engine| {
         let started = Instant::now();
         let result = f(engine);
         let _ = reply_tx.send((result, started.elapsed()));
@@ -731,20 +962,165 @@ where
     (Command::Job(job), reply_rx)
 }
 
+#[derive(Debug, Default)]
+struct AutoCompactState {
+    next_compact_allowed_at: Option<Instant>,
+    consecutive_failures: u32,
+}
+
+impl AutoCompactState {
+    fn is_in_cooldown(&self, now: Instant) -> bool {
+        self.next_compact_allowed_at
+            .is_some_and(|allowed_at| now < allowed_at)
+    }
+
+    fn record_failure(&mut self, now: Instant) -> Duration {
+        let shift = self.consecutive_failures.min(10);
+        let secs = AUTO_COMPACT_ERROR_BACKOFF_BASE
+            .as_secs()
+            .saturating_mul(1u64 << shift)
+            .min(AUTO_COMPACT_ERROR_BACKOFF_MAX.as_secs());
+        let backoff = Duration::from_secs(secs);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.next_compact_allowed_at = Some(now + backoff);
+        backoff
+    }
+
+    fn record_success(&mut self, still_above_threshold: bool, now: Instant) {
+        self.consecutive_failures = 0;
+        if still_above_threshold {
+            self.next_compact_allowed_at = Some(now + AUTO_COMPACT_NON_SHRINK_COOLDOWN);
+        } else {
+            self.next_compact_allowed_at = None;
+        }
+    }
+}
+
+fn should_auto_compact(stats: &Stats) -> bool {
+    stats.dead_bytes >= AUTO_COMPACT_MIN_DEAD_BYTES
+        && (stats.dead_bytes.saturating_mul(4) >= stats.file_bytes
+            || stats.dead_bytes >= AUTO_COMPACT_MAX_DEAD_BYTES)
+}
+
+fn maybe_auto_compact(
+    engine: &Engine,
+    compactions: &AtomicU64,
+    state: &mut AutoCompactState,
+) {
+    let now = Instant::now();
+    if state.is_in_cooldown(now) {
+        return;
+    }
+    let attempt = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let stats = engine.stats();
+        if !should_auto_compact(&stats) {
+            return None;
+        }
+        let res = engine.compact();
+        let still_above = if res.is_ok() {
+            should_auto_compact(&engine.stats())
+        } else {
+            false
+        };
+        Some((stats, res, still_above))
+    }));
+    match attempt {
+        Ok(None) => {}
+        Ok(Some((_, Ok(report), still_above))) => {
+            let count = compactions.fetch_add(1, Ordering::Relaxed) + 1;
+            state.record_success(still_above, Instant::now());
+            tracing::info!(
+                compactions = count,
+                live_keys = report.live_keys,
+                bytes_before = report.bytes_before,
+                bytes_after = report.bytes_after,
+                reclaimed_bytes = report.bytes_before.saturating_sub(report.bytes_after),
+                cooldown_secs = if still_above {
+                    AUTO_COMPACT_NON_SHRINK_COOLDOWN.as_secs()
+                } else {
+                    0
+                },
+                "completed automatic online custom db compaction"
+            );
+        }
+        Ok(Some((stats, Err(err), _))) => {
+            let backoff = state.record_failure(Instant::now());
+            tracing::warn!(
+                error = %err,
+                dead_bytes = stats.dead_bytes,
+                file_bytes = stats.file_bytes,
+                consecutive_failures = state.consecutive_failures,
+                backoff_secs = backoff.as_secs(),
+                "automatic online custom db compaction failed"
+            );
+        }
+        Err(_) => {
+            let backoff = state.record_failure(Instant::now());
+            tracing::error!(
+                consecutive_failures = state.consecutive_failures,
+                backoff_secs = backoff.as_secs(),
+                "automatic online custom db compaction panicked; worker continues"
+            );
+        }
+    }
+}
+
 fn worker_loop(
-    mut engine: Engine,
-    lock_file: File,
+    engine: Arc<Engine>,
+    engine_slot: Arc<RwLock<Option<Arc<Engine>>>>,
+    active_readers: Arc<ActiveReaders>,
+    compactions: Arc<AtomicU64>,
     mut rx: mpsc::Receiver<Command>,
     exited_tx: std::sync::mpsc::Sender<()>,
+    exited_watch_tx: watch::Sender<bool>,
 ) {
     let mut shutdown_reply = None;
+    let mut auto_compact = AutoCompactState::default();
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             Command::Job(job) => {
                 // A panicking job drops its reply sender (surfacing as a Join error
                 // to the caller) but must not take the whole mirror down.
-                if std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut engine))).is_err() {
+                if std::panic::catch_unwind(AssertUnwindSafe(|| job(&engine))).is_err() {
                     tracing::error!("db-engine job panicked; worker continues");
+                } else {
+                    maybe_auto_compact(&engine, &compactions, &mut auto_compact);
+                }
+            }
+            Command::Compact(reply) => {
+                match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let res = engine
+                        .compact()
+                        .map_err(|e| StorageError::CustomDb(e.to_string()));
+                    let still_above = if res.is_ok() {
+                        should_auto_compact(&engine.stats())
+                    } else {
+                        false
+                    };
+                    (res, still_above)
+                })) {
+                    Ok((res, still_above)) => {
+                        if let Ok(report) = &res {
+                            let count = compactions.fetch_add(1, Ordering::Relaxed) + 1;
+                            auto_compact.record_success(still_above, Instant::now());
+                            tracing::info!(
+                                compactions = count,
+                                live_keys = report.live_keys,
+                                bytes_before = report.bytes_before,
+                                bytes_after = report.bytes_after,
+                                reclaimed_bytes =
+                                    report.bytes_before.saturating_sub(report.bytes_after),
+                                "completed online custom db compaction"
+                            );
+                        }
+                        let _ = reply.send(res);
+                    }
+                    Err(_) => {
+                        tracing::error!("db-engine compaction panicked; worker continues");
+                        let _ = reply.send(Err(StorageError::Join(
+                            "db-engine compaction panicked".into(),
+                        )));
+                    }
                 }
             }
             Command::Barrier(reply) => {
@@ -758,83 +1134,63 @@ fn worker_loop(
     }
 
     // Stop accepting new work; anything still queued after a Shutdown is dropped
-    // (its callers observe a "worker dropped the request" error).
+    // (its callers observe a "worker dropped the request" error). Drop both the
+    // worker's `Arc<Engine>` and the shared slot so no new readers can acquire
+    // a handle, then wait for any in-flight `spawn_blocking` readers to drop
+    // their `Arc<Engine>` clones so the OS file lock is released before
+    // signalling shutdown completion.
     rx.close();
     drop(engine);
-    let _ = lock_file.unlock();
-    drop(lock_file);
+    {
+        let mut guard = engine_slot.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+    active_readers.wait_zero(DROP_DRAIN_TIMEOUT);
 
+    let _ = exited_watch_tx.send(true);
     if let Some(reply) = shutdown_reply {
         let _ = reply.send(());
     }
     let _ = exited_tx.send(());
 }
 
-/// Opens (creating if needed) the database file with owner-only permissions.
-fn open_restricted(path: &Path) -> StorageResult<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(path).map_err(|e| {
-        StorageError::CustomDb(format!("failed to open custom db file '{}': {e}", path.display()))
-    })?;
-
-    // `mode` only applies on creation; tighten permissions on pre-existing files too.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = file.metadata().map_err(|e| {
-            StorageError::CustomDb(format!("failed to stat custom db file: {e}"))
-        })?;
-        if meta.permissions().mode() & 0o077 != 0 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| {
-                    StorageError::CustomDb(format!(
-                        "failed to restrict custom db file permissions: {e}"
-                    ))
-                })?;
-        }
-    }
-    Ok(file)
-}
-
-/// Synchronous domain operations executed exclusively on the worker thread.
+/// Synchronous domain operations against `db-engine` v0.2.
+///
+/// Write operations run exclusively on the FIFO worker thread and commit via atomic
+/// single-frame `WriteBatch` calls; read operations run concurrently against the
+/// shared `&Engine` handle via `spawn_blocking`.
 pub(crate) mod ops {
     use super::*;
 
-    pub(crate) fn put_user(engine: &mut Engine, user: &User) -> StorageResult<()> {
-        put_json(engine, &user_key(user.id), user)?;
-        set_bytes(
-            engine,
-            &user_by_name_key(&user.username),
-            user.id.to_string().as_bytes(),
-        )?;
-        append_unique(engine, USERS_INDEX_KEY, user.id)
+    pub(crate) fn put_user(engine: &Engine, user: &User) -> StorageResult<()> {
+        let mut batch = WriteBatch::new();
+        batch_put_json(&mut batch, &user_key(user.id), user)?;
+        batch.set(
+            user_by_name_key(&user.username).into_bytes(),
+            user.id.to_string().into_bytes(),
+        );
+        commit_batch(engine, &batch)
     }
 
     pub(crate) fn put_user_credentials(
-        engine: &mut Engine,
+        engine: &Engine,
         creds: &UserCredentials,
     ) -> StorageResult<()> {
-        put_json(engine, &user_key(creds.user.id), creds)?;
-        set_bytes(
-            engine,
-            &user_by_name_key(&creds.user.username),
-            creds.user.id.to_string().as_bytes(),
-        )?;
-        append_unique(engine, USERS_INDEX_KEY, creds.user.id)
+        let mut batch = WriteBatch::new();
+        batch_put_json(&mut batch, &user_key(creds.user.id), creds)?;
+        batch.set(
+            user_by_name_key(&creds.user.username).into_bytes(),
+            creds.user.id.to_string().into_bytes(),
+        );
+        commit_batch(engine, &batch)
     }
 
-    pub(crate) fn get_user_by_id(engine: &mut Engine, id: Uuid) -> StorageResult<Option<User>> {
+    pub(crate) fn get_user_by_id(engine: &Engine, id: Uuid) -> StorageResult<Option<User>> {
         get_json(engine, &user_key(id))
     }
 
     pub(crate) fn get_user_by_username(
-        engine: &mut Engine,
+        engine: &Engine,
         username: &str,
     ) -> StorageResult<Option<User>> {
         let Some(id) = get_uuid(engine, &user_by_name_key(username))? else {
@@ -844,7 +1200,7 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn get_user_credentials_by_username(
-        engine: &mut Engine,
+        engine: &Engine,
         username: &str,
     ) -> StorageResult<Option<UserCredentials>> {
         let Some(id) = get_uuid(engine, &user_by_name_key(username))? else {
@@ -853,27 +1209,21 @@ pub(crate) mod ops {
         get_json(engine, &user_key(id))
     }
 
-    pub(crate) fn list_users(engine: &mut Engine) -> StorageResult<Vec<User>> {
-        let ids: Vec<Uuid> = get_json(engine, USERS_INDEX_KEY)?.unwrap_or_default();
-        let mut users = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(user) = get_json::<User>(engine, &user_key(id))? {
-                users.push(user);
-            }
+    pub(crate) fn list_users(engine: &Engine) -> StorageResult<Vec<User>> {
+        let entries = scan_prefix(engine, b"user:")?;
+        let mut users = Vec::with_capacity(entries.len());
+        for (_, bytes) in entries {
+            users.push(serde_json::from_slice::<User>(&bytes)?);
         }
         users.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         Ok(users)
     }
 
-    pub(crate) fn list_user_credentials(
-        engine: &mut Engine,
-    ) -> StorageResult<Vec<UserCredentials>> {
-        let ids: Vec<Uuid> = get_json(engine, USERS_INDEX_KEY)?.unwrap_or_default();
-        let mut users = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(creds) = get_json::<UserCredentials>(engine, &user_key(id))? {
-                users.push(creds);
-            }
+    pub(crate) fn list_user_credentials(engine: &Engine) -> StorageResult<Vec<UserCredentials>> {
+        let entries = scan_prefix(engine, b"user:")?;
+        let mut users = Vec::with_capacity(entries.len());
+        for (_, bytes) in entries {
+            users.push(serde_json::from_slice::<UserCredentials>(&bytes)?);
         }
         users.sort_by(|a, b| {
             a.user
@@ -884,116 +1234,112 @@ pub(crate) mod ops {
         Ok(users)
     }
 
-    pub(crate) fn put_session(engine: &mut Engine, session: &Session) -> StorageResult<()> {
-        put_json(engine, &session_key(&session.token), session)?;
-        append_unique(engine, SESSIONS_INDEX_KEY, session.token.clone())
+    pub(crate) fn put_session(engine: &Engine, session: &Session) -> StorageResult<()> {
+        let mut batch = WriteBatch::new();
+        batch_put_json(&mut batch, &session_key(&session.token), session)?;
+        commit_batch(engine, &batch)
     }
 
-    pub(crate) fn get_session(engine: &mut Engine, token: &str) -> StorageResult<Option<Session>> {
+    pub(crate) fn get_session(engine: &Engine, token: &str) -> StorageResult<Option<Session>> {
         get_json(engine, &session_key(token))
     }
 
-    pub(crate) fn delete_session(engine: &mut Engine, token: &str) -> StorageResult<()> {
-        engine
-            .delete(session_key(token).as_bytes())
-            .map_err(|e| StorageError::CustomDb(e.to_string()))?;
-        remove_item(engine, SESSIONS_INDEX_KEY, &token.to_string())
+    pub(crate) fn delete_session(engine: &Engine, token: &str) -> StorageResult<()> {
+        let key = session_key(token);
+        if !engine.contains_key(key.as_bytes()) {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        batch.delete(key.into_bytes());
+        commit_batch(engine, &batch)
     }
 
-    pub(crate) fn list_sessions(engine: &mut Engine) -> StorageResult<Vec<Session>> {
-        let tokens: Vec<String> = get_json(engine, SESSIONS_INDEX_KEY)?.unwrap_or_default();
-        let mut sessions = Vec::with_capacity(tokens.len());
-        for token in tokens {
-            if let Some(session) = get_json::<Session>(engine, &session_key(&token))? {
-                sessions.push(session);
-            }
+    pub(crate) fn list_sessions(engine: &Engine) -> StorageResult<Vec<Session>> {
+        let entries = scan_prefix(engine, b"session:")?;
+        let mut sessions = Vec::with_capacity(entries.len());
+        for (_, bytes) in entries {
+            sessions.push(serde_json::from_slice::<Session>(&bytes)?);
         }
         sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.token.cmp(&b.token)));
         Ok(sessions)
     }
 
-    pub(crate) fn purge_sessions_for_migration_v4(engine: &mut Engine) -> StorageResult<usize> {
-        if get_bytes(engine, AUTH_V4_MIGRATED_KEY)?.is_some() {
+    pub(crate) fn purge_sessions_for_migration_v4(engine: &Engine) -> StorageResult<usize> {
+        if engine.contains_key(AUTH_V4_MIGRATED_KEY.as_bytes()) {
             return Ok(0);
         }
-        let tokens: Vec<String> = get_json(engine, SESSIONS_INDEX_KEY)?.unwrap_or_default();
-        let purged = tokens.len();
-        for token in &tokens {
-            engine
-                .delete(session_key(token).as_bytes())
-                .map_err(|e| StorageError::CustomDb(e.to_string()))?;
+        let keys = engine.keys_with_prefix(b"session:");
+        let purged = keys.len();
+        let mut batch = WriteBatch::new();
+        for key in keys {
+            batch.delete(key);
         }
-        put_json(engine, SESSIONS_INDEX_KEY, &Vec::<String>::new())?;
-        set_bytes(engine, AUTH_V4_MIGRATED_KEY, b"1")?;
+        batch.set(AUTH_V4_MIGRATED_KEY.as_bytes(), b"1");
+        commit_batch(engine, &batch)?;
         Ok(purged)
     }
 
     pub(crate) fn delete_expired_sessions(
-        engine: &mut Engine,
+        engine: &Engine,
         now: OffsetDateTime,
     ) -> StorageResult<usize> {
-        let tokens: Vec<String> = get_json(engine, SESSIONS_INDEX_KEY)?.unwrap_or_default();
-        if tokens.is_empty() {
+        let entries = scan_prefix(engine, b"session:")?;
+        if entries.is_empty() {
             return Ok(0);
         }
-        let mut retained = Vec::with_capacity(tokens.len());
+        let mut batch = WriteBatch::new();
         let mut removed = 0usize;
-        let mut index_changed = false;
-        for token in tokens {
-            match get_json::<Session>(engine, &session_key(&token))? {
-                Some(session) if session.expires_at.is_none_or(|exp| exp <= now) => {
-                    engine
-                        .delete(session_key(&token).as_bytes())
-                        .map_err(|e| StorageError::CustomDb(e.to_string()))?;
-                    removed += 1;
-                    index_changed = true;
-                }
-                Some(_) => retained.push(token),
-                None => {
-                    index_changed = true;
-                }
+        for (key, bytes) in entries {
+            let session: Session = serde_json::from_slice(&bytes)?;
+            if session.expires_at.is_none_or(|exp| exp <= now) {
+                batch.delete(key);
+                removed += 1;
             }
         }
-        if index_changed {
-            put_json(engine, SESSIONS_INDEX_KEY, &retained)?;
-        }
+        commit_batch(engine, &batch)?;
         Ok(removed)
     }
 
-    pub(crate) fn put_conversation(engine: &mut Engine, mut conv: Conversation) -> StorageResult<()> {
+    pub(crate) fn put_conversation(engine: &Engine, mut conv: Conversation) -> StorageResult<()> {
         conv.members.sort();
+        conv.members.dedup();
         // Never regress `last_seq`: an idempotent re-put of a conversation (e.g.
         // get-or-create racing with message writes) may carry a stale value.
+        let mut batch = WriteBatch::new();
+        let mut conv_changed = true;
         if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
             conv.last_seq = existing.last_seq.max(conv.last_seq);
             if existing == conv {
-                // Nothing changed; skip the append (and its sync_data) entirely,
-                // but still make sure the secondary indexes are present.
-                return index_conversation(engine, &conv);
+                conv_changed = false;
             }
         }
-        put_json(engine, &conv_key(conv.id), &conv)?;
-        index_conversation(engine, &conv)
+        if conv_changed {
+            batch_put_json(&mut batch, &conv_key(conv.id), &conv)?;
+        }
+        stage_index_conversation(engine, &mut batch, &conv, None)?;
+        commit_batch(engine, &batch)
     }
 
     pub(crate) fn add_conversation_member(
-        engine: &mut Engine,
+        engine: &Engine,
         mut conv: Conversation,
         added_user_id: Uuid,
         visible_from_seq: i64,
     ) -> StorageResult<()> {
         conv.members.sort();
+        conv.members.dedup();
         if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
             conv.last_seq = existing.last_seq.max(conv.last_seq);
         }
-        put_json(engine, &conv_key(conv.id), &conv)?;
-        put_json(
-            engine,
+        let mut batch = WriteBatch::new();
+        batch_put_json(&mut batch, &conv_key(conv.id), &conv)?;
+        batch_put_json(
+            &mut batch,
             &conv_member_visible_from_key(conv.id, added_user_id),
             &visible_from_seq,
         )?;
-        put_json(
-            engine,
+        batch_put_json(
+            &mut batch,
             &read_cursor_key(conv.id, added_user_id),
             &ReadCursor {
                 conversation_id: conv.id,
@@ -1010,20 +1356,22 @@ pub(crate) mod ops {
                 unread_seqs.push(seq);
             }
         }
-        put_json(
-            engine,
+        batch_put_json(
+            &mut batch,
             &conv_unread_seqs_key(conv.id, added_user_id),
             &unread_seqs,
         )?;
-        index_conversation(engine, &conv)
+        stage_index_conversation(engine, &mut batch, &conv, Some(added_user_id))?;
+        commit_batch(engine, &batch)
     }
 
     pub(crate) fn put_member_visibility(
-        engine: &mut Engine,
+        engine: &Engine,
         vis: MemberVisibility,
     ) -> StorageResult<()> {
-        put_json(
-            engine,
+        let mut batch = WriteBatch::new();
+        batch_put_json(
+            &mut batch,
             &conv_member_visible_from_key(vis.conversation_id, vis.user_id),
             &vis.visible_from_seq,
         )?;
@@ -1032,57 +1380,60 @@ pub(crate) mod ops {
             let before = seqs.len();
             seqs.retain(|&s| s > vis.visible_from_seq);
             if seqs.len() != before {
-                put_json(engine, &unread_key, &seqs)?;
+                batch_put_json(&mut batch, &unread_key, &seqs)?;
             }
         }
-        Ok(())
+        commit_batch(engine, &batch)
     }
 
     pub(crate) fn remove_conversation_member(
-        engine: &mut Engine,
+        engine: &Engine,
         mut conv: Conversation,
         removed_user_id: Uuid,
     ) -> StorageResult<()> {
         conv.members.sort();
+        conv.members.dedup();
         if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
             conv.last_seq = existing.last_seq.max(conv.last_seq);
         }
-        put_json(engine, &conv_key(conv.id), &conv)?;
-        index_conversation(engine, &conv)?;
-        remove_item(engine, &user_convs_key(removed_user_id), &conv.id)?;
+        let mut batch = WriteBatch::new();
+        batch_put_json(&mut batch, &conv_key(conv.id), &conv)?;
+        stage_index_conversation(engine, &mut batch, &conv, None)?;
+        batch_remove_item(engine, &mut batch, &user_convs_key(removed_user_id), &conv.id)?;
         let rc_key = read_cursor_key(conv.id, removed_user_id);
-        if get_bytes(engine, &rc_key)?.is_some() {
-            engine
-                .delete(rc_key.as_bytes())
-                .map_err(|e| StorageError::CustomDb(e.to_string()))?;
+        if engine.contains_key(rc_key.as_bytes()) {
+            batch.delete(rc_key.into_bytes());
         }
         let vis_key = conv_member_visible_from_key(conv.id, removed_user_id);
-        if get_bytes(engine, &vis_key)?.is_some() {
-            engine
-                .delete(vis_key.as_bytes())
-                .map_err(|e| StorageError::CustomDb(e.to_string()))?;
+        if engine.contains_key(vis_key.as_bytes()) {
+            batch.delete(vis_key.into_bytes());
         }
         let unread_key = conv_unread_seqs_key(conv.id, removed_user_id);
-        if get_bytes(engine, &unread_key)?.is_some() {
-            engine
-                .delete(unread_key.as_bytes())
-                .map_err(|e| StorageError::CustomDb(e.to_string()))?;
+        if engine.contains_key(unread_key.as_bytes()) {
+            batch.delete(unread_key.into_bytes());
         }
-        Ok(())
+        commit_batch(engine, &batch)
     }
 
-    fn index_conversation(engine: &mut Engine, conv: &Conversation) -> StorageResult<()> {
+    fn stage_index_conversation(
+        engine: &Engine,
+        batch: &mut WriteBatch,
+        conv: &Conversation,
+        skip_unread_for_member: Option<Uuid>,
+    ) -> StorageResult<()> {
         if let Some(ref direct_key) = conv.direct_key {
             let key = conv_direct_key(direct_key);
             if get_uuid(engine, &key)? != Some(conv.id) {
-                set_bytes(engine, &key, conv.id.to_string().as_bytes())?;
+                batch.set(key.into_bytes(), conv.id.to_string().into_bytes());
             }
         }
-        append_unique(engine, CONVS_INDEX_KEY, conv.id)?;
         for &member_id in &conv.members {
-            append_unique(engine, &user_convs_key(member_id), conv.id)?;
+            batch_append_unique(engine, batch, &user_convs_key(member_id), conv.id)?;
+            if skip_unread_for_member == Some(member_id) {
+                continue;
+            }
             let unread_key = conv_unread_seqs_key(conv.id, member_id);
-            if get_bytes(engine, &unread_key)?.is_none() {
+            if !engine.contains_key(unread_key.as_bytes()) {
                 let last_read_seq =
                     get_json::<ReadCursor>(engine, &read_cursor_key(conv.id, member_id))?
                         .map(|c| c.last_read_seq)
@@ -1099,36 +1450,24 @@ pub(crate) mod ops {
                         unread_seqs.push(seq);
                     }
                 }
-                put_json(engine, &unread_key, &unread_seqs)?;
+                batch_put_json(batch, &unread_key, &unread_seqs)?;
             }
         }
         Ok(())
     }
 
     pub(crate) fn get_conversation(
-        engine: &mut Engine,
+        engine: &Engine,
         id: Uuid,
     ) -> StorageResult<Option<Conversation>> {
         get_json(engine, &conv_key(id))
     }
 
     pub(crate) fn list_user_conversations(
-        engine: &mut Engine,
+        engine: &Engine,
         user_id: Uuid,
     ) -> StorageResult<Vec<Conversation>> {
         let conv_ids: Vec<Uuid> = get_json(engine, &user_convs_key(user_id))?.unwrap_or_default();
-        load_conversations(engine, conv_ids)
-    }
-
-    pub(crate) fn list_all_conversations(engine: &mut Engine) -> StorageResult<Vec<Conversation>> {
-        let conv_ids: Vec<Uuid> = get_json(engine, CONVS_INDEX_KEY)?.unwrap_or_default();
-        load_conversations(engine, conv_ids)
-    }
-
-    fn load_conversations(
-        engine: &mut Engine,
-        conv_ids: Vec<Uuid>,
-    ) -> StorageResult<Vec<Conversation>> {
         let mut convs = Vec::with_capacity(conv_ids.len());
         for conv_id in conv_ids {
             if let Some(conv) = get_json::<Conversation>(engine, &conv_key(conv_id))? {
@@ -1139,7 +1478,17 @@ pub(crate) mod ops {
         Ok(convs)
     }
 
-    pub(crate) fn put_message(engine: &mut Engine, mut msg: Message) -> StorageResult<()> {
+    pub(crate) fn list_all_conversations(engine: &Engine) -> StorageResult<Vec<Conversation>> {
+        let entries = scan_prefix(engine, b"conv:")?;
+        let mut convs = Vec::with_capacity(entries.len());
+        for (_, bytes) in entries {
+            convs.push(serde_json::from_slice::<Conversation>(&bytes)?);
+        }
+        convs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        Ok(convs)
+    }
+
+    pub(crate) fn put_message(engine: &Engine, mut msg: Message) -> StorageResult<()> {
         // Preserve an already-recorded delivery: a late/retried put of the original
         // (undelivered) message must not resurrect it in the undelivered queue.
         if let Some(existing) = get_json::<Message>(engine, &msg_key(msg.id))?
@@ -1148,18 +1497,18 @@ pub(crate) mod ops {
             msg.delivered_at = existing.delivered_at;
         }
 
-        put_json(engine, &msg_key(msg.id), &msg)?;
-        set_bytes(
-            engine,
-            &conv_msg_key(msg.conversation_id, msg.seq),
-            msg.id.to_string().as_bytes(),
-        )?;
+        let mut batch = WriteBatch::new();
+        batch_put_json(&mut batch, &msg_key(msg.id), &msg)?;
+        batch.set(
+            conv_msg_key(msg.conversation_id, msg.seq).into_bytes(),
+            msg.id.to_string().into_bytes(),
+        );
 
         if let Some(ref att) = msg.attachment {
             let max_seq_key = att_msg_max_seq_key(msg.conversation_id, att.id);
             let cur_max = get_json::<i64>(engine, &max_seq_key)?;
             if cur_max.is_none_or(|cur| msg.seq > cur) {
-                put_json(engine, &max_seq_key, &msg.seq)?;
+                batch_put_json(&mut batch, &max_seq_key, &msg.seq)?;
             }
         }
 
@@ -1168,17 +1517,21 @@ pub(crate) mod ops {
             && msg.seq > conv_val.last_seq
         {
             conv_val.last_seq = msg.seq;
-            put_json(engine, &conv_key(conv_val.id), &conv_val)?;
+            batch_put_json(&mut batch, &conv_key(conv_val.id), &conv_val)?;
         }
 
-        // Maintain O(1) latest-message summary pointer for this conversation.
+        // Maintain O(1) pointer-based latest-message index (36-byte UUID string -> `msg:{id}`).
         let latest_key = conv_latest_msg_key(msg.conversation_id);
-        let should_update_latest = match get_json::<Message>(engine, &latest_key)? {
-            Some(cur) => msg.seq > cur.seq || (msg.seq == cur.seq && cur != msg),
+        let should_update_latest = match get_uuid(engine, &latest_key)? {
+            Some(cur_id) if cur_id == msg.id => false,
+            Some(cur_id) => match get_json::<Message>(engine, &msg_key(cur_id))? {
+                Some(cur_msg) => msg.seq >= cur_msg.seq,
+                None => true,
+            },
             None => true,
         };
         if should_update_latest {
-            put_json(engine, &latest_key, &msg)?;
+            batch.set(latest_key.into_bytes(), msg.id.to_string().into_bytes());
         }
 
         // Maintain O(1) per-member unread sequence list for non-sender members.
@@ -1209,7 +1562,7 @@ pub(crate) mod ops {
                 let mut seqs: Vec<i64> = get_json(engine, &unread_key)?.unwrap_or_default();
                 if let Err(pos) = seqs.binary_search(&msg.seq) {
                     seqs.insert(pos, msg.seq);
-                    put_json(engine, &unread_key, &seqs)?;
+                    batch_put_json(&mut batch, &unread_key, &seqs)?;
                 }
             }
         }
@@ -1217,18 +1570,18 @@ pub(crate) mod ops {
         if let Some(recipient_id) = msg.recipient_id
             && msg.delivered_at.is_none()
         {
-            append_unique(engine, &user_undelivered_key(recipient_id), msg.id)?;
+            batch_append_unique(engine, &mut batch, &user_undelivered_key(recipient_id), msg.id)?;
         }
 
-        Ok(())
+        commit_batch(engine, &batch)
     }
 
-    pub(crate) fn get_message(engine: &mut Engine, id: Uuid) -> StorageResult<Option<Message>> {
+    pub(crate) fn get_message(engine: &Engine, id: Uuid) -> StorageResult<Option<Message>> {
         get_json(engine, &msg_key(id))
     }
 
     fn message_at_seq(
-        engine: &mut Engine,
+        engine: &Engine,
         conversation_id: Uuid,
         seq: i64,
     ) -> StorageResult<Option<Message>> {
@@ -1239,7 +1592,7 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn list_messages(
-        engine: &mut Engine,
+        engine: &Engine,
         conversation_id: Uuid,
         after_seq: i64,
         limit: usize,
@@ -1261,7 +1614,7 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn list_messages_before(
-        engine: &mut Engine,
+        engine: &Engine,
         conversation_id: Uuid,
         before_seq: i64,
         limit: usize,
@@ -1283,7 +1636,7 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn list_messages_for_user(
-        engine: &mut Engine,
+        engine: &Engine,
         conversation_id: Uuid,
         viewer_id: Uuid,
         after_seq: i64,
@@ -1312,7 +1665,7 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn list_messages_before_for_user(
-        engine: &mut Engine,
+        engine: &Engine,
         conversation_id: Uuid,
         viewer_id: Uuid,
         before_seq: i64,
@@ -1341,18 +1694,11 @@ pub(crate) mod ops {
         Ok(messages)
     }
 
-    pub(crate) fn list_all_messages(engine: &mut Engine) -> StorageResult<Vec<Message>> {
-        let conv_ids: Vec<Uuid> = get_json(engine, CONVS_INDEX_KEY)?.unwrap_or_default();
-        let mut messages = Vec::new();
-        for conv_id in conv_ids {
-            let Some(conv) = get_json::<Conversation>(engine, &conv_key(conv_id))? else {
-                continue;
-            };
-            for seq in 1..=conv.last_seq {
-                if let Some(msg) = message_at_seq(engine, conv_id, seq)? {
-                    messages.push(msg);
-                }
-            }
+    pub(crate) fn list_all_messages(engine: &Engine) -> StorageResult<Vec<Message>> {
+        let entries = scan_prefix(engine, b"msg:")?;
+        let mut messages = Vec::with_capacity(entries.len());
+        for (_, bytes) in entries {
+            messages.push(serde_json::from_slice::<Message>(&bytes)?);
         }
         messages.sort_by(|a, b| {
             a.conversation_id
@@ -1363,7 +1709,7 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn list_undelivered_messages(
-        engine: &mut Engine,
+        engine: &Engine,
         recipient_id: Uuid,
     ) -> StorageResult<Vec<Message>> {
         let msg_ids: Vec<Uuid> =
@@ -1386,7 +1732,7 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn mark_message_delivered(
-        engine: &mut Engine,
+        engine: &Engine,
         message_id: Uuid,
         delivered_at: OffsetDateTime,
     ) -> StorageResult<Message> {
@@ -1395,27 +1741,19 @@ pub(crate) mod ops {
                 "message '{message_id}' not found in custom db"
             )));
         };
+        let mut batch = WriteBatch::new();
         if msg.delivered_at.is_none() {
             msg.delivered_at = Some(delivered_at);
-            put_json(engine, &msg_key(msg.id), &msg)?;
-            let latest_key = conv_latest_msg_key(msg.conversation_id);
-            if let Some(latest) = get_json::<Message>(engine, &latest_key)?
-                && latest.id == msg.id
-                && latest.delivered_at != msg.delivered_at
-            {
-                put_json(engine, &latest_key, &msg)?;
-            }
+            batch_put_json(&mut batch, &msg_key(msg.id), &msg)?;
         }
         if let Some(recipient_id) = msg.recipient_id {
-            remove_item(engine, &user_undelivered_key(recipient_id), &msg.id)?;
+            batch_remove_item(engine, &mut batch, &user_undelivered_key(recipient_id), &msg.id)?;
         }
+        commit_batch(engine, &batch)?;
         Ok(msg)
     }
 
-    pub(crate) fn put_read_cursor(
-        engine: &mut Engine,
-        mut cursor: ReadCursor,
-    ) -> StorageResult<()> {
+    pub(crate) fn put_read_cursor(engine: &Engine, mut cursor: ReadCursor) -> StorageResult<()> {
         let Some(conv) = get_json::<Conversation>(engine, &conv_key(cursor.conversation_id))?
         else {
             return Ok(());
@@ -1423,6 +1761,7 @@ pub(crate) mod ops {
         if !conv.has_member(cursor.user_id) {
             return Ok(());
         }
+        let mut batch = WriteBatch::new();
         let key = read_cursor_key(cursor.conversation_id, cursor.user_id);
         let unchanged = if let Some(existing) = get_json::<ReadCursor>(engine, &key)? {
             cursor.last_read_seq = existing.last_read_seq.max(cursor.last_read_seq);
@@ -1431,7 +1770,7 @@ pub(crate) mod ops {
             false
         };
         if !unchanged {
-            put_json(engine, &key, &cursor)?;
+            batch_put_json(&mut batch, &key, &cursor)?;
         }
 
         // Prune newly read sequence numbers from the per-member unread index.
@@ -1446,14 +1785,14 @@ pub(crate) mod ops {
             let before = seqs.len();
             seqs.retain(|&s| s > effective_seq);
             if seqs.len() != before {
-                put_json(engine, &unread_key, &seqs)?;
+                batch_put_json(&mut batch, &unread_key, &seqs)?;
             }
         }
-        Ok(())
+        commit_batch(engine, &batch)
     }
 
     pub(crate) fn get_read_cursor(
-        engine: &mut Engine,
+        engine: &Engine,
         conversation_id: Uuid,
         user_id: Uuid,
     ) -> StorageResult<Option<ReadCursor>> {
@@ -1463,9 +1802,10 @@ pub(crate) mod ops {
         if !conv.has_member(user_id) {
             return Ok(None);
         }
-        let last_read_seq = get_json::<ReadCursor>(engine, &read_cursor_key(conversation_id, user_id))?
-            .map(|c| c.last_read_seq)
-            .unwrap_or(0);
+        let last_read_seq =
+            get_json::<ReadCursor>(engine, &read_cursor_key(conversation_id, user_id))?
+                .map(|c| c.last_read_seq)
+                .unwrap_or(0);
         Ok(Some(ReadCursor {
             conversation_id,
             user_id,
@@ -1473,7 +1813,7 @@ pub(crate) mod ops {
         }))
     }
 
-    pub(crate) fn list_all_read_cursors(engine: &mut Engine) -> StorageResult<Vec<ReadCursor>> {
+    pub(crate) fn list_all_read_cursors(engine: &Engine) -> StorageResult<Vec<ReadCursor>> {
         let convs = list_all_conversations(engine)?;
         let mut cursors = Vec::new();
         for conv in convs {
@@ -1498,7 +1838,7 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn get_member_visible_from_seq(
-        engine: &mut Engine,
+        engine: &Engine,
         conversation_id: Uuid,
         user_id: Uuid,
     ) -> StorageResult<Option<i64>> {
@@ -1515,7 +1855,7 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn list_all_member_visibilities(
-        engine: &mut Engine,
+        engine: &Engine,
     ) -> StorageResult<Vec<MemberVisibility>> {
         let convs = list_all_conversations(engine)?;
         let mut visibilities = Vec::new();
@@ -1540,39 +1880,20 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn get_attachment_max_message_seq(
-        engine: &mut Engine,
+        engine: &Engine,
         conversation_id: Uuid,
         attachment_id: Uuid,
     ) -> StorageResult<Option<i64>> {
-        if let Some(seq) = get_json::<i64>(
+        let seq = get_json::<i64>(
             engine,
             &att_msg_max_seq_key(conversation_id, attachment_id),
-        )? {
-            // Sentinel `0` indicates an uploaded attachment not yet linked to any message;
-            // return `Ok(None)` in O(1) without scanning the conversation.
-            return Ok((seq > 0).then_some(seq));
-        }
-        // Backwards-compatibility fallback for pre-index DB files where the key is absent.
-        let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
-            return Ok(None);
-        };
-        let mut seq = conv.last_seq;
-        while seq >= 1 {
-            if let Some(msg) = message_at_seq(engine, conversation_id, seq)?
-                && msg
-                    .attachment
-                    .as_ref()
-                    .is_some_and(|a| a.id == attachment_id)
-            {
-                return Ok(Some(seq));
-            }
-            seq -= 1;
-        }
-        Ok(None)
+        )?;
+        // Sentinel `0` indicates an uploaded attachment not yet linked to any message.
+        Ok(seq.filter(|&s| s > 0))
     }
 
     pub(crate) fn list_user_conversation_summaries(
-        engine: &mut Engine,
+        engine: &Engine,
         user_id: Uuid,
     ) -> StorageResult<Vec<ConversationSummary>> {
         let convs = list_user_conversations(engine, user_id)?;
@@ -1586,33 +1907,17 @@ pub(crate) mod ops {
                 get_json::<i64>(engine, &conv_member_visible_from_key(conv.id, user_id))?
                     .unwrap_or(0);
 
-            let last_message = match get_json::<Message>(engine, &conv_latest_msg_key(conv.id))? {
-                Some(msg) => Some(msg),
+            let last_message = match get_uuid(engine, &conv_latest_msg_key(conv.id))? {
+                Some(msg_id) => get_json::<Message>(engine, &msg_key(msg_id))?,
                 None if conv.last_seq > 0 => message_at_seq(engine, conv.id, conv.last_seq)?,
                 None => None,
             }
             .filter(|m| m.seq > visible_from_seq);
 
             let effective_read_seq = last_read_seq.max(visible_from_seq);
-            let unread_count = match get_json::<Vec<i64>>(
-                engine,
-                &conv_unread_seqs_key(conv.id, user_id),
-            )? {
-                Some(seqs) => seqs.iter().filter(|&&s| s > effective_read_seq).count() as i64,
-                None => {
-                    // Backwards-compatibility fallback for pre-index DB files.
-                    let mut count = 0i64;
-                    let start_seq = effective_read_seq.max(0).saturating_add(1);
-                    for seq in start_seq..=conv.last_seq {
-                        if let Some(msg) = message_at_seq(engine, conv.id, seq)?
-                            && msg.sender_id != user_id
-                        {
-                            count += 1;
-                        }
-                    }
-                    count
-                }
-            };
+            let unread_count = get_json::<Vec<i64>>(engine, &conv_unread_seqs_key(conv.id, user_id))?
+                .map(|seqs| seqs.iter().filter(|&&s| s > effective_read_seq).count() as i64)
+                .unwrap_or(0);
 
             summaries.push(ConversationSummary {
                 conversation: conv,
@@ -1636,31 +1941,32 @@ pub(crate) mod ops {
         });
         Ok(summaries)
     }
-    pub(crate) fn put_attachment(engine: &mut Engine, att: &Attachment) -> StorageResult<()> {
+
+    pub(crate) fn put_attachment(engine: &Engine, att: &Attachment) -> StorageResult<()> {
         // Store raw binary image bytes losslessly without JSON/base64 overhead,
-        // paired with JSON metadata and an index entry for full parity audits.
-        set_bytes(engine, &att_data_key(att.meta.id), &att.data)?;
-        put_json(engine, &att_meta_key(att.meta.id), &att.meta)?;
+        // paired with JSON metadata and an O(1) `att_msg_max_seq` sentinel in one batch.
+        let mut batch = WriteBatch::new();
+        batch.set(att_data_key(att.meta.id).into_bytes(), att.data.clone());
+        batch_put_json(&mut batch, &att_meta_key(att.meta.id), &att.meta)?;
         // Seed sentinel `0` ("uploaded, not yet linked to any message") if absent so
-        // `get_attachment_max_message_seq` resolves unattached uploads in O(1) without
-        // triggering the pre-index full-conversation scan. `ops::put_message` overwrites
-        // `0` with the positive `msg.seq` once a message references this attachment.
+        // `get_attachment_max_message_seq` resolves unattached uploads in O(1).
+        // `ops::put_message` overwrites `0` with the positive `msg.seq` once linked.
         let max_seq_key = att_msg_max_seq_key(att.meta.conversation_id, att.meta.id);
-        if get_json::<i64>(engine, &max_seq_key)?.is_none() {
-            put_json(engine, &max_seq_key, &0i64)?;
+        if !engine.contains_key(max_seq_key.as_bytes()) {
+            batch_put_json(&mut batch, &max_seq_key, &0i64)?;
         }
-        append_unique(engine, ATTACHMENTS_INDEX_KEY, att.meta.id)
+        commit_batch(engine, &batch)
     }
 
     pub(crate) fn get_attachment_meta(
-        engine: &mut Engine,
+        engine: &Engine,
         id: Uuid,
     ) -> StorageResult<Option<AttachmentMeta>> {
         get_json(engine, &att_meta_key(id))
     }
 
     pub(crate) fn get_attachment(
-        engine: &mut Engine,
+        engine: &Engine,
         id: Uuid,
     ) -> StorageResult<Option<Attachment>> {
         let Some(meta) = get_json::<AttachmentMeta>(engine, &att_meta_key(id))? else {
@@ -1675,14 +1981,12 @@ pub(crate) mod ops {
     }
 
     pub(crate) fn list_all_attachment_metas(
-        engine: &mut Engine,
+        engine: &Engine,
     ) -> StorageResult<Vec<AttachmentMeta>> {
-        let ids: Vec<Uuid> = get_json(engine, ATTACHMENTS_INDEX_KEY)?.unwrap_or_default();
-        let mut metas = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(meta) = get_json::<AttachmentMeta>(engine, &att_meta_key(id))? {
-                metas.push(meta);
-            }
+        let entries = scan_prefix(engine, b"att_meta:")?;
+        let mut metas = Vec::with_capacity(entries.len());
+        for (_, bytes) in entries {
+            metas.push(serde_json::from_slice::<AttachmentMeta>(&bytes)?);
         }
         metas.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         Ok(metas)
@@ -1753,9 +2057,28 @@ fn att_data_key(id: Uuid) -> String {
     format!("att_data:{id}")
 }
 
-fn set_bytes(engine: &mut Engine, key: &str, value: &[u8]) -> StorageResult<()> {
+fn commit_batch(engine: &Engine, batch: &WriteBatch) -> StorageResult<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
     engine
-        .set(key.as_bytes(), value)
+        .write_batch(batch)
+        .map_err(|e| StorageError::CustomDb(e.to_string()))
+}
+
+fn batch_put_json<T: Serialize>(
+    batch: &mut WriteBatch,
+    key: &str,
+    value: &T,
+) -> StorageResult<()> {
+    let bytes = serde_json::to_vec(value)?;
+    batch.set(key.as_bytes(), bytes);
+    Ok(())
+}
+
+fn scan_prefix(engine: &Engine, prefix: &[u8]) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    engine
+        .scan_prefix(prefix)
         .map_err(|e| StorageError::CustomDb(e.to_string()))
 }
 
@@ -1776,11 +2099,6 @@ fn get_uuid(engine: &Engine, key: &str) -> StorageResult<Option<Uuid>> {
     Ok(Some(id))
 }
 
-fn put_json<T: Serialize>(engine: &mut Engine, key: &str, value: &T) -> StorageResult<()> {
-    let bytes = serde_json::to_vec(value)?;
-    set_bytes(engine, key, &bytes)
-}
-
 fn get_json<T: DeserializeOwned>(engine: &Engine, key: &str) -> StorageResult<Option<T>> {
     let Some(bytes) = get_bytes(engine, key)? else {
         return Ok(None);
@@ -1789,19 +2107,29 @@ fn get_json<T: DeserializeOwned>(engine: &Engine, key: &str) -> StorageResult<Op
     Ok(Some(value))
 }
 
-fn append_unique<T>(engine: &mut Engine, key: &str, item: T) -> StorageResult<()>
+fn batch_append_unique<T>(
+    engine: &Engine,
+    batch: &mut WriteBatch,
+    key: &str,
+    item: T,
+) -> StorageResult<()>
 where
     T: Serialize + DeserializeOwned + PartialEq,
 {
     let mut items: Vec<T> = get_json(engine, key)?.unwrap_or_default();
     if !items.contains(&item) {
         items.push(item);
-        put_json(engine, key, &items)?;
+        batch_put_json(batch, key, &items)?;
     }
     Ok(())
 }
 
-fn remove_item<T>(engine: &mut Engine, key: &str, target: &T) -> StorageResult<()>
+fn batch_remove_item<T>(
+    engine: &Engine,
+    batch: &mut WriteBatch,
+    key: &str,
+    target: &T,
+) -> StorageResult<()>
 where
     T: Serialize + DeserializeOwned + PartialEq,
 {
@@ -1809,7 +2137,115 @@ where
     let orig_len = items.len();
     items.retain(|x| x != target);
     if items.len() != orig_len {
-        put_json(engine, key, &items)?;
+        batch_put_json(batch, key, &items)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_compact_state_exponential_backoff_and_cooldown() {
+        let mut state = AutoCompactState::default();
+        let t0 = Instant::now();
+        assert!(!state.is_in_cooldown(t0));
+
+        // Repeated failures back off 30s -> 60s -> 120s -> 240s -> 480s -> 600s (capped).
+        let expected_secs = [30, 60, 120, 240, 480, 600, 600];
+        let mut now = t0;
+        for (idx, &secs) in expected_secs.iter().enumerate() {
+            let backoff = state.record_failure(now);
+            assert_eq!(backoff, Duration::from_secs(secs), "failure #{}", idx + 1);
+            assert_eq!(state.consecutive_failures, (idx + 1) as u32);
+            assert!(state.is_in_cooldown(now));
+            assert!(state.is_in_cooldown(now + Duration::from_secs(secs - 1)));
+            assert!(!state.is_in_cooldown(now + Duration::from_secs(secs)));
+            now += Duration::from_secs(secs);
+        }
+
+        // Success that remains above threshold resets failure count and applies 60s cooldown.
+        state.record_success(true, now);
+        assert_eq!(state.consecutive_failures, 0);
+        assert!(state.is_in_cooldown(now + Duration::from_secs(59)));
+        assert!(!state.is_in_cooldown(now + Duration::from_secs(60)));
+
+        // Success that drops below threshold clears cooldown completely.
+        state.record_failure(now);
+        assert!(state.is_in_cooldown(now));
+        state.record_success(false, now);
+        assert_eq!(state.consecutive_failures, 0);
+        assert!(!state.is_in_cooldown(now));
+    }
+
+    #[test]
+    fn active_readers_wait_zero_waits_for_all_guards() {
+        let readers = Arc::new(ActiveReaders::new());
+        let g1 = readers.acquire();
+        let g2 = readers.acquire();
+
+        let readers_waiter = Arc::clone(&readers);
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            readers_waiter.wait_zero(Duration::from_secs(5));
+            started.elapsed()
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        drop(g1);
+        std::thread::sleep(Duration::from_millis(30));
+        drop(g2);
+
+        let waited = waiter.join().expect("waiter thread");
+        assert!(
+            waited >= Duration::from_millis(50) && waited < Duration::from_secs(2),
+            "wait_zero should wake promptly after last guard drops, waited {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_in_flight_read_before_releasing_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("reader_drain.db");
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let reader_store = store.clone();
+        let reader_handle = tokio::spawn(async move {
+            reader_store
+                .read_timed(move |_engine| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .await
+        });
+
+        // Wait until the blocking reader is actively holding `Arc<Engine>`.
+        entered_rx.await.expect("reader entered");
+
+        let shutdown_store = store.clone();
+        let shutdown_handle = tokio::spawn(async move {
+            shutdown_store.shutdown().await;
+        });
+
+        // Shutdown must still be waiting while the reader holds `Arc<Engine>`.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !shutdown_handle.is_finished(),
+            "shutdown must not complete while an in-flight reader still holds Arc<Engine>"
+        );
+
+        // Release the reader; shutdown should now finish and the lock must be immediately free.
+        release_tx.send(()).expect("release reader");
+        reader_handle.await.expect("reader join").0.expect("reader ok");
+        shutdown_handle.await.expect("shutdown join");
+
+        let reopened =
+            CustomDbStore::open(&db_path).expect("reopen immediately after shutdown must succeed");
+        reopened.shutdown().await;
+    }
 }

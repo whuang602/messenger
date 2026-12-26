@@ -420,8 +420,8 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "db-engine"
-version = "0.1.0"
-source = "git+https://github.com/whuang602/database.git?branch=main#8585e4419f9250b2d29f61eca367dd1be1735904"
+version = "0.2.0"
+source = "git+https://github.com/whuang602/database.git?branch=main#9211ed5d8de29c1893bd76271342733f6d4bd5b8"
 
 [[package]]
 name = "der"

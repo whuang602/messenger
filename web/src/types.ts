@@ -103,6 +103,11 @@ export interface ValidationStats {
   avg_postgres_read_ms: number
   avg_custom_db_read_ms: number
   custom_db_file_bytes: number | null
+  custom_db_live_bytes?: number
+  custom_db_dead_bytes?: number
+  custom_db_live_keys?: number
+  custom_db_recovered_bytes?: number
+  custom_db_compactions?: number
   mirror_mode?: 'sync' | 'async' | 'write_only' | 'disabled'
   custom_db_queue_depth?: number
   recent_discrepancies: DiscrepancyEvent[]

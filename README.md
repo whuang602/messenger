@@ -2,7 +2,7 @@
 
 A fast, real-time **1-1 and group chat server** written in Rust (`axum` + `tokio`), paired with a responsive **React/TypeScript web app** and a native **Rust CLI (`messenger`)**.
 
-Every write is persisted to **PostgreSQL** (source of truth) and mirrored **1-for-1** into [`whuang602/database`](https://github.com/whuang602/database) (`db-engine`) for backup and continuous parity validation against our external custom database engine.
+Every write is persisted to **PostgreSQL** (source of truth) and mirrored **1-for-1** into [`whuang602/database`](https://github.com/whuang602/database) (`db-engine` v0.2, Format v2) for backup and continuous parity validation against our external custom database engine.
 
 ## Goal
 
