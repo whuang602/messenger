@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiClientError, MessengerApi, isAbortError, normalizeBaseUrl } from './api'
 import { AuthView } from './components/AuthView'
 import { ChatPane } from './components/ChatPane'
+import { GroupInfoDrawer } from './components/GroupInfoDrawer'
+import { GroupModal } from './components/GroupModal'
 import { ParityDrawer } from './components/ParityDrawer'
 import { Sidebar } from './components/Sidebar'
 import type {
@@ -16,14 +18,18 @@ import type {
 import {
   ADMIN_TOKEN_STORAGE_KEY,
   generateClientMsgId,
+  groupNameFor,
   hasOlderMessages,
+  isGroupConversation,
   mergeMessages,
+  mergeRefreshedConversations,
   peerIdFor,
   persistedSeqBounds,
   safeStorageGet,
   safeStorageRemove,
   safeStorageSet,
   shouldLoadInitialHistoryPage,
+  upsertConversation,
 } from './utils'
 import { MessengerSocket } from './ws'
 
@@ -168,6 +174,9 @@ export function App() {
   const [loadingOlderByConv, setLoadingOlderByConv] = useState<Record<string, boolean>>({})
   const [historyErrorByConv, setHistoryErrorByConv] = useState<Record<string, string>>({})
   const [parityOpen, setParityOpen] = useState(false)
+  const [groupModalOpen, setGroupModalOpen] = useState(false)
+  const [groupInfoOpen, setGroupInfoOpen] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
 
   const socketRef = useRef<MessengerSocket | null>(null)
   const sidebarSearchRef = useRef<HTMLInputElement | null>(null)
@@ -178,11 +187,15 @@ export function App() {
   const selectedConvRef = useRef<string | null>(null)
   const mobileChatOpenRef = useRef(false)
   const parityOpenRef = useRef(false)
+  const groupModalOpenRef = useRef(false)
+  const groupInfoOpenRef = useRef(false)
   const conversationsRef = useRef<Conversation[]>([])
   const messagesByConvRef = useRef<Record<string, UiMessage[]>>({})
   const usersByIdRef = useRef<Record<string, User>>({})
   const pushedChatHistoryRef = useRef(false)
   const pushedParityHistoryRef = useRef(false)
+  const pushedGroupModalHistoryRef = useRef(false)
+  const pushedGroupInfoHistoryRef = useRef(false)
   const ignoringProgrammaticPopRef = useRef(0)
   const announcementFlipRef = useRef(false)
 
@@ -190,6 +203,12 @@ export function App() {
   const sessionEpochRef = useRef(0)
   /** Aborted on every epoch change so in-flight requests of a previous session are cancelled. */
   const sessionAbortRef = useRef<AbortController>(new AbortController())
+  /** Monotonic generation bumped on every local DM/group mutation and WS conversation/message event. */
+  const convMutationGenRef = useRef(0)
+  /** Per-conversation latest mutation generation, used to prevent stale refreshes from clobbering state. */
+  const convMutatedGenRef = useRef<Map<string, number>>(new Map())
+  /** Per-conversation latest removal generation, used to prevent stale refreshes from resurrecting left/kicked groups. */
+  const convRemovedGenRef = useRef<Map<string, number>>(new Map())
 
   const hasConnectedOnceRef = useRef(false)
   /** True when the mount-time directory fetch failed, so the first WS connect must refetch. */
@@ -209,6 +228,10 @@ export function App() {
   const historySyncTicketRef = useRef<Map<string, number>>(new Map())
   /** Conversations that have completed at least one initial newest-page history fetch. */
   const initialHistoryLoadedRef = useRef<Set<string>>(new Set())
+  /** Groups the current user intentionally left, so a trailing WS `conversation_removed` doesn't flash a removed error. */
+  const selfLeftConvIdsRef = useRef<Set<string>>(new Set())
+  const missingUsersRefreshInFlightRef = useRef(false)
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const sessionToken = session?.token ?? null
 
@@ -227,6 +250,12 @@ export function App() {
   useEffect(() => {
     parityOpenRef.current = parityOpen
   }, [parityOpen])
+  useEffect(() => {
+    groupModalOpenRef.current = groupModalOpen
+  }, [groupModalOpen])
+  useEffect(() => {
+    groupInfoOpenRef.current = groupInfoOpen
+  }, [groupInfoOpen])
   useEffect(() => {
     conversationsRef.current = conversations
   }, [conversations])
@@ -267,21 +296,78 @@ export function App() {
     pendingAcksRef.current.clear()
   }, [])
 
+  const dismissNotice = useCallback(() => {
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current)
+      noticeTimerRef.current = null
+    }
+    setNotice(null)
+  }, [])
+
+  const showNotice = useCallback((message: string) => {
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current)
+    }
+    setNotice(message)
+    noticeTimerRef.current = setTimeout(() => {
+      noticeTimerRef.current = null
+      setNotice(null)
+    }, 5_000)
+  }, [])
+
+  const markConversationMutated = useCallback((convId: string) => {
+    const nextGen = convMutationGenRef.current + 1
+    convMutationGenRef.current = nextGen
+    convMutatedGenRef.current.set(convId, nextGen)
+    convRemovedGenRef.current.delete(convId)
+  }, [])
+
+  const markConversationRemoved = useCallback((convId: string) => {
+    const nextGen = convMutationGenRef.current + 1
+    convMutationGenRef.current = nextGen
+    convRemovedGenRef.current.set(convId, nextGen)
+    convMutatedGenRef.current.delete(convId)
+  }, [])
+
+  const popHistoryEntries = useCallback((count: number) => {
+    if (count <= 0) return
+    ignoringProgrammaticPopRef.current += 1
+    try {
+      if (count === 1) {
+        window.history.back()
+      } else {
+        window.history.go(-count)
+      }
+    } catch {
+      ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
+    }
+  }, [])
+
   /** Resets all per-session UI state (not storage, not `session`). */
   const resetSessionState = useCallback(() => {
     clearAckTimers()
+    dismissNotice()
     pendingDeliveredRef.current.clear()
     seenMessageIdsRef.current.clear()
     newConvRefreshRequestedRef.current.clear()
     historySyncTicketRef.current.clear()
     initialHistoryLoadedRef.current.clear()
     lastSentReadSeqRef.current.clear()
+    selfLeftConvIdsRef.current.clear()
+    convMutationGenRef.current = 0
+    convMutatedGenRef.current.clear()
+    convRemovedGenRef.current.clear()
+    missingUsersRefreshInFlightRef.current = false
     hasConnectedOnceRef.current = false
     selectedConvRef.current = null
     mobileChatOpenRef.current = false
     parityOpenRef.current = false
+    groupModalOpenRef.current = false
+    groupInfoOpenRef.current = false
     pushedChatHistoryRef.current = false
     pushedParityHistoryRef.current = false
+    pushedGroupModalHistoryRef.current = false
+    pushedGroupInfoHistoryRef.current = false
     ignoringProgrammaticPopRef.current = 0
     conversationsRef.current = []
     messagesByConvRef.current = {}
@@ -304,8 +390,10 @@ export function App() {
     setLoadingOlderByConv({})
     setHistoryErrorByConv({})
     setParityOpen(false)
+    setGroupModalOpen(false)
+    setGroupInfoOpen(false)
     setSocketStatus('disconnected')
-  }, [clearAckTimers])
+  }, [clearAckTimers, dismissNotice])
 
   /**
    * Signs out locally. `removeStored: false` is used when another tab already changed storage,
@@ -553,13 +641,16 @@ export function App() {
       selectedConvRef.current === convId &&
       (!isMobileLayout() || mobileChatOpenRef.current) &&
       document.visibilityState === 'visible' &&
-      !parityOpenRef.current
+      !parityOpenRef.current &&
+      !groupModalOpenRef.current &&
+      !groupInfoOpenRef.current
     )
   }, [])
 
   const markVisibleConversationRead = useCallback(() => {
     const convId = selectedConvRef.current
     if (!convId || !isConversationVisible(convId)) return
+    setUnreadByConv((prev) => omitKey(prev, convId))
     const conv = conversationsRef.current.find((c) => c.id === convId)
     const loadedBounds = persistedSeqBounds(messagesByConvRef.current[convId] ?? [])
     const maxKnownSeq = Math.max(conv?.last_seq ?? 0, loadedBounds?.newest ?? 0)
@@ -568,9 +659,28 @@ export function App() {
     }
   }, [isConversationVisible, markRead])
 
+  /** Refreshes only the user directory (never touches conversations). */
+  const refreshDirectoryOnly = useCallback(
+    async (token: string, signal?: AbortSignal): Promise<boolean> => {
+      const epoch = sessionEpochRef.current
+      try {
+        const sig = signal ?? sessionAbortRef.current.signal
+        const allUsers = await api.listUsers(token, sig)
+        if (epoch !== sessionEpochRef.current || signal?.aborted) return false
+        setUsers(allUsers)
+        return true
+      } catch (err) {
+        handleAuthError(err, epoch)
+        return false
+      }
+    },
+    [api, handleAuthError],
+  )
+
   const refreshDirectoryAndConversations = useCallback(
     async (token: string, signal?: AbortSignal): Promise<boolean> => {
       const epoch = sessionEpochRef.current
+      const snapshotGen = convMutationGenRef.current
       try {
         const sig = signal ?? sessionAbortRef.current.signal
         const [me, allUsers, convs] = await Promise.all([
@@ -581,25 +691,65 @@ export function App() {
         if (epoch !== sessionEpochRef.current || signal?.aborted) return false
         setSession((prev) => (prev && prev.token === token ? { ...prev, user: me } : prev))
         setUsers(allUsers)
-        conversationsRef.current = convs
-        setConversations(convs)
 
-        const nextUnread: Record<string, number> = {}
-        for (const c of convs) {
-          const serverRead = c.last_read_seq ?? 0
+        const fetchedById = new Map(convs.map((c) => [c.id, c]))
+        const mergedConvs = mergeRefreshedConversations(conversationsRef.current, convs, {
+          snapshotGen,
+          currentGen: convMutationGenRef.current,
+          mutatedAtGen: convMutatedGenRef.current,
+          removedAtGen: convRemovedGenRef.current,
+        })
+        conversationsRef.current = mergedConvs
+        setConversations(mergedConvs)
+
+        const unreadSnapshots = new Map<
+          string,
+          {
+            visible: boolean
+            mutatedAfterSnapshot: boolean
+            serverUnread: number
+            serverLastSeq: number
+            sentReadSeq: number
+          }
+        >()
+        for (const c of mergedConvs) {
+          const serverConv = fetchedById.get(c.id)
+          const serverRead = Math.max(c.last_read_seq ?? 0, serverConv?.last_read_seq ?? 0)
           const prevSent = lastSentReadSeqRef.current.get(c.id) ?? 0
-          if (serverRead > prevSent) {
-            lastSentReadSeqRef.current.set(c.id, serverRead)
+          const effectiveSent = Math.max(prevSent, serverRead)
+          if (effectiveSent > prevSent) {
+            lastSentReadSeqRef.current.set(c.id, effectiveSent)
           }
-          if (isConversationVisible(c.id)) {
-            if (c.last_seq > serverRead) {
-              markRead(c.id, c.last_seq)
-            }
-          } else if ((c.unread_count ?? 0) > 0) {
-            nextUnread[c.id] = c.unread_count ?? 0
+          const visible = isConversationVisible(c.id)
+          if (visible && c.last_seq > effectiveSent) {
+            markRead(c.id, c.last_seq)
           }
+          unreadSnapshots.set(c.id, {
+            visible,
+            mutatedAfterSnapshot: (convMutatedGenRef.current.get(c.id) ?? 0) > snapshotGen,
+            serverUnread: serverConv?.unread_count ?? c.unread_count ?? 0,
+            serverLastSeq: serverConv?.last_seq ?? c.last_seq,
+            sentReadSeq: effectiveSent,
+          })
         }
-        setUnreadByConv(nextUnread)
+
+        setUnreadByConv((prev) => {
+          const nextUnread: Record<string, number> = {}
+          for (const [cid, info] of unreadSnapshots) {
+            if (info.visible) continue
+            if (info.mutatedAfterSnapshot) {
+              const prevCount = prev[cid]
+              if (prevCount !== undefined) {
+                if (prevCount > 0) nextUnread[cid] = prevCount
+              } else if (info.serverUnread > 0 && info.sentReadSeq < info.serverLastSeq) {
+                nextUnread[cid] = info.serverUnread
+              }
+            } else if (info.serverUnread > 0) {
+              nextUnread[cid] = info.serverUnread
+            }
+          }
+          return nextUnread
+        })
         return true
       } catch (err) {
         handleAuthError(err, epoch)
@@ -666,16 +816,19 @@ export function App() {
           await loadLatestPage(convId, token, epoch, sig, false)
         } else {
           const meId = sessionRef.current?.user.id
+          const conv = conversationsRef.current.find((c) => c.id === convId)
           let afterSeq = bounds.newest
-          const windowStart = Math.max(0, bounds.newest - PAGE_SIZE)
-          for (const m of existing) {
-            if (
-              m.seq > windowStart &&
-              m.seq <= afterSeq &&
-              m.sender_id === meId &&
-              !m.delivered_at
-            ) {
-              afterSeq = m.seq - 1
+          if (conv?.kind !== 'group') {
+            const windowStart = Math.max(0, bounds.newest - PAGE_SIZE)
+            for (const m of existing) {
+              if (
+                m.seq > windowStart &&
+                m.seq <= afterSeq &&
+                m.sender_id === meId &&
+                !m.delivered_at
+              ) {
+                afterSeq = m.seq - 1
+              }
             }
           }
 
@@ -740,10 +893,10 @@ export function App() {
   }, [refreshDirectoryAndConversations, syncConversation])
 
   const requestNewConversationRefresh = useCallback(
-    (convId: string) => {
+    (convId: string, opts?: { allowExisting?: boolean }) => {
       const current = sessionRef.current
       if (!current) return
-      if (conversationsRef.current.some((c) => c.id === convId)) return
+      if (!opts?.allowExisting && conversationsRef.current.some((c) => c.id === convId)) return
       if (newConvRefreshRequestedRef.current.has(convId)) return
       newConvRefreshRequestedRef.current.add(convId)
       void refreshDirectoryAndConversations(current.token).finally(() => {
@@ -751,6 +904,78 @@ export function App() {
       })
     },
     [refreshDirectoryAndConversations],
+  )
+
+  const refreshUsersIfMissing = useCallback(
+    (memberIds: readonly string[]) => {
+      const current = sessionRef.current
+      if (!current || missingUsersRefreshInFlightRef.current) return
+      const missing = memberIds.some((id) => !usersByIdRef.current[id])
+      if (!missing) return
+      const epoch = sessionEpochRef.current
+      missingUsersRefreshInFlightRef.current = true
+      void api
+        .listUsers(current.token, sessionAbortRef.current.signal)
+        .then((allUsers) => {
+          if (epoch !== sessionEpochRef.current) return
+          setUsers(allUsers)
+        })
+        .catch((err: unknown) => {
+          handleAuthError(err, epoch)
+        })
+        .finally(() => {
+          missingUsersRefreshInFlightRef.current = false
+        })
+    },
+    [api, handleAuthError],
+  )
+
+  const removeConversationLocally = useCallback(
+    (convId: string, noticeMessage?: string | null) => {
+      markConversationRemoved(convId)
+      for (const m of messagesByConvRef.current[convId] ?? []) {
+        if (m.client_msg_id) clearAckTimer(m.client_msg_id)
+      }
+      conversationsRef.current = conversationsRef.current.filter((c) => c.id !== convId)
+      messagesByConvRef.current = omitKey(messagesByConvRef.current, convId)
+      initialHistoryLoadedRef.current.delete(convId)
+      lastSentReadSeqRef.current.delete(convId)
+      historySyncTicketRef.current.delete(convId)
+
+      setConversations((prev) => prev.filter((c) => c.id !== convId))
+      setMessagesByConv((prev) => omitKey(prev, convId))
+      setHistoryFloorByConv((prev) => omitKey(prev, convId))
+      setUnreadByConv((prev) => omitKey(prev, convId))
+      setDraftsByConv((prev) => omitKey(prev, convId))
+      setLoadingHistoryByConv((prev) => omitKey(prev, convId))
+      setLoadingOlderByConv((prev) => omitKey(prev, convId))
+      setHistoryErrorByConv((prev) => omitKey(prev, convId))
+
+      if (selectedConvRef.current === convId) {
+        groupInfoOpenRef.current = false
+        setGroupInfoOpen(false)
+        selectedConvRef.current = null
+        setSelectedConvId(null)
+        mobileChatOpenRef.current = false
+        setMobileChatOpen(false)
+        setLiveAnnouncement('')
+        let pops = 0
+        if (pushedGroupInfoHistoryRef.current) {
+          pushedGroupInfoHistoryRef.current = false
+          pops += 1
+        }
+        if (pushedChatHistoryRef.current) {
+          pushedChatHistoryRef.current = false
+          pops += 1
+        }
+        popHistoryEntries(pops)
+      }
+
+      if (noticeMessage) {
+        showNotice(noticeMessage)
+      }
+    },
+    [clearAckTimer, markConversationRemoved, popHistoryEntries, showNotice],
   )
 
   // ---------------------------------------------------------------------------
@@ -792,8 +1017,10 @@ export function App() {
           }
 
           mergeIntoConversation(convId, [msg])
+          markConversationMutated(convId)
 
           if (conversationsRef.current.some((c) => c.id === convId)) {
+            conversationsRef.current = applyLatestMessage(conversationsRef.current, msg)
             setConversations((prev) => applyLatestMessage(prev, msg))
           } else {
             // Newly created conversation from a peer — refresh list + users (outside any updater).
@@ -825,7 +1052,9 @@ export function App() {
             client_msg_id: frame.client_msg_id,
           }
           mergeIntoConversation(msg.conversation_id, [msg])
+          markConversationMutated(msg.conversation_id)
           if (conversationsRef.current.some((c) => c.id === msg.conversation_id)) {
+            conversationsRef.current = applyLatestMessage(conversationsRef.current, msg)
             setConversations((prev) => applyLatestMessage(prev, msg))
           } else {
             requestNewConversationRefresh(msg.conversation_id)
@@ -866,6 +1095,12 @@ export function App() {
           const prevSent = lastSentReadSeqRef.current.get(cid) ?? 0
           const effectiveReadSeq = Math.max(prevSent, conv?.last_read_seq ?? 0, frame.last_read_seq)
           lastSentReadSeqRef.current.set(cid, effectiveReadSeq)
+          markConversationMutated(cid)
+          conversationsRef.current = conversationsRef.current.map((c) =>
+            c.id === cid
+              ? { ...c, last_read_seq: Math.max(c.last_read_seq ?? 0, effectiveReadSeq) }
+              : c,
+          )
           setConversations((prev) =>
             prev.map((c) =>
               c.id === cid
@@ -891,6 +1126,46 @@ export function App() {
           }
           break
         }
+        case 'conversation_updated': {
+          const incoming = frame.conversation
+          selfLeftConvIdsRef.current.delete(incoming.id)
+          const existed = conversationsRef.current.some((c) => c.id === incoming.id)
+          markConversationMutated(incoming.id)
+          conversationsRef.current = upsertConversation(conversationsRef.current, incoming)
+          setConversations((prev) => upsertConversation(prev, incoming))
+          if (
+            !existed &&
+            (incoming.unread_count ?? 0) > 0 &&
+            !isConversationVisible(incoming.id)
+          ) {
+            setUnreadByConv((prev) => ({
+              ...prev,
+              [incoming.id]: incoming.unread_count ?? 0,
+            }))
+          }
+          if (!existed && incoming.last_seq > 0) {
+            // Newly added to a group with prior history: fetch authoritative unread_count and last_message.
+            requestNewConversationRefresh(incoming.id, { allowExisting: true })
+          }
+          refreshUsersIfMissing(incoming.members)
+          break
+        }
+        case 'conversation_removed': {
+          const cid = frame.conversation_id
+          const wasSelfLeft = selfLeftConvIdsRef.current.delete(cid)
+          const existing = conversationsRef.current.find((c) => c.id === cid)
+          const wasActive = selectedConvRef.current === cid
+          const label = existing
+            ? isGroupConversation(existing)
+              ? `"${groupNameFor(existing)}"`
+              : 'that conversation'
+            : 'that group'
+          removeConversationLocally(
+            cid,
+            !wasSelfLeft && wasActive ? `You are no longer a member of ${label}.` : null,
+          )
+          break
+        }
         case 'error': {
           if (frame.client_msg_id) {
             clearAckTimer(frame.client_msg_id)
@@ -905,10 +1180,13 @@ export function App() {
     [
       clearAckTimer,
       isConversationVisible,
+      markConversationMutated,
       markFailed,
       markRead,
       mergeIntoConversation,
       refreshDirectoryAndConversations,
+      refreshUsersIfMissing,
+      removeConversationLocally,
       requestNewConversationRefresh,
       resync,
     ],
@@ -1076,7 +1354,7 @@ export function App() {
     })
   }, [])
 
-  // Browser / Android hardware Back button closes the parity drawer or returns from mobile chat.
+  // Browser / Android hardware Back button closes overlays first, then returns from mobile chat.
   useEffect(() => {
     const onPopState = () => {
       if (ignoringProgrammaticPopRef.current > 0) {
@@ -1087,6 +1365,20 @@ export function App() {
         pushedParityHistoryRef.current = false
         parityOpenRef.current = false
         setParityOpen(false)
+        markVisibleConversationRead()
+        return
+      }
+      if (groupModalOpenRef.current) {
+        pushedGroupModalHistoryRef.current = false
+        groupModalOpenRef.current = false
+        setGroupModalOpen(false)
+        markVisibleConversationRead()
+        return
+      }
+      if (groupInfoOpenRef.current) {
+        pushedGroupInfoHistoryRef.current = false
+        groupInfoOpenRef.current = false
+        setGroupInfoOpen(false)
         markVisibleConversationRead()
         return
       }
@@ -1108,7 +1400,7 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
       if (e.key.toLowerCase() !== 'k') return
-      if (parityOpenRef.current) return
+      if (parityOpenRef.current || groupModalOpenRef.current || groupInfoOpenRef.current) return
       e.preventDefault()
       if (isMobileLayout() && mobileChatOpenRef.current) {
         mobileChatOpenRef.current = false
@@ -1116,12 +1408,7 @@ export function App() {
         setLiveAnnouncement('')
         if (pushedChatHistoryRef.current) {
           pushedChatHistoryRef.current = false
-          ignoringProgrammaticPopRef.current += 1
-          try {
-            window.history.back()
-          } catch {
-            ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
-          }
+          popHistoryEntries(1)
         }
         requestAnimationFrame(() => {
           sidebarSearchRef.current?.focus()
@@ -1134,10 +1421,31 @@ export function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [sessionToken])
+  }, [popHistoryEntries, sessionToken])
 
-  // Clear all pending ack timers on unmount.
-  useEffect(() => clearAckTimers, [clearAckTimers])
+  // Clear all pending ack & notice timers on unmount.
+  useEffect(
+    () => () => {
+      clearAckTimers()
+      if (noticeTimerRef.current !== null) {
+        clearTimeout(noticeTimerRef.current)
+        noticeTimerRef.current = null
+      }
+    },
+    [clearAckTimers],
+  )
+
+  const handleRefreshDirectory = useCallback(async () => {
+    const current = sessionRef.current
+    if (!current) return
+    await refreshDirectoryAndConversations(current.token)
+  }, [refreshDirectoryAndConversations])
+
+  const handleRefreshDirectoryOnly = useCallback(async () => {
+    const current = sessionRef.current
+    if (!current) return
+    await refreshDirectoryOnly(current.token)
+  }, [refreshDirectoryOnly])
 
   // ---------------------------------------------------------------------------
   // UI handlers
@@ -1158,6 +1466,12 @@ export function App() {
     selectedConvRef.current = convId
     mobileChatOpenRef.current = true
     if (changed) {
+      groupInfoOpenRef.current = false
+      setGroupInfoOpen(false)
+      if (pushedGroupInfoHistoryRef.current) {
+        pushedGroupInfoHistoryRef.current = false
+        popHistoryEntries(1)
+      }
       setLoadingHistory(convId, true)
       setLiveAnnouncement('')
     }
@@ -1185,6 +1499,7 @@ export function App() {
         sessionAbortRef.current.signal,
       )
       if (epoch !== sessionEpochRef.current) return
+      markConversationMutated(conv.id)
       if (!conversationsRef.current.some((c) => c.id === conv.id)) {
         conversationsRef.current = [conv, ...conversationsRef.current]
       }
@@ -1196,24 +1511,188 @@ export function App() {
     }
   }
 
+  async function handleCreateGroup(name: string, memberIds: string[]) {
+    const current = sessionRef.current
+    if (!current) return
+    const epoch = sessionEpochRef.current
+    try {
+      const conv = await api.createGroupConversation(
+        current.token,
+        { name, member_ids: memberIds },
+        sessionAbortRef.current.signal,
+      )
+      if (epoch !== sessionEpochRef.current) return
+      markConversationMutated(conv.id)
+      conversationsRef.current = upsertConversation(conversationsRef.current, conv)
+      setConversations((prev) => upsertConversation(prev, conv))
+      groupModalOpenRef.current = false
+      setGroupModalOpen(false)
+      if (pushedGroupModalHistoryRef.current) {
+        pushedGroupModalHistoryRef.current = false
+        if (isMobileLayout() && !mobileChatOpenRef.current && !pushedChatHistoryRef.current) {
+          try {
+            window.history.replaceState({ messengerView: 'chat' }, '')
+            pushedChatHistoryRef.current = true
+          } catch {
+            // Ignore restricted history API
+          }
+        } else {
+          popHistoryEntries(1)
+        }
+      }
+      selectConversation(conv.id)
+    } catch (err) {
+      if (handleAuthError(err, epoch)) return
+      throw err
+    }
+  }
+
+  async function handleRenameGroup(convId: string, name: string) {
+    const current = sessionRef.current
+    if (!current) return
+    const epoch = sessionEpochRef.current
+    try {
+      const updated = await api.renameGroup(
+        current.token,
+        convId,
+        name,
+        sessionAbortRef.current.signal,
+      )
+      if (epoch !== sessionEpochRef.current) return
+      markConversationMutated(updated.id)
+      conversationsRef.current = upsertConversation(conversationsRef.current, updated)
+      setConversations((prev) => upsertConversation(prev, updated))
+    } catch (err) {
+      if (handleAuthError(err, epoch)) return
+      throw err
+    }
+  }
+
+  async function handleAddGroupMember(convId: string, userId: string) {
+    const current = sessionRef.current
+    if (!current) return
+    const epoch = sessionEpochRef.current
+    try {
+      const updated = await api.addGroupMember(
+        current.token,
+        convId,
+        { user_id: userId },
+        sessionAbortRef.current.signal,
+      )
+      if (epoch !== sessionEpochRef.current) return
+      markConversationMutated(updated.id)
+      conversationsRef.current = upsertConversation(conversationsRef.current, updated)
+      setConversations((prev) => upsertConversation(prev, updated))
+      refreshUsersIfMissing(updated.members)
+    } catch (err) {
+      if (handleAuthError(err, epoch)) return
+      throw err
+    }
+  }
+
+  async function handleRemoveGroupMember(convId: string, userId: string) {
+    const current = sessionRef.current
+    if (!current) return
+    const epoch = sessionEpochRef.current
+    const isLeaving = userId === current.user.id
+    const existing = conversationsRef.current.find((c) => c.id === convId)
+    if (isLeaving) {
+      selfLeftConvIdsRef.current.add(convId)
+    }
+    try {
+      const updated = await api.removeGroupMember(
+        current.token,
+        convId,
+        userId,
+        sessionAbortRef.current.signal,
+      )
+      if (epoch !== sessionEpochRef.current) return
+      if (isLeaving) {
+        const label = existing ? `"${groupNameFor(existing)}"` : 'the group'
+        removeConversationLocally(convId, `Left ${label}.`)
+      } else {
+        markConversationMutated(updated.id)
+        conversationsRef.current = upsertConversation(conversationsRef.current, updated)
+        setConversations((prev) => upsertConversation(prev, updated))
+      }
+    } catch (err) {
+      if (isLeaving) {
+        selfLeftConvIdsRef.current.delete(convId)
+      }
+      if (handleAuthError(err, epoch)) return
+      throw err
+    }
+  }
+
   function handleSelectConversation(convId: string) {
     selectConversation(convId)
   }
 
   function handleBackMobile() {
+    groupInfoOpenRef.current = false
+    setGroupInfoOpen(false)
     mobileChatOpenRef.current = false
     setMobileChatOpen(false)
     setLiveAnnouncement('')
+    let pops = 0
+    if (pushedGroupInfoHistoryRef.current) {
+      pushedGroupInfoHistoryRef.current = false
+      pops += 1
+    }
     if (pushedChatHistoryRef.current) {
       pushedChatHistoryRef.current = false
-      ignoringProgrammaticPopRef.current += 1
+      pops += 1
+    }
+    popHistoryEntries(pops)
+    focusConversationInSidebar(selectedConvRef.current)
+  }
+
+  function handleOpenGroupModal() {
+    if (!groupModalOpenRef.current && !pushedGroupModalHistoryRef.current) {
       try {
-        window.history.back()
+        window.history.pushState({ messengerView: 'group-modal' }, '')
+        pushedGroupModalHistoryRef.current = true
       } catch {
-        ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
+        // Ignore restricted history API
       }
     }
-    focusConversationInSidebar(selectedConvRef.current)
+    groupModalOpenRef.current = true
+    setGroupModalOpen(true)
+  }
+
+  function handleCloseGroupModal() {
+    groupModalOpenRef.current = false
+    setGroupModalOpen(false)
+    if (pushedGroupModalHistoryRef.current) {
+      pushedGroupModalHistoryRef.current = false
+      popHistoryEntries(1)
+    }
+    markVisibleConversationRead()
+  }
+
+  function handleOpenGroupInfo() {
+    const conv = conversationsRef.current.find((c) => c.id === selectedConvRef.current)
+    if (!conv || !isGroupConversation(conv)) return
+    if (!groupInfoOpenRef.current && !pushedGroupInfoHistoryRef.current) {
+      try {
+        window.history.pushState({ messengerView: 'group-info' }, '')
+        pushedGroupInfoHistoryRef.current = true
+      } catch {
+        // Ignore restricted history API
+      }
+    }
+    groupInfoOpenRef.current = true
+    setGroupInfoOpen(true)
+  }
+
+  function handleCloseGroupInfo() {
+    groupInfoOpenRef.current = false
+    setGroupInfoOpen(false)
+    if (pushedGroupInfoHistoryRef.current) {
+      pushedGroupInfoHistoryRef.current = false
+      popHistoryEntries(1)
+    }
+    markVisibleConversationRead()
   }
 
   function handleOpenParity() {
@@ -1234,12 +1713,7 @@ export function App() {
     setParityOpen(false)
     if (pushedParityHistoryRef.current) {
       pushedParityHistoryRef.current = false
-      ignoringProgrammaticPopRef.current += 1
-      try {
-        window.history.back()
-      } catch {
-        ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
-      }
+      popHistoryEntries(1)
     }
     markVisibleConversationRead()
   }
@@ -1304,7 +1778,7 @@ export function App() {
       conversation_id: conv.id,
       seq: 0,
       sender_id: current.user.id,
-      recipient_id: peerIdFor(conv, current.user.id),
+      recipient_id: conv.kind === 'direct' ? peerIdFor(conv, current.user.id) : null,
       content_type: 'text/plain',
       body,
       created_at: new Date().toISOString(),
@@ -1348,6 +1822,8 @@ export function App() {
       )
       if (epoch !== sessionEpochRef.current) return
       mergeIntoConversation(conv.id, [{ ...persisted, client_msg_id: clientMsgId }])
+      markConversationMutated(conv.id)
+      conversationsRef.current = applyLatestMessage(conversationsRef.current, persisted)
       setConversations((prev) => applyLatestMessage(prev, persisted))
     } catch (err) {
       if (handleAuthError(err, epoch)) return
@@ -1388,6 +1864,8 @@ export function App() {
       )
       if (epoch !== sessionEpochRef.current) return
       mergeIntoConversation(convId, [{ ...persisted, client_msg_id: clientMsgId }])
+      markConversationMutated(convId)
+      conversationsRef.current = applyLatestMessage(conversationsRef.current, persisted)
       setConversations((prev) => applyLatestMessage(prev, persisted))
     } catch (err) {
       handleAuthError(err, epoch)
@@ -1461,10 +1939,11 @@ export function App() {
 
   const selectedConv = conversations.find((c) => c.id === selectedConvId) ?? null
   const selectedMessages = selectedConv ? (messagesByConv[selectedConv.id] ?? []) : []
+  const anyOverlayOpen = parityOpen || groupModalOpen || groupInfoOpen
 
   return (
     <div className={`workspace ${mobileChatOpen ? 'mobile-chat-open' : ''}`}>
-      <div className="workspace-content" inert={parityOpen || undefined}>
+      <div className="workspace-content" inert={anyOverlayOpen || undefined}>
         <Sidebar
           key={session.user.id}
           me={session.user}
@@ -1479,9 +1958,8 @@ export function App() {
           searchInputRef={sidebarSearchRef}
           onSelectConversation={handleSelectConversation}
           onStartDirectChat={handleStartDirectChat}
-          onRefreshDirectory={async () => {
-            await refreshDirectoryAndConversations(session.token)
-          }}
+          onOpenCreateGroup={handleOpenGroupModal}
+          onRefreshDirectory={handleRefreshDirectory}
           onOpenParity={handleOpenParity}
           onLogout={handleLogout}
         />
@@ -1502,10 +1980,12 @@ export function App() {
           loadingHistory={selectedConv ? Boolean(loadingHistoryByConv[selectedConv.id]) : false}
           loadingOlder={selectedConv ? Boolean(loadingOlderByConv[selectedConv.id]) : false}
           historyError={selectedConv ? (historyErrorByConv[selectedConv.id] ?? null) : null}
+          groupInfoOpen={groupInfoOpen}
           onDraftChange={(val) => {
             if (selectedConv) handleDraftChange(selectedConv.id, val)
           }}
           onBackMobile={handleBackMobile}
+          onOpenGroupInfo={handleOpenGroupInfo}
           onLoadOlder={handleLoadOlder}
           onRefresh={async () => {
             if (selectedConv) {
@@ -1519,6 +1999,45 @@ export function App() {
           onDiscardMessage={handleDiscardMessage}
         />
       </div>
+
+      {notice && (
+        <div className="workspace-notice" role="status" aria-live="polite">
+          <span>{notice}</span>
+          <button
+            type="button"
+            className="workspace-notice-close"
+            aria-label="Dismiss notice"
+            onClick={dismissNotice}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {groupModalOpen && (
+        <GroupModal
+          me={session.user}
+          users={users}
+          onRefreshDirectory={handleRefreshDirectoryOnly}
+          onCreateGroup={handleCreateGroup}
+          onClose={handleCloseGroupModal}
+        />
+      )}
+
+      {groupInfoOpen && selectedConv && isGroupConversation(selectedConv) && (
+        <GroupInfoDrawer
+          key={selectedConv.id}
+          me={session.user}
+          conversation={selectedConv}
+          users={users}
+          usersById={usersById}
+          onRefreshDirectory={handleRefreshDirectoryOnly}
+          onRenameGroup={handleRenameGroup}
+          onAddMember={handleAddGroupMember}
+          onRemoveMember={handleRemoveGroupMember}
+          onClose={handleCloseGroupInfo}
+        />
+      )}
 
       <ParityDrawer
         key={session.token}

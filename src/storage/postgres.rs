@@ -5,8 +5,8 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::models::{
-    Attachment, AttachmentMeta, Conversation, ConversationKind, ConversationSummary, Message,
-    ReadCursor, Session, User, UserCredentials,
+    Attachment, AttachmentMeta, Conversation, ConversationKind, ConversationSummary,
+    MAX_GROUP_MEMBERS, Message, ReadCursor, Session, User, UserCredentials, utc_now_micros,
 };
 use crate::storage::{
     DeliveryUpdate, NewMessage, ReadCursorUpdate, StorageError, StorageResult,
@@ -259,7 +259,7 @@ impl PostgresStore {
         .await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
              FROM conversations
              WHERE direct_key = $1",
         )
@@ -303,15 +303,418 @@ impl PostgresStore {
             id: conv_id,
             kind,
             direct_key: row.get("direct_key"),
+            name: row.get("name"),
+            creator_id: row.get("creator_id"),
             members: member_rows.into_iter().map(|r| r.get("user_id")).collect(),
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
         })
     }
 
+    /// Creates a new group conversation and its initial members inside a single transaction.
+    pub async fn create_group_conversation(
+        &self,
+        conv: &Conversation,
+    ) -> StorageResult<Conversation> {
+        if conv.kind != ConversationKind::Group {
+            return Err(StorageError::InvalidInput(
+                "create_group_conversation requires kind = group".into(),
+            ));
+        }
+        if conv.direct_key.is_some() {
+            return Err(StorageError::InvalidInput(
+                "group conversation must not have a direct_key".into(),
+            ));
+        }
+        let name = conv.name.as_deref().ok_or_else(|| {
+            StorageError::InvalidInput("group conversation must have a name".into())
+        })?;
+        let creator_id = conv.creator_id.ok_or_else(|| {
+            StorageError::InvalidInput("group conversation must have a creator_id".into())
+        })?;
+
+        let mut members = conv.members.clone();
+        members.sort();
+        members.dedup();
+        if members.is_empty() || members.len() > MAX_GROUP_MEMBERS {
+            return Err(StorageError::InvalidInput(format!(
+                "group conversation must have between 1 and {MAX_GROUP_MEMBERS} members"
+            )));
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(
+            "INSERT INTO conversations (id, kind, direct_key, name, creator_id, last_seq, created_at)
+             VALUES ($1, 'group', NULL, $2, $3, $4, $5)",
+        )
+        .bind(conv.id)
+        .bind(name)
+        .bind(creator_id)
+        .bind(conv.last_seq)
+        .bind(conv.created_at)
+        .execute(&mut *tx)
+        .await?;
+
+        for &member_id in &members {
+            let role = if member_id == creator_id {
+                "owner"
+            } else {
+                "member"
+            };
+            sqlx::query(
+                "INSERT INTO conversation_members (conversation_id, user_id, joined_at, role)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (conversation_id, user_id) DO NOTHING",
+            )
+            .bind(conv.id)
+            .bind(member_id)
+            .bind(conv.created_at)
+            .bind(role)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+
+        Ok(Conversation {
+            id: conv.id,
+            kind: ConversationKind::Group,
+            direct_key: None,
+            name: Some(name.to_string()),
+            creator_id: Some(creator_id),
+            members,
+            last_seq: conv.last_seq,
+            created_at: conv.created_at,
+        })
+    }
+
+    /// Adds a user to a group conversation under a row lock, verifying that `actor_id`
+    /// is currently a member and the group owner, and enforcing `MAX_GROUP_MEMBERS`.
+    pub async fn add_conversation_member(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        target_user_id: Uuid,
+    ) -> StorageResult<Option<Conversation>> {
+        let mut tx = self.pool.begin().await?;
+
+        let row = sqlx::query(
+            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
+             FROM conversations
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+
+        let member_rows = sqlx::query(
+            "SELECT user_id FROM conversation_members
+             WHERE conversation_id = $1
+             ORDER BY user_id ASC",
+        )
+        .bind(conversation_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut members: Vec<Uuid> = member_rows.into_iter().map(|r| r.get("user_id")).collect();
+        members.sort();
+
+        if !members.contains(&actor_id) {
+            tx.rollback().await?;
+            return Err(StorageError::Forbidden(
+                "you are not a member of this conversation".into(),
+            ));
+        }
+
+        let kind_str: String = row.get("kind");
+        let kind = ConversationKind::try_from(kind_str.as_str())
+            .map_err(StorageError::InvalidInput)?;
+        if kind != ConversationKind::Group {
+            tx.rollback().await?;
+            return Err(StorageError::InvalidInput(
+                "cannot add members to a direct conversation".into(),
+            ));
+        }
+
+        let creator_id: Option<Uuid> = row.get("creator_id");
+        if creator_id != Some(actor_id) {
+            tx.rollback().await?;
+            return Err(StorageError::Forbidden(
+                "only the group owner can add members".into(),
+            ));
+        }
+
+        if !members.contains(&target_user_id) {
+            if members.len() >= MAX_GROUP_MEMBERS {
+                tx.rollback().await?;
+                return Err(StorageError::InvalidInput(format!(
+                    "group conversation cannot exceed {MAX_GROUP_MEMBERS} members"
+                )));
+            }
+            sqlx::query(
+                "INSERT INTO conversation_members (conversation_id, user_id, joined_at, role)
+                 VALUES ($1, $2, $3, 'member')
+                 ON CONFLICT (conversation_id, user_id) DO NOTHING",
+            )
+            .bind(conversation_id)
+            .bind(target_user_id)
+            .bind(utc_now_micros())
+            .execute(&mut *tx)
+            .await?;
+            members.push(target_user_id);
+            members.sort();
+        }
+
+        tx.commit().await?;
+
+        Ok(Some(Conversation {
+            id: row.get("id"),
+            kind,
+            direct_key: row.get("direct_key"),
+            name: row.get("name"),
+            creator_id,
+            members,
+            last_seq: row.get("last_seq"),
+            created_at: row.get("created_at"),
+        }))
+    }
+
+    /// Removes a member from a group conversation under a row lock, verifying that
+    /// `actor_id` is currently a member and either leaving themselves or the current
+    /// owner (`creator_id`). If the departing member is the owner and other members
+    /// remain, ownership is automatically promoted to the smallest remaining sorted
+    /// member ID; if the last member leaves, `creator_id` is cleared to `NULL`.
+    pub async fn remove_conversation_member(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        target_user_id: Uuid,
+    ) -> StorageResult<Option<Conversation>> {
+        let mut tx = self.pool.begin().await?;
+
+        let row = sqlx::query(
+            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
+             FROM conversations
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+
+        let existing_member_rows = sqlx::query(
+            "SELECT user_id FROM conversation_members
+             WHERE conversation_id = $1
+             ORDER BY user_id ASC",
+        )
+        .bind(conversation_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let existing_members: Vec<Uuid> = existing_member_rows
+            .into_iter()
+            .map(|r| r.get("user_id"))
+            .collect();
+
+        if !existing_members.contains(&actor_id) {
+            tx.rollback().await?;
+            return Err(StorageError::Forbidden(
+                "you are not a member of this conversation".into(),
+            ));
+        }
+
+        let kind_str: String = row.get("kind");
+        let kind = ConversationKind::try_from(kind_str.as_str())
+            .map_err(StorageError::InvalidInput)?;
+        if kind != ConversationKind::Group {
+            tx.rollback().await?;
+            return Err(StorageError::InvalidInput(
+                "cannot remove members from a direct conversation".into(),
+            ));
+        }
+
+        let mut creator_id: Option<Uuid> = row.get("creator_id");
+        if actor_id != target_user_id && creator_id != Some(actor_id) {
+            tx.rollback().await?;
+            return Err(StorageError::Forbidden(
+                "only the group owner can remove other members".into(),
+            ));
+        }
+
+        if !existing_members.contains(&target_user_id) {
+            tx.rollback().await?;
+            return Err(StorageError::NotFound(
+                "user is not a member of this conversation".into(),
+            ));
+        }
+
+        let deleted = sqlx::query(
+            "DELETE FROM conversation_members
+             WHERE conversation_id = $1 AND user_id = $2",
+        )
+        .bind(conversation_id)
+        .bind(target_user_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if deleted.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Err(StorageError::NotFound(
+                "user is not a member of this conversation".into(),
+            ));
+        }
+
+        let member_rows = sqlx::query(
+            "SELECT user_id FROM conversation_members
+             WHERE conversation_id = $1
+             ORDER BY user_id ASC",
+        )
+        .bind(conversation_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut members: Vec<Uuid> = member_rows.into_iter().map(|r| r.get("user_id")).collect();
+        members.sort();
+
+        if members.is_empty() {
+            if creator_id.is_some() {
+                sqlx::query("UPDATE conversations SET creator_id = NULL WHERE id = $1")
+                    .bind(conversation_id)
+                    .execute(&mut *tx)
+                    .await?;
+                creator_id = None;
+            }
+        } else if creator_id == Some(target_user_id)
+            && let Some(&new_owner) = members.first()
+        {
+            sqlx::query("UPDATE conversations SET creator_id = $2 WHERE id = $1")
+                .bind(conversation_id)
+                .bind(new_owner)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE conversation_members
+                 SET role = 'owner'
+                 WHERE conversation_id = $1 AND user_id = $2",
+            )
+            .bind(conversation_id)
+            .bind(new_owner)
+            .execute(&mut *tx)
+            .await?;
+            creator_id = Some(new_owner);
+        }
+
+        tx.commit().await?;
+
+        Ok(Some(Conversation {
+            id: row.get("id"),
+            kind,
+            direct_key: row.get("direct_key"),
+            name: row.get("name"),
+            creator_id,
+            members,
+            last_seq: row.get("last_seq"),
+            created_at: row.get("created_at"),
+        }))
+    }
+
+    /// Renames a group conversation under a row lock, verifying that `actor_id` is
+    /// currently a member and the group owner.
+    pub async fn rename_conversation(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        new_name: &str,
+    ) -> StorageResult<Option<Conversation>> {
+        let mut tx = self.pool.begin().await?;
+
+        let row = sqlx::query(
+            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
+             FROM conversations
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+
+        let member_rows = sqlx::query(
+            "SELECT user_id FROM conversation_members
+             WHERE conversation_id = $1
+             ORDER BY user_id ASC",
+        )
+        .bind(conversation_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut members: Vec<Uuid> = member_rows.into_iter().map(|r| r.get("user_id")).collect();
+        members.sort();
+
+        if !members.contains(&actor_id) {
+            tx.rollback().await?;
+            return Err(StorageError::Forbidden(
+                "you are not a member of this conversation".into(),
+            ));
+        }
+
+        let kind_str: String = row.get("kind");
+        let kind = ConversationKind::try_from(kind_str.as_str())
+            .map_err(StorageError::InvalidInput)?;
+        if kind != ConversationKind::Group {
+            tx.rollback().await?;
+            return Err(StorageError::InvalidInput(
+                "cannot rename a direct conversation".into(),
+            ));
+        }
+
+        let creator_id: Option<Uuid> = row.get("creator_id");
+        if creator_id != Some(actor_id) {
+            tx.rollback().await?;
+            return Err(StorageError::Forbidden(
+                "only the group owner can rename this conversation".into(),
+            ));
+        }
+
+        sqlx::query("UPDATE conversations SET name = $2 WHERE id = $1")
+            .bind(conversation_id)
+            .bind(new_name)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+
+        Ok(Some(Conversation {
+            id: row.get("id"),
+            kind,
+            direct_key: row.get("direct_key"),
+            name: Some(new_name.to_string()),
+            creator_id,
+            members,
+            last_seq: row.get("last_seq"),
+            created_at: row.get("created_at"),
+        }))
+    }
+
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
              FROM conversations
              WHERE id = $1",
         )
@@ -332,6 +735,8 @@ impl PostgresStore {
             id: row.get("id"),
             kind,
             direct_key: row.get("direct_key"),
+            name: row.get("name"),
+            creator_id: row.get("creator_id"),
             members,
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
@@ -340,7 +745,7 @@ impl PostgresStore {
 
     pub async fn list_user_conversations(&self, user_id: Uuid) -> StorageResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.direct_key, c.last_seq, c.created_at
+            "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id, c.last_seq, c.created_at
              FROM conversations c
              INNER JOIN conversation_members cm ON cm.conversation_id = c.id
              WHERE cm.user_id = $1
@@ -355,7 +760,7 @@ impl PostgresStore {
 
     pub async fn list_all_conversations(&self) -> StorageResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT id, kind, direct_key, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
              FROM conversations
              ORDER BY created_at ASC, id ASC",
         )
@@ -365,8 +770,45 @@ impl PostgresStore {
         self.rows_to_conversations(rows).await
     }
 
-    pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<Message> {
+    /// Persists a new message inside a `FOR UPDATE` conversation transaction, verifying
+    /// that `sender_id` is currently a member of the conversation and returning both the
+    /// committed [`Message`] and the authoritative post-lock sorted member list.
+    pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<(Message, Vec<Uuid>)> {
         let mut tx = self.pool.begin().await?;
+
+        let conv_exists = sqlx::query(
+            "SELECT id FROM conversations WHERE id = $1 FOR UPDATE",
+        )
+        .bind(new_msg.conversation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if conv_exists.is_none() {
+            tx.rollback().await?;
+            return Err(StorageError::NotFound(format!(
+                "conversation '{}' not found",
+                new_msg.conversation_id
+            )));
+        }
+
+        let member_rows = sqlx::query(
+            "SELECT user_id FROM conversation_members
+             WHERE conversation_id = $1
+             ORDER BY user_id ASC",
+        )
+        .bind(new_msg.conversation_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut members: Vec<Uuid> = member_rows.into_iter().map(|r| r.get("user_id")).collect();
+        members.sort();
+
+        if !members.contains(&new_msg.sender_id) {
+            tx.rollback().await?;
+            return Err(StorageError::Forbidden(
+                "you are not a member of this conversation".into(),
+            ));
+        }
 
         let attachment_meta = if let Some(att_id) = new_msg.attachment_id {
             let row = sqlx::query(
@@ -378,6 +820,7 @@ impl PostgresStore {
             .fetch_optional(&mut *tx)
             .await?;
             let Some(row) = row else {
+                tx.rollback().await?;
                 return Err(StorageError::NotFound(format!(
                     "attachment '{att_id}' not found"
                 )));
@@ -394,15 +837,8 @@ impl PostgresStore {
              RETURNING last_seq",
         )
         .bind(new_msg.conversation_id)
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-
-        let Some(seq_row) = seq_row else {
-            return Err(StorageError::NotFound(format!(
-                "conversation '{}' not found",
-                new_msg.conversation_id
-            )));
-        };
 
         let seq: i64 = seq_row.get("last_seq");
 
@@ -425,18 +861,21 @@ impl PostgresStore {
 
         tx.commit().await?;
 
-        Ok(Message {
-            id: new_msg.id,
-            conversation_id: new_msg.conversation_id,
-            seq,
-            sender_id: new_msg.sender_id,
-            recipient_id: new_msg.recipient_id,
-            content_type: new_msg.content_type.clone(),
-            body: new_msg.body.clone(),
-            attachment: attachment_meta,
-            created_at: new_msg.created_at,
-            delivered_at: None,
-        })
+        Ok((
+            Message {
+                id: new_msg.id,
+                conversation_id: new_msg.conversation_id,
+                seq,
+                sender_id: new_msg.sender_id,
+                recipient_id: new_msg.recipient_id,
+                content_type: new_msg.content_type.clone(),
+                body: new_msg.body.clone(),
+                attachment: attachment_meta,
+                created_at: new_msg.created_at,
+                delivered_at: None,
+            },
+            members,
+        ))
     }
 
     pub async fn get_message(&self, id: Uuid) -> StorageResult<Option<Message>> {
@@ -621,7 +1060,7 @@ impl PostgresStore {
             .await?;
 
         let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.direct_key, c.last_seq, c.created_at, cm.last_read_seq
+            "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id, c.last_seq, c.created_at, cm.last_read_seq
              FROM conversations c
              INNER JOIN conversation_members cm ON cm.conversation_id = c.id
              WHERE cm.user_id = $1
@@ -671,6 +1110,8 @@ impl PostgresStore {
                 id,
                 kind,
                 direct_key: row.get("direct_key"),
+                name: row.get("name"),
+                creator_id: row.get("creator_id"),
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),
@@ -924,6 +1365,8 @@ impl PostgresStore {
                 id,
                 kind,
                 direct_key: row.get("direct_key"),
+                name: row.get("name"),
+                creator_id: row.get("creator_id"),
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),
@@ -1009,7 +1452,7 @@ impl PostgresStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> StorageResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT id, kind, direct_key, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
              FROM conversations
              ORDER BY created_at ASC, id ASC",
         )
@@ -1050,6 +1493,8 @@ impl PostgresStore {
                 id,
                 kind,
                 direct_key: row.get("direct_key"),
+                name: row.get("name"),
+                creator_id: row.get("creator_id"),
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),

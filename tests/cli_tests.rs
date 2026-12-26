@@ -1080,3 +1080,524 @@ async fn cli_end_to_end_tls_ca_cert_password_sources_and_encrypted_storage() {
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
 }
+
+async fn read_line_matching(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    needle: &str,
+    label: &str,
+) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for {label} containing {needle:?}; seen lines: {seen:?}"
+        );
+        let line = tokio::time::timeout(remaining, lines.next_line())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("timed out waiting for {label} containing {needle:?}; seen lines: {seen:?}")
+            })
+            .expect("read child stdout")
+            .unwrap_or_else(|| {
+                panic!("EOF on {label} before seeing {needle:?}; seen lines: {seen:?}")
+            });
+        if line.contains(needle) {
+            return line;
+        }
+        seen.push(line);
+    }
+}
+
+#[tokio::test]
+async fn cli_group_lifecycle_messaging_images_and_permissions() {
+    let srv = CliTestServer::start().await;
+
+    let alice_reg = srv
+        .run_json(&["--server", &srv.base_url, "--profile", "alice", "register", "alice"])
+        .await;
+    let bob_reg = srv
+        .run_json(&["--server", &srv.base_url, "--profile", "bob", "register", "bob"])
+        .await;
+    let carol_reg = srv
+        .run_json(&["--server", &srv.base_url, "--profile", "carol", "register", "carol"])
+        .await;
+    let _dave_reg = srv
+        .run_json(&["--server", &srv.base_url, "--profile", "dave", "register", "dave"])
+        .await;
+
+    let alice_id = alice_reg["user"]["id"].as_str().unwrap().to_string();
+    let bob_id = bob_reg["user"]["id"].as_str().unwrap().to_string();
+    let carol_id = carol_reg["user"]["id"].as_str().unwrap().to_string();
+
+    // 1. Create a 1-1 DM so we can verify `group list` excludes DMs and `conversations` distinguishes both.
+    srv.run_ok(&["--profile", "alice", "send", "@bob", "Direct ping"])
+        .await;
+
+    // 2. Create a group using both `@username` and bare `username` arguments.
+    let created = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "group",
+            "create",
+            "Design",
+            "@bob",
+            "carol",
+        ])
+        .await;
+    assert_eq!(created["kind"], "group");
+    assert_eq!(created["name"], "Design");
+    assert_eq!(created["creator_id"], alice_id);
+    assert_eq!(created["members"].as_array().unwrap().len(), 3);
+    let group_id = created["id"].as_str().unwrap().to_string();
+
+    // 3. `group list` shows ONLY group conversations (not the 1-1 DM).
+    let group_list_json = srv
+        .run_json(&["--profile", "alice", "group", "list"])
+        .await;
+    let groups_arr = group_list_json["groups"].as_array().unwrap();
+    assert_eq!(groups_arr.len(), 1);
+    assert_eq!(groups_arr[0]["id"], group_id);
+    assert_eq!(groups_arr[0]["name"], "Design");
+
+    let group_list_human = srv.run_ok(&["--profile", "alice", "group", "list"]).await;
+    assert!(group_list_human.contains("Design"), "got: {group_list_human}");
+    assert!(group_list_human.contains(&group_id), "got: {group_list_human}");
+    assert!(!group_list_human.contains("@bob"), "1-1 DM leaked into group list: {group_list_human}");
+
+    // 4. `group members` resolves case-insensitively and marks the owner.
+    let members_human = srv
+        .run_ok(&["--profile", "bob", "group", "members", "design"])
+        .await;
+    assert!(members_human.contains("@alice (owner)"), "got: {members_human}");
+    assert!(members_human.contains("@bob"), "got: {members_human}");
+    assert!(members_human.contains("@carol"), "got: {members_human}");
+
+    let members_json = srv
+        .run_json(&["--profile", "bob", "group", "members", &group_id])
+        .await;
+    assert_eq!(members_json["conversation_id"], group_id);
+    assert_eq!(members_json["creator_id"], alice_id);
+    assert_eq!(members_json["members"].as_array().unwrap().len(), 3);
+
+    // 5. Send text & lossless image to the group via `--group`.
+    let m1 = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "send",
+            "--group",
+            "Design",
+            "Kickoff",
+            "at",
+            "2pm",
+        ])
+        .await;
+    assert_eq!(m1["seq"], 1);
+    assert_eq!(m1["body"], "Kickoff at 2pm");
+    assert!(m1["recipient_id"].is_null());
+
+    let m2 = srv
+        .run_json(&["--profile", "bob", "send", "--group", "design", "Sounds good!"])
+        .await;
+    assert_eq!(m2["seq"], 2);
+    assert_eq!(m2["body"], "Sounds good!");
+
+    // Lossless binary PNG send to group + byte-for-byte download by carol.
+    let tmp = TempDir::new().expect("tempdir for group image");
+    let src_img = tmp.path().join("group_spec.png");
+    let dst_img = tmp.path().join("group_spec_dl.png");
+    let mut original = Vec::with_capacity(65_536);
+    original.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    for b in 0u8..=255 {
+        original.push(b);
+    }
+    let mut prng: u32 = 0xCAFEBABE;
+    while original.len() < 65_536 {
+        prng = prng.wrapping_mul(1664525).wrapping_add(1013904223);
+        original.push((prng >> 24) as u8);
+    }
+    std::fs::write(&src_img, &original).unwrap();
+    let expected_sha256 = messenger_server::models::sha256_hex(&original);
+
+    let m3 = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "send",
+            "--group",
+            "Design",
+            "--image",
+            src_img.to_str().unwrap(),
+            "Spec diagram",
+        ])
+        .await;
+    assert_eq!(m3["seq"], 3);
+    assert_eq!(m3["body"], "Spec diagram");
+    assert_eq!(m3["attachment"]["sha256"], expected_sha256);
+    assert_eq!(m3["attachment"]["byte_size"], original.len());
+    let att_id = m3["attachment"]["id"].as_str().unwrap().to_string();
+
+    let dl = srv
+        .run_json(&[
+            "--profile",
+            "carol",
+            "download",
+            &att_id,
+            "-o",
+            dst_img.to_str().unwrap(),
+        ])
+        .await;
+    assert_eq!(dl["sha256"], expected_sha256);
+    assert_eq!(
+        std::fs::read(&dst_img).unwrap(),
+        original,
+        "group image download must match original byte-for-byte"
+    );
+
+    // 6. `conversations` distinguishes 1-1 DM vs `[group] Design (3 members)` and shows `@sender:` preview.
+    let bob_convs_human = srv.run_ok(&["--profile", "bob", "conversations"]).await;
+    assert!(bob_convs_human.contains("@alice"), "got: {bob_convs_human}");
+    assert!(
+        bob_convs_human.contains("[group] Design (3 members)"),
+        "got: {bob_convs_human}"
+    );
+    assert!(
+        bob_convs_human.contains("@alice: [image: group_spec.png]"),
+        "got: {bob_convs_human}"
+    );
+
+    // Before reading history, carol has unread_count == 3 on the group.
+    let carol_groups_before = srv.run_json(&["--profile", "carol", "group", "list"]).await;
+    assert_eq!(carol_groups_before["groups"][0]["unread_count"], 3);
+
+    // 7. `history --group` shows `@sender` on every group message, omits 1-1 `✓`/`✓✓`, and advances read cursor.
+    let hist_human = srv
+        .run_ok(&["--profile", "carol", "history", "--group", "Design"])
+        .await;
+    assert!(hist_human.contains("@alice: Kickoff at 2pm"), "got: {hist_human}");
+    assert!(hist_human.contains("@bob: Sounds good!"), "got: {hist_human}");
+    assert!(hist_human.contains("@alice: [image: group_spec.png"), "got: {hist_human}");
+    assert!(!hist_human.contains('✓'), "group history must not display 1-1 receipts: {hist_human}");
+
+    let carol_groups_after = srv.run_json(&["--profile", "carol", "group", "list"]).await;
+    assert_eq!(carol_groups_after["groups"][0]["unread_count"], 0);
+    assert_eq!(carol_groups_after["groups"][0]["last_read_seq"], 3);
+
+    // Test `--before` pagination alias on `history --group`.
+    let hist_page = srv
+        .run_json(&[
+            "--profile",
+            "carol",
+            "history",
+            "--group",
+            "Design",
+            "--limit",
+            "1",
+            "--before",
+            "3",
+        ])
+        .await;
+    assert_eq!(hist_page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(hist_page["messages"][0]["seq"], 2);
+
+    // 8. `group rename`: non-owner fails cleanly, owner succeeds.
+    let non_owner_rename = srv
+        .cmd()
+        .args(["--profile", "bob", "group", "rename", "Design", "Hijacked"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!non_owner_rename.status.success());
+
+    let renamed = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "group",
+            "rename",
+            "Design",
+            "Product Design",
+        ])
+        .await;
+    assert_eq!(renamed["name"], "Product Design");
+
+    // 9. `group add` & `group remove`: owner adds dave, dave can read, owner removes dave, dave fails cleanly.
+    let added = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "group",
+            "add",
+            "Product Design",
+            "@dave",
+        ])
+        .await;
+    assert_eq!(added["members"].as_array().unwrap().len(), 4);
+
+    let dave_hist_ok = srv
+        .run_json(&["--profile", "dave", "history", "--group", "Product Design"])
+        .await;
+    assert_eq!(dave_hist_ok["messages"].as_array().unwrap().len(), 3);
+
+    let removed = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "group",
+            "remove",
+            "Product Design",
+            "@dave",
+        ])
+        .await;
+    assert_eq!(removed["members"].as_array().unwrap().len(), 3);
+
+    // Removed member gets clean error on subsequent `history --group` and `send --group` (both by ID and name).
+    for bad_args in [
+        vec!["--profile", "dave", "history", "--group", &group_id],
+        vec!["--profile", "dave", "send", "--group", &group_id, "blocked"],
+        vec!["--profile", "dave", "history", "--group", "Product Design"],
+    ] {
+        let res = srv.cmd().args(&bad_args).output().await.unwrap();
+        assert!(
+            !res.status.success(),
+            "expected removed member to fail for {bad_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("error:"),
+            "expected clean error message, got: {stderr}"
+        );
+    }
+
+    // 10. Ambiguous group name resolution fails clearly listing both matching IDs.
+    let dup1 = srv
+        .run_json(&["--profile", "alice", "group", "create", "Standup", "@bob"])
+        .await;
+    let dup2 = srv
+        .run_json(&["--profile", "alice", "group", "create", "Standup", "@carol"])
+        .await;
+    let dup1_id = dup1["id"].as_str().unwrap();
+    let dup2_id = dup2["id"].as_str().unwrap();
+
+    let ambig = srv
+        .cmd()
+        .args(["--profile", "alice", "group", "members", "Standup"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!ambig.status.success());
+    let ambig_err = String::from_utf8_lossy(&ambig.stderr);
+    assert!(
+        ambig_err.contains("ambiguous")
+            && ambig_err.contains(dup1_id)
+            && ambig_err.contains(dup2_id),
+        "expected ambiguous error listing both IDs, got: {ambig_err}"
+    );
+
+    // Disambiguating by UUID succeeds.
+    let disambig = srv
+        .run_json(&["--profile", "alice", "group", "members", dup1_id])
+        .await;
+    assert_eq!(disambig["conversation_id"], dup1_id);
+
+    // 11. `group leave` by owner transfers ownership deterministically to smallest remaining member UUID.
+    let expected_new_owner = if Uuid::parse_str(&bob_id).unwrap() < Uuid::parse_str(&carol_id).unwrap()
+    {
+        ("bob", bob_id.clone())
+    } else {
+        ("carol", carol_id.clone())
+    };
+
+    let left = srv
+        .run_json(&["--profile", "alice", "group", "leave", "Product Design"])
+        .await;
+    assert_eq!(left["members"].as_array().unwrap().len(), 2);
+    assert_eq!(left["creator_id"], expected_new_owner.1);
+
+    let members_after_leave = srv
+        .run_ok(&[
+            "--profile",
+            expected_new_owner.0,
+            "group",
+            "members",
+            "Product Design",
+        ])
+        .await;
+    assert!(
+        members_after_leave.contains(&format!("@{} (owner)", expected_new_owner.0)),
+        "expected new owner marker, got: {members_after_leave}"
+    );
+
+    // New owner can now rename the group.
+    let renamed_by_new_owner = srv
+        .run_json(&[
+            "--profile",
+            expected_new_owner.0,
+            "group",
+            "rename",
+            "Product Design",
+            "Design v2",
+        ])
+        .await;
+    assert_eq!(renamed_by_new_owner["name"], "Design v2");
+
+    // 12. Full PostgreSQL <-> db-engine 1-to-1 parity audit must pass.
+    let audit_out = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--json", "--server", &srv.base_url, "admin", "audit"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        audit_out.status.success(),
+        "admin audit failed: {}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert_eq!(audit["in_sync"], true);
+}
+
+#[tokio::test]
+async fn cli_group_interactive_chat_and_live_watch_events() {
+    let srv = CliTestServer::start().await;
+
+    srv.run_ok(&["--server", &srv.base_url, "--profile", "alice", "register", "alice"])
+        .await;
+    srv.run_ok(&["--server", &srv.base_url, "--profile", "bob", "register", "bob"])
+        .await;
+    srv.run_ok(&["--server", &srv.base_url, "--profile", "carol", "register", "carol"])
+        .await;
+
+    srv.run_json(&[
+        "--profile",
+        "alice",
+        "group",
+        "create",
+        "Alpha",
+        "@bob",
+        "@carol",
+    ])
+    .await;
+
+    // Start Carol's human-readable `watch` stream.
+    let mut carol_watch = srv
+        .cmd()
+        .args(["--profile", "carol", "watch"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn carol watch");
+    let mut carol_lines = BufReader::new(carol_watch.stdout.take().unwrap()).lines();
+    read_line_matching(&mut carol_lines, "connected as @carol", "carol watch").await;
+
+    // Start Bob's interactive `chat --group Alpha --history 0`.
+    let mut bob_chat = srv
+        .cmd()
+        .args(["--profile", "bob", "chat", "--group", "Alpha", "--history", "0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bob group chat");
+    let mut bob_stdin = bob_chat.stdin.take().unwrap();
+    let mut bob_lines = BufReader::new(bob_chat.stdout.take().unwrap()).lines();
+    read_line_matching(
+        &mut bob_lines,
+        "chatting in [group] Alpha (3 members)",
+        "bob chat",
+    )
+    .await;
+
+    // Alice sends a group message -> both Carol's `watch` and Bob's `chat --group` receive it live.
+    srv.run_ok(&[
+        "--profile",
+        "alice",
+        "send",
+        "--group",
+        "Alpha",
+        "Welcome everyone!",
+    ])
+    .await;
+
+    let carol_msg = read_line_matching(
+        &mut carol_lines,
+        "[Alpha] @alice: Welcome everyone!",
+        "carol watch group msg",
+    )
+    .await;
+    assert!(carol_msg.contains("[Alpha] @alice: Welcome everyone!"));
+
+    let bob_msg = read_line_matching(
+        &mut bob_lines,
+        "@alice: Welcome everyone!",
+        "bob chat group msg",
+    )
+    .await;
+    assert!(!bob_msg.contains('✓'));
+
+    // Bob types a live message in his interactive group chat -> Carol sees `[Alpha] @bob: ...`.
+    bob_stdin.write_all(b"Hi from group chat!\n").await.unwrap();
+    bob_stdin.flush().await.unwrap();
+
+    read_line_matching(
+        &mut carol_lines,
+        "[Alpha] @bob: Hi from group chat!",
+        "carol watch bob msg",
+    )
+    .await;
+
+    // Alice renames the group -> both Bob (`chat --group`) and Carol (`watch`) see ConversationUpdated notice.
+    srv.run_ok(&["--profile", "alice", "group", "rename", "Alpha", "Beta"])
+        .await;
+
+    read_line_matching(
+        &mut carol_lines,
+        "[group updated] [Beta]",
+        "carol watch rename",
+    )
+    .await;
+    read_line_matching(
+        &mut bob_lines,
+        "[group updated] renamed to \"Beta\"",
+        "bob chat rename",
+    )
+    .await;
+
+    // Alice removes Bob -> Bob's interactive `chat --group` notifies him and exits gracefully (status 0).
+    srv.run_ok(&["--profile", "alice", "group", "remove", "Beta", "@bob"])
+        .await;
+
+    read_line_matching(
+        &mut bob_lines,
+        "[group removed]",
+        "bob chat removal notice",
+    )
+    .await;
+    drop(bob_stdin);
+    let bob_status = tokio::time::timeout(Duration::from_secs(5), bob_chat.wait())
+        .await
+        .expect("timed out waiting for bob chat graceful exit")
+        .expect("wait bob chat");
+    assert!(
+        bob_status.success(),
+        "bob chat should exit cleanly (code 0) when removed from group, got {bob_status:?}"
+    );
+
+    // Alice removes Carol -> Carol's `watch` prints `[group removed] [Beta]`.
+    srv.run_ok(&["--profile", "alice", "group", "remove", "Beta", "@carol"])
+        .await;
+    read_line_matching(
+        &mut carol_lines,
+        "[group removed] [Beta]",
+        "carol watch removal",
+    )
+    .await;
+
+    let _ = carol_watch.kill().await;
+    let _ = carol_watch.wait().await;
+}
+

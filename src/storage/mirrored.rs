@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
@@ -14,7 +14,7 @@ use crate::models::{
     Attachment, AttachmentMeta, Conversation, ConversationSummary, Message, ReadCursor, Session,
     User, UserCredentials, sha256_hex, utc_now_micros,
 };
-use crate::storage::custom_db::{CustomDbStore, MirrorWrite, ops};
+use crate::storage::custom_db::{CustomDbStore, MirrorWrite, PendingWrite, ops};
 use crate::storage::postgres::PostgresStore;
 use crate::storage::{
     AuditDiscrepancy, AuditReport, DeliveryUpdate, DiscrepancyEvent, DiscrepancyKind, MirrorMode,
@@ -78,6 +78,28 @@ impl TelemetryState {
 }
 
 type Telemetry = Arc<Mutex<TelemetryState>>;
+type ConvLockMap = Arc<Mutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>>;
+
+struct ConvLockGuard {
+    conversation_id: Uuid,
+    locks: ConvLockMap,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for ConvLockGuard {
+    fn drop(&mut self) {
+        // Release the async mutex before touching the map so waiters proceed
+        // immediately, then prune the weak entry if no strong references remain.
+        drop(self.guard.take());
+        if let Ok(mut map) = self.locks.lock()
+            && map
+                .get(&self.conversation_id)
+                .is_some_and(|w| w.strong_count() == 0)
+        {
+            map.remove(&self.conversation_id);
+        }
+    }
+}
 
 /// Dual-storage coordinator: PostgreSQL is the authoritative source of truth, and
 /// writes are mirrored 1-for-1 into `whuang602/database` (`db-engine`) according to
@@ -88,6 +110,9 @@ type Telemetry = Arc<Mutex<TelemetryState>>;
 ///   committed but the mirror write unsubmitted.
 /// - Mirror writes are applied by `CustomDbStore`'s single FIFO worker thread, so
 ///   dependent writes (create message → mark delivered) are applied in order.
+/// - Per-conversation mutations and message/read-cursor updates serialize
+///   `(PostgreSQL tx + custom_db FIFO enqueue)` under a weak-ref per-conversation
+///   lock so PG commit order is always identical to `db-engine` FIFO order.
 /// - Reads (in `Sync`/`Async` mode) are shadow-verified against `db-engine`. Any
 ///   error or divergence is logged and recorded in (redacted, size-bounded)
 ///   telemetry without failing the user-facing request.
@@ -124,6 +149,7 @@ pub struct MirroredStore {
     cipher: Option<DataCipher>,
     telemetry: Telemetry,
     audit_permit: Arc<Semaphore>,
+    conv_locks: ConvLockMap,
 }
 
 impl MirroredStore {
@@ -149,6 +175,7 @@ impl MirroredStore {
             cipher: None,
             telemetry: Arc::new(Mutex::new(TelemetryState::new(max_discrepancies))),
             audit_permit: Arc::new(Semaphore::new(1)),
+            conv_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -541,6 +568,143 @@ impl MirroredStore {
         .await
     }
 
+    pub async fn create_group_conversation(
+        &self,
+        conv: &Conversation,
+    ) -> StorageResult<Conversation> {
+        let this = self.clone();
+        let conv = conv.clone();
+        detached(async move {
+            let t0 = Instant::now();
+            let canonical = this.postgres.create_group_conversation(&conv).await?;
+            let pg_elapsed = t0.elapsed();
+            this.mirror_write(
+                "create_group_conversation",
+                canonical.id.to_string(),
+                pg_elapsed,
+                MirrorWrite::PutConversation(canonical.clone()),
+            )
+            .await;
+            Ok(canonical)
+        })
+        .await
+    }
+
+    pub async fn add_conversation_member(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        target_user_id: Uuid,
+    ) -> StorageResult<Option<Conversation>> {
+        let this = self.clone();
+        detached(async move {
+            let conv_guard = this.lock_conversation(conversation_id).await;
+            let t0 = Instant::now();
+            let updated = this
+                .postgres
+                .add_conversation_member(conversation_id, actor_id, target_user_id)
+                .await?;
+            let pg_elapsed = t0.elapsed();
+            let pending = match updated.as_ref() {
+                Some(canonical) => {
+                    this.enqueue_mirror_write(MirrorWrite::PutConversation(canonical.clone()))
+                        .await
+                }
+                None => None,
+            };
+            drop(conv_guard);
+            if let Some(pending) = pending {
+                this.finish_mirror_write(
+                    "add_conversation_member",
+                    format!("{conversation_id}:{target_user_id}"),
+                    pg_elapsed,
+                    pending,
+                )
+                .await;
+            }
+            Ok(updated)
+        })
+        .await
+    }
+
+    pub async fn remove_conversation_member(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        target_user_id: Uuid,
+    ) -> StorageResult<Option<Conversation>> {
+        let this = self.clone();
+        detached(async move {
+            let conv_guard = this.lock_conversation(conversation_id).await;
+            let t0 = Instant::now();
+            let updated = this
+                .postgres
+                .remove_conversation_member(conversation_id, actor_id, target_user_id)
+                .await?;
+            let pg_elapsed = t0.elapsed();
+            let pending = match updated.as_ref() {
+                Some(canonical) => {
+                    this.enqueue_mirror_write(MirrorWrite::RemoveConversationMember {
+                        conversation: canonical.clone(),
+                        removed_user_id: target_user_id,
+                    })
+                    .await
+                }
+                None => None,
+            };
+            drop(conv_guard);
+            if let Some(pending) = pending {
+                this.finish_mirror_write(
+                    "remove_conversation_member",
+                    format!("{conversation_id}:{target_user_id}"),
+                    pg_elapsed,
+                    pending,
+                )
+                .await;
+            }
+            Ok(updated)
+        })
+        .await
+    }
+
+    pub async fn rename_conversation(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        new_name: &str,
+    ) -> StorageResult<Option<Conversation>> {
+        let this = self.clone();
+        let new_name = new_name.to_string();
+        detached(async move {
+            let conv_guard = this.lock_conversation(conversation_id).await;
+            let t0 = Instant::now();
+            let updated = this
+                .postgres
+                .rename_conversation(conversation_id, actor_id, &new_name)
+                .await?;
+            let pg_elapsed = t0.elapsed();
+            let pending = match updated.as_ref() {
+                Some(canonical) => {
+                    this.enqueue_mirror_write(MirrorWrite::PutConversation(canonical.clone()))
+                        .await
+                }
+                None => None,
+            };
+            drop(conv_guard);
+            if let Some(pending) = pending {
+                this.finish_mirror_write(
+                    "rename_conversation",
+                    conversation_id.to_string(),
+                    pg_elapsed,
+                    pending,
+                )
+                .await;
+            }
+            Ok(updated)
+        })
+        .await
+    }
+
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
         let t0 = Instant::now();
         let pg_val = self.postgres.get_conversation(id).await?;
@@ -598,6 +762,7 @@ impl MirroredStore {
     ) -> StorageResult<Option<ReadCursorUpdate>> {
         let this = self.clone();
         detached(async move {
+            let conv_guard = this.lock_conversation(conversation_id).await;
             let t0 = Instant::now();
             let update = this
                 .postgres
@@ -605,15 +770,21 @@ impl MirroredStore {
                 .await?;
             let pg_elapsed = t0.elapsed();
 
-            if let Some(ref update) = update
-                && update.advanced
-            {
-                let cursor = update.cursor.clone();
-                this.mirror_write(
+            let pending = match update.as_ref() {
+                Some(u) if u.advanced => {
+                    this.enqueue_mirror_write(MirrorWrite::PutReadCursor(u.cursor.clone()))
+                        .await
+                }
+                _ => None,
+            };
+            drop(conv_guard);
+
+            if let Some(pending) = pending {
+                this.finish_mirror_write(
                     "mark_conversation_read",
                     format!("{conversation_id}:{user_id}"),
                     pg_elapsed,
-                    MirrorWrite::PutReadCursor(cursor),
+                    pending,
                 )
                 .await;
             }
@@ -646,7 +817,10 @@ impl MirroredStore {
 
     // ---- Messages ----
 
-    pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<Message> {
+    pub async fn create_message(
+        &self,
+        new_msg: &NewMessage,
+    ) -> StorageResult<(Message, Vec<Uuid>)> {
         let this = self.clone();
         let mut stored_msg = new_msg.clone();
         if let Some(ref cipher) = this.cipher {
@@ -657,17 +831,24 @@ impl MirroredStore {
             stored_msg.body = crate::crypto::encode_plaintext_body_for_storage(&stored_msg.body);
         }
         detached(async move {
+            let conv_guard = this.lock_conversation(stored_msg.conversation_id).await;
             let t0 = Instant::now();
-            let canonical = this.postgres.create_message(&stored_msg).await?;
+            let (canonical, members) = this.postgres.create_message(&stored_msg).await?;
             let pg_elapsed = t0.elapsed();
-            this.mirror_write(
-                "create_message",
-                canonical.id.to_string(),
-                pg_elapsed,
-                MirrorWrite::PutMessage(canonical.clone()),
-            )
-            .await;
-            this.decrypt_message(canonical)
+            let pending = this
+                .enqueue_mirror_write(MirrorWrite::PutMessage(canonical.clone()))
+                .await;
+            drop(conv_guard);
+            if let Some(pending) = pending {
+                this.finish_mirror_write(
+                    "create_message",
+                    canonical.id.to_string(),
+                    pg_elapsed,
+                    pending,
+                )
+                .await;
+            }
+            Ok((this.decrypt_message(canonical)?, members))
         })
         .await
     }
@@ -1192,6 +1373,65 @@ impl MirroredStore {
 
     // ---- Internal mirroring helpers ----
 
+    /// Acquires the per-conversation ordering lock so PostgreSQL commit order and
+    /// `db-engine` FIFO enqueue order are identical for every conversation.
+    ///
+    /// Uses weak references in `conv_locks` with drop-time cleanup and periodic
+    /// pruning so idle conversations never leak memory.
+    async fn lock_conversation(&self, conversation_id: Uuid) -> ConvLockGuard {
+        let mutex = {
+            let mut map = self.conv_locks.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 1024 {
+                map.retain(|_, weak| weak.strong_count() > 0);
+            }
+            if let Some(existing) = map.get(&conversation_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(conversation_id, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        let guard = mutex.lock_owned().await;
+        ConvLockGuard {
+            conversation_id,
+            locks: Arc::clone(&self.conv_locks),
+            guard: Some(guard),
+        }
+    }
+
+    /// Enqueues a mirrored write onto the `db-engine` FIFO channel without waiting
+    /// for disk fsync. Returns `None` when mirroring is disabled.
+    async fn enqueue_mirror_write(&self, write: MirrorWrite) -> Option<PendingWrite> {
+        if !self.mode.mirrors_writes() {
+            return None;
+        }
+        let mut pending = self.custom_db.submit_write(write);
+        pending.ensure_enqueued().await;
+        Some(pending)
+    }
+
+    /// Awaits (or spawns, in `Async` mode) completion of an already-enqueued
+    /// mirrored write and records its outcome in telemetry.
+    async fn finish_mirror_write(
+        &self,
+        operation: &'static str,
+        key_or_id: String,
+        pg_elapsed: Duration,
+        pending: PendingWrite,
+    ) {
+        if self.mode == MirrorMode::Async && pending.is_enqueued() {
+            let telemetry = Arc::clone(&self.telemetry);
+            tokio::spawn(async move {
+                let (res, custom_elapsed) = pending.wait().await;
+                record_write(&telemetry, operation, key_or_id, pg_elapsed, custom_elapsed, res);
+            });
+        } else {
+            let (res, custom_elapsed) = pending.wait().await;
+            record_write(&self.telemetry, operation, key_or_id, pg_elapsed, custom_elapsed, res);
+        }
+    }
+
     /// Submits a mirrored write and records its outcome in telemetry.
     ///
     /// Callers run inside a detached task (see [`detached`]), and the write is
@@ -1210,16 +1450,8 @@ impl MirroredStore {
             return;
         }
         let pending = self.custom_db.submit_write(write);
-        if self.mode == MirrorMode::Async && pending.is_enqueued() {
-            let telemetry = Arc::clone(&self.telemetry);
-            tokio::spawn(async move {
-                let (res, custom_elapsed) = pending.wait().await;
-                record_write(&telemetry, operation, key_or_id, pg_elapsed, custom_elapsed, res);
-            });
-        } else {
-            let (res, custom_elapsed) = pending.wait().await;
-            record_write(&self.telemetry, operation, key_or_id, pg_elapsed, custom_elapsed, res);
-        }
+        self.finish_mirror_write(operation, key_or_id, pg_elapsed, pending)
+            .await;
     }
 
     /// Runs `f` on the custom DB worker and verifies its result against the
@@ -1575,6 +1807,8 @@ mod tests {
                 id: conv_id,
                 kind: ConversationKind::Direct,
                 direct_key: Some(format!("{alice}:{bob}")),
+                name: None,
+                creator_id: None,
                 members: vec![alice, bob],
                 last_seq: 1,
                 created_at: utc_now_micros(),

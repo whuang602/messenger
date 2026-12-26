@@ -1,16 +1,25 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import type { UiMessage } from './types.ts'
+import type { Conversation, UiMessage, User } from './types.ts'
 import {
   ADMIN_TOKEN_STORAGE_KEY,
+  MAX_GROUP_MEMBERS,
+  MAX_GROUP_NAME_BYTES,
+  MAX_GROUP_NAME_CHARS,
+  MAX_GROUP_SELECTABLE_PEERS,
+  conversationDisplayName,
   formatBytes,
   formatConversationPreview,
   formatDateDivider,
   formatRelativeDate,
+  groupNameFor,
   hasOlderMessages,
   initialsFor,
+  isGroupConversation,
   isSameCalendarDay,
+  matchesConversationQuery,
   mergeMessages,
+  mergeRefreshedConversations,
   persistedSeqBounds,
   safeStorageGet,
   safeStorageRemove,
@@ -18,7 +27,9 @@ import {
   shouldGroupWithPrevious,
   shouldLoadInitialHistoryPage,
   shouldShowMessageMeta,
+  upsertConversation,
   utf8ByteLength,
+  validateGroupName,
 } from './utils.ts'
 
 function msg(partial: Partial<UiMessage> & { id: string; seq: number }): UiMessage {
@@ -264,6 +275,7 @@ describe('text helpers', () => {
   it('derives initials', () => {
     assert.equal(initialsFor('alice'), 'AL')
     assert.equal(initialsFor('bob.smith'), 'BS')
+    assert.equal(initialsFor('Core Engineering'), 'CE')
     assert.equal(initialsFor('  '), '?')
   })
 
@@ -272,5 +284,227 @@ describe('text helpers', () => {
     assert.equal(formatBytes(512), '512 B')
     assert.equal(formatBytes(2048), '2.0 KB')
     assert.equal(formatBytes(3 * 1024 * 1024), '3.00 MB')
+  })
+})
+
+describe('group conversation helpers', () => {
+  const usersById: Record<string, User> = {
+    u1: { id: 'u1', username: 'alice', created_at: '2026-01-01T00:00:00Z' },
+    u2: { id: 'u2', username: 'bob', created_at: '2026-01-01T00:00:00Z' },
+    u3: { id: 'u3', username: 'charlie', created_at: '2026-01-01T00:00:00Z' },
+  }
+
+  const groupConv: Conversation = {
+    id: 'g1',
+    kind: 'group',
+    name: 'Core Engineering',
+    creator_id: 'u1',
+    direct_key: null,
+    members: ['u1', 'u2', 'u3'],
+    last_seq: 5,
+    created_at: '2026-01-01T00:00:00Z',
+  }
+
+  const directConv: Conversation = {
+    id: 'd1',
+    kind: 'direct',
+    direct_key: 'u1:u2',
+    members: ['u1', 'u2'],
+    last_seq: 2,
+    created_at: '2026-01-01T00:00:00Z',
+  }
+
+  it('resolves group display names and falls back cleanly when unnamed', () => {
+    assert.equal(isGroupConversation(groupConv), true)
+    assert.equal(isGroupConversation(directConv), false)
+    assert.equal(groupNameFor(groupConv), 'Core Engineering')
+    assert.equal(groupNameFor({ ...groupConv, name: '   ' }), 'Group chat')
+    assert.equal(conversationDisplayName(groupConv, 'u1', usersById), 'Core Engineering')
+    assert.equal(conversationDisplayName(directConv, 'u1', usersById), '@bob')
+  })
+
+  it('prefixes group last-message previews with @sender or You', () => {
+    const fromBob = msg({ id: 'm1', conversation_id: 'g1', seq: 1, sender_id: 'u2', body: 'Ship it!' })
+    const fromMe = msg({ id: 'm2', conversation_id: 'g1', seq: 2, sender_id: 'u1', body: 'On it' })
+
+    assert.deepEqual(
+      formatConversationPreview(undefined, fromBob, 'u1', 1, { kind: 'group', usersById }),
+      { isDraft: false, text: '@bob: Ship it!' },
+    )
+    assert.deepEqual(
+      formatConversationPreview(undefined, fromMe, 'u1', 2, { kind: 'group', usersById }),
+      { isDraft: false, text: 'You: On it' },
+    )
+    assert.deepEqual(
+      formatConversationPreview('WIP reply', fromBob, 'u1', 1, { kind: 'group', usersById }),
+      { isDraft: true, text: 'WIP reply' },
+    )
+    // 1-1 DM previews from peer stay unprefixed
+    assert.deepEqual(
+      formatConversationPreview(undefined, fromBob, 'u1', 1, { kind: 'direct', usersById }),
+      { isDraft: false, text: 'Ship it!' },
+    )
+  })
+
+  it('matches group names, member usernames, message bodies, and drafts in search', () => {
+    const last = msg({ id: 'm1', conversation_id: 'g1', seq: 1, sender_id: 'u2', body: 'deploy checklist' })
+    assert.equal(matchesConversationQuery(groupConv, 'core', 'u1', usersById, last, undefined), true)
+    assert.equal(matchesConversationQuery(groupConv, 'charlie', 'u1', usersById, last, undefined), true)
+    assert.equal(matchesConversationQuery(groupConv, '@bob', 'u1', usersById, last, undefined), true)
+    assert.equal(matchesConversationQuery(groupConv, 'checklist', 'u1', usersById, last, undefined), true)
+    assert.equal(matchesConversationQuery(groupConv, 'draft note', 'u1', usersById, last, 'my draft note'), true)
+    assert.equal(matchesConversationQuery(groupConv, 'nonexistent', 'u1', usersById, last, undefined), false)
+    assert.equal(matchesConversationQuery(directConv, '@bob', 'u1', usersById, null, undefined), true)
+    assert.equal(matchesConversationQuery(directConv, 'charlie', 'u1', usersById, null, undefined), false)
+  })
+
+  it('upserts conversation updates while preserving existing read state and last_message', () => {
+    const existingLast = msg({ id: 'm5', conversation_id: 'g1', seq: 5, sender_id: 'u2', body: 'latest' })
+    const initial: Conversation[] = [
+      {
+        ...groupConv,
+        last_read_seq: 3,
+        unread_count: 2,
+        last_message: existingLast,
+      },
+    ]
+
+    // WS conversation_updated payload omits summary fields (last_read_seq, unread_count, last_message)
+    const renamedUpdate: Conversation = {
+      id: 'g1',
+      kind: 'group',
+      name: 'Platform Core',
+      creator_id: 'u1',
+      direct_key: null,
+      members: ['u1', 'u2', 'u3', 'u4'],
+      last_seq: 5,
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const merged = upsertConversation(initial, renamedUpdate)
+    assert.equal(merged.length, 1)
+    assert.equal(merged[0].name, 'Platform Core')
+    assert.deepEqual(merged[0].members, ['u1', 'u2', 'u3', 'u4'])
+    assert.equal(merged[0].last_read_seq, 3)
+    assert.equal(merged[0].unread_count, 2)
+    assert.deepEqual(merged[0].last_message, existingLast)
+
+    // Inserting a brand-new group prepends it
+    const secondGroup: Conversation = {
+      id: 'g2',
+      kind: 'group',
+      name: 'Design',
+      creator_id: 'u2',
+      direct_key: null,
+      members: ['u1', 'u2'],
+      last_seq: 0,
+      created_at: '2026-01-02T00:00:00Z',
+    }
+    const inserted = upsertConversation(merged, secondGroup)
+    assert.deepEqual(
+      inserted.map((c) => c.id),
+      ['g2', 'g1'],
+    )
+  })
+
+  it('validates group names against both 64-char and 128-UTF-8-byte limits and exposes 63-peer cap', () => {
+    assert.equal(MAX_GROUP_NAME_CHARS, 64)
+    assert.equal(MAX_GROUP_NAME_BYTES, 128)
+    assert.equal(MAX_GROUP_MEMBERS, 64)
+    assert.equal(MAX_GROUP_SELECTABLE_PEERS, 63)
+
+    const empty = validateGroupName('   ')
+    assert.equal(empty.valid, false)
+    assert.equal(empty.tooShort, true)
+
+    const okAscii = validateGroupName(`  ${'a'.repeat(64)}  `)
+    assert.equal(okAscii.valid, true)
+    assert.equal(okAscii.charCount, 64)
+    assert.equal(okAscii.byteLength, 64)
+
+    const tooManyChars = validateGroupName('a'.repeat(65))
+    assert.equal(tooManyChars.valid, false)
+    assert.equal(tooManyChars.tooManyChars, true)
+    assert.equal(tooManyChars.tooManyBytes, false)
+
+    // 42 CJK chars = 126 UTF-8 bytes (valid); 43 CJK chars = 129 UTF-8 bytes (rejected)
+    const okCjk = validateGroupName('漢'.repeat(42))
+    assert.equal(okCjk.valid, true)
+    assert.equal(okCjk.charCount, 42)
+    assert.equal(okCjk.byteLength, 126)
+
+    const tooManyBytesCjk = validateGroupName('漢'.repeat(43))
+    assert.equal(tooManyBytesCjk.valid, false)
+    assert.equal(tooManyBytesCjk.tooManyChars, false)
+    assert.equal(tooManyBytesCjk.tooManyBytes, true)
+    assert.match(tooManyBytesCjk.error ?? '', /128 UTF-8 bytes/)
+
+    // 32 4-byte emoji = 128 UTF-8 bytes (valid); 33 = 132 bytes (rejected)
+    const okEmoji = validateGroupName('😀'.repeat(32))
+    assert.equal(okEmoji.valid, true)
+    assert.equal(okEmoji.charCount, 32)
+    assert.equal(okEmoji.byteLength, 128)
+
+    const tooManyBytesEmoji = validateGroupName('😀'.repeat(33))
+    assert.equal(tooManyBytesEmoji.valid, false)
+    assert.equal(tooManyBytesEmoji.tooManyBytes, true)
+  })
+
+  it('merges refreshed conversations without letting stale snapshots clobber newer mutations or removals', () => {
+    const lastFromServer = msg({ id: 'm5', conversation_id: 'g1', seq: 5, sender_id: 'u2', body: 'hi' })
+    const staleFetched: Conversation[] = [
+      { ...groupConv, name: 'Old Name', last_message: lastFromServer, unread_count: 2, last_read_seq: 3 },
+      directConv,
+    ]
+
+    // Fast path: no concurrent mutation -> server snapshot wins cleanly
+    const clean = mergeRefreshedConversations([], staleFetched, {
+      snapshotGen: 4,
+      currentGen: 4,
+      mutatedAtGen: new Map(),
+      removedAtGen: new Map(),
+    })
+    assert.deepEqual(
+      clean.map((c) => [c.id, c.name]),
+      [
+        ['g1', 'Old Name'],
+        ['d1', undefined],
+      ],
+    )
+
+    // Stale snapshot while g1 was renamed locally, g2 was created locally, and d1 was left/removed
+    const newGroup: Conversation = {
+      id: 'g2',
+      kind: 'group',
+      name: 'Brand New',
+      creator_id: 'u1',
+      direct_key: null,
+      members: ['u1', 'u2'],
+      last_seq: 0,
+      created_at: '2026-01-03T00:00:00Z',
+    }
+    const renamedLocal: Conversation = {
+      ...groupConv,
+      name: 'Renamed Group',
+      members: ['u1', 'u2', 'u3', 'u4'],
+    }
+    const merged = mergeRefreshedConversations([newGroup, renamedLocal], staleFetched, {
+      snapshotGen: 4,
+      currentGen: 7,
+      mutatedAtGen: new Map([
+        ['g1', 5],
+        ['g2', 6],
+      ]),
+      removedAtGen: new Map([['d1', 7]]),
+    })
+    assert.deepEqual(
+      merged.map((c) => c.id),
+      ['g2', 'g1'],
+    )
+    // Preserves newer rename & members while backfilling missing server summary fields
+    assert.equal(merged[1].name, 'Renamed Group')
+    assert.deepEqual(merged[1].members, ['u1', 'u2', 'u3', 'u4'])
+    assert.deepEqual(merged[1].last_message, lastFromServer)
+    assert.equal(merged[1].unread_count, 2)
+    assert.equal(merged[1].last_read_seq, 3)
   })
 })

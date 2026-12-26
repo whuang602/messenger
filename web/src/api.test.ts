@@ -234,4 +234,97 @@ describe('MessengerApi', () => {
     const actual = new Uint8Array(await res.blob.arrayBuffer())
     assert.deepEqual(actual, expected)
   })
+
+  it('creates a group conversation via POST /api/v1/conversations/group', async () => {
+    const groupConv = {
+      id: 'g1',
+      kind: 'group',
+      name: 'Core Team',
+      creator_id: 'u1',
+      direct_key: null,
+      members: ['u1', 'u2', 'u3'],
+      last_seq: 0,
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const calls = mockFetch(201, groupConv)
+    const res = await new MessengerApi('http://h/').createGroupConversation('tok', {
+      name: 'Core Team',
+      member_ids: ['u2', 'u3'],
+    })
+    assert.deepEqual(res, groupConv)
+    assert.equal(calls[0].url, 'http://h/api/v1/conversations/group')
+    assert.equal(calls[0].init.method, 'POST')
+    const headers = calls[0].init.headers as Record<string, string>
+    assert.equal(headers.Authorization, 'Bearer tok')
+    assert.equal(headers['Content-Type'], 'application/json')
+    assert.equal(
+      calls[0].init.body,
+      JSON.stringify({ name: 'Core Team', member_ids: ['u2', 'u3'] }),
+    )
+  })
+
+  it('renames a group conversation via PATCH /api/v1/conversations/{id}', async () => {
+    const renamed = {
+      id: 'g/1',
+      kind: 'group',
+      name: 'Platform Eng',
+      creator_id: 'u1',
+      direct_key: null,
+      members: ['u1', 'u2'],
+      last_seq: 4,
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const calls = mockFetch(200, renamed)
+    const res = await new MessengerApi('http://h').renameGroup('tok', 'g/1', 'Platform Eng')
+    assert.deepEqual(res, renamed)
+    assert.equal(calls[0].url, 'http://h/api/v1/conversations/g%2F1')
+    assert.equal(calls[0].init.method, 'PATCH')
+    const headers = calls[0].init.headers as Record<string, string>
+    assert.equal(headers.Authorization, 'Bearer tok')
+    assert.equal(headers['Content-Type'], 'application/json')
+    assert.equal(calls[0].init.body, JSON.stringify({ name: 'Platform Eng' }))
+  })
+
+  it('adds a group member via POST /api/v1/conversations/{id}/members', async () => {
+    const updated = {
+      id: 'g/1',
+      kind: 'group',
+      name: 'Core Team',
+      creator_id: 'u1',
+      direct_key: null,
+      members: ['u1', 'u2', 'u4'],
+      last_seq: 4,
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const calls = mockFetch(200, updated)
+    const res = await new MessengerApi('http://h').addGroupMember('tok', 'g/1', { user_id: 'u4' })
+    assert.deepEqual(res, updated)
+    assert.equal(calls[0].url, 'http://h/api/v1/conversations/g%2F1/members')
+    assert.equal(calls[0].init.method, 'POST')
+    const headers = calls[0].init.headers as Record<string, string>
+    assert.equal(headers.Authorization, 'Bearer tok')
+    assert.equal(headers['Content-Type'], 'application/json')
+    assert.equal(calls[0].init.body, JSON.stringify({ user_id: 'u4' }))
+  })
+
+  it('removes a group member via DELETE /api/v1/conversations/{id}/members/{userId}', async () => {
+    const updated = {
+      id: 'g/1',
+      kind: 'group',
+      name: 'Core Team',
+      creator_id: 'u1',
+      direct_key: null,
+      members: ['u1', 'u2'],
+      last_seq: 4,
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const calls = mockFetch(200, updated)
+    const res = await new MessengerApi('http://h').removeGroupMember('tok', 'g/1', 'u/3')
+    assert.deepEqual(res, updated)
+    assert.equal(calls[0].url, 'http://h/api/v1/conversations/g%2F1/members/u%2F3')
+    assert.equal(calls[0].init.method, 'DELETE')
+    const headers = calls[0].init.headers as Record<string, string>
+    assert.equal(headers.Authorization, 'Bearer tok')
+    assert.equal(calls[0].init.body, undefined)
+  })
 })

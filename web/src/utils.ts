@@ -1,4 +1,4 @@
-import type { Conversation, UiMessage, User } from './types'
+import type { Conversation, ConversationKind, UiMessage, User } from './types'
 
 /** sessionStorage key for the DB-parity admin token, stored as `{ origin, token }` JSON. */
 export const ADMIN_TOKEN_STORAGE_KEY = 'messenger.admin_token'
@@ -47,10 +47,10 @@ export function avatarTone(seed: string): { bg: string; fg: string } {
   return AVATAR_PALETTE[hash % AVATAR_PALETTE.length]
 }
 
-export function initialsFor(username: string): string {
-  const cleaned = username.trim()
+export function initialsFor(name: string): string {
+  const cleaned = name.trim()
   if (!cleaned) return '?'
-  const parts = cleaned.split(/[._-]+/).filter(Boolean)
+  const parts = cleaned.split(/[\s._-]+/).filter(Boolean)
   if (parts.length >= 2) {
     return (parts[0][0] + parts[1][0]).toUpperCase()
   }
@@ -59,6 +59,50 @@ export function initialsFor(username: string): string {
 
 export function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).length
+}
+
+export const MAX_GROUP_NAME_CHARS = 64
+export const MAX_GROUP_NAME_BYTES = 128
+export const MAX_GROUP_MEMBERS = 64
+export const MAX_GROUP_SELECTABLE_PEERS = MAX_GROUP_MEMBERS - 1
+
+export interface GroupNameValidation {
+  trimmed: string
+  charCount: number
+  byteLength: number
+  tooShort: boolean
+  tooManyChars: boolean
+  tooManyBytes: boolean
+  valid: boolean
+  error: string | null
+}
+
+/** Validates a group name against the server's 1–64 Unicode scalar and <=128 UTF-8 byte limits. */
+export function validateGroupName(raw: string): GroupNameValidation {
+  const trimmed = raw.trim()
+  const charCount = Array.from(trimmed).length
+  const byteLength = utf8ByteLength(trimmed)
+  const tooShort = charCount < 1
+  const tooManyChars = charCount > MAX_GROUP_NAME_CHARS
+  const tooManyBytes = byteLength > MAX_GROUP_NAME_BYTES
+  let error: string | null = null
+  if (tooShort) {
+    error = `Enter a group name (1–${MAX_GROUP_NAME_CHARS} characters).`
+  } else if (tooManyChars) {
+    error = `Group name must be at most ${MAX_GROUP_NAME_CHARS} characters.`
+  } else if (tooManyBytes) {
+    error = `Group name must be at most ${MAX_GROUP_NAME_BYTES} UTF-8 bytes (${byteLength}/${MAX_GROUP_NAME_BYTES}).`
+  }
+  return {
+    trimmed,
+    charCount,
+    byteLength,
+    tooShort,
+    tooManyChars,
+    tooManyBytes,
+    valid: !tooShort && !tooManyChars && !tooManyBytes,
+    error,
+  }
 }
 
 export function formatTimeShort(iso: string): string {
@@ -146,6 +190,10 @@ export function formatConversationPreview(
   lastMsg: UiMessage | null,
   meId: string,
   lastSeq: number,
+  options?: {
+    kind?: ConversationKind
+    usersById?: Record<string, User>
+  },
 ): { isDraft: boolean; text: string } {
   const trimmedDraft = draft?.trim() ?? ''
   if (trimmedDraft) {
@@ -153,7 +201,12 @@ export function formatConversationPreview(
   }
   if (lastMsg) {
     const cleanBody = lastMsg.body.replace(/\s+/g, ' ').trim()
-    const prefix = lastMsg.sender_id === meId ? 'You: ' : ''
+    let prefix = ''
+    if (lastMsg.sender_id === meId) {
+      prefix = 'You: '
+    } else if (options?.kind === 'group') {
+      prefix = `@${usernameFor(lastMsg.sender_id, options.usersById ?? {})}: `
+    }
     if (lastMsg.attachment) {
       const label = cleanBody ? `Image · ${cleanBody}` : `Image: ${lastMsg.attachment.filename}`
       return { isDraft: false, text: `${prefix}${label}` }
@@ -179,6 +232,14 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
+export function isGroupConversation(conv: Conversation): boolean {
+  return conv.kind === 'group'
+}
+
+export function usernameFor(userId: string, usersById: Record<string, User>): string {
+  return usersById[userId]?.username ?? userId.slice(0, 8)
+}
+
 export function peerIdFor(conv: Conversation, meId: string): string | null {
   return conv.members.find((id) => id !== meId) ?? null
 }
@@ -190,7 +251,164 @@ export function peerNameFor(
 ): string {
   const peerId = peerIdFor(conv, meId)
   if (!peerId) return 'Direct chat'
-  return usersById[peerId]?.username ?? peerId.slice(0, 8)
+  return usernameFor(peerId, usersById)
+}
+
+export function groupNameFor(conv: Conversation): string {
+  const trimmed = conv.name?.trim()
+  return trimmed ? trimmed : 'Group chat'
+}
+
+/** Human-facing display label: group name for groups, `@username` for 1-1 direct chats. */
+export function conversationDisplayName(
+  conv: Conversation,
+  meId: string,
+  usersById: Record<string, User>,
+): string {
+  if (conv.kind === 'group') {
+    return groupNameFor(conv)
+  }
+  return `@${peerNameFor(conv, meId, usersById)}`
+}
+
+/**
+ * Matches a conversation against a sidebar search query across group names,
+ * member/peer usernames (with or without leading `@`), last message body, and draft text.
+ */
+export function matchesConversationQuery(
+  conv: Conversation,
+  query: string,
+  meId: string,
+  usersById: Record<string, User>,
+  lastMsg: UiMessage | null,
+  draft: string | undefined,
+): boolean {
+  const q = query.trim().toLowerCase()
+  if (!q) return true
+
+  if (conv.kind === 'group') {
+    if (groupNameFor(conv).toLowerCase().includes(q)) return true
+    for (const memberId of conv.members) {
+      const uname = usernameFor(memberId, usersById).toLowerCase()
+      if (uname.includes(q) || `@${uname}`.includes(q)) return true
+    }
+  } else {
+    const peer = peerNameFor(conv, meId, usersById).toLowerCase()
+    if (peer.includes(q) || `@${peer}`.includes(q)) return true
+  }
+
+  if (lastMsg?.body.toLowerCase().includes(q)) return true
+  if (draft?.toLowerCase().includes(q)) return true
+  return false
+}
+
+/**
+ * Upserts a conversation (e.g., from a WS `conversation_updated` event or REST mutation)
+ * while preserving client-known `last_read_seq`, `unread_count`, and `last_message` when
+ * omitted by the incoming payload.
+ */
+export function upsertConversation(list: Conversation[], incoming: Conversation): Conversation[] {
+  const idx = list.findIndex((c) => c.id === incoming.id)
+  if (idx === -1) {
+    return [incoming, ...list]
+  }
+  const existing = list[idx]
+  const lastMessage =
+    existing.last_message && incoming.last_message
+      ? incoming.last_message.seq >= existing.last_message.seq
+        ? incoming.last_message
+        : existing.last_message
+      : (incoming.last_message ?? existing.last_message)
+
+  const merged: Conversation = {
+    ...existing,
+    ...incoming,
+    last_seq: Math.max(existing.last_seq, incoming.last_seq),
+    last_read_seq:
+      incoming.last_read_seq !== undefined && existing.last_read_seq !== undefined
+        ? Math.max(existing.last_read_seq, incoming.last_read_seq)
+        : (existing.last_read_seq ?? incoming.last_read_seq),
+    unread_count:
+      incoming.unread_count !== undefined ? incoming.unread_count : existing.unread_count,
+    last_message: lastMessage,
+  }
+  const next = [...list]
+  next[idx] = merged
+  return next
+}
+
+export interface RefreshMergeState {
+  snapshotGen: number
+  currentGen: number
+  mutatedAtGen: ReadonlyMap<string, number>
+  removedAtGen: ReadonlyMap<string, number>
+}
+
+/**
+ * Merges a freshly fetched `listConversations` snapshot into the live client conversation list
+ * without letting a stale in-flight response overwrite newer REST mutations, removals, or WS events.
+ */
+export function mergeRefreshedConversations(
+  current: readonly Conversation[],
+  fetched: readonly Conversation[],
+  state: RefreshMergeState,
+): Conversation[] {
+  if (state.currentGen === state.snapshotGen) {
+    return [...fetched]
+  }
+
+  const currentById = new Map<string, Conversation>()
+  for (const c of current) {
+    currentById.set(c.id, c)
+  }
+
+  const seenIds = new Set<string>()
+  const merged: Conversation[] = []
+
+  for (const serverConv of fetched) {
+    const removedGen = state.removedAtGen.get(serverConv.id) ?? 0
+    if (removedGen > state.snapshotGen) {
+      continue
+    }
+
+    seenIds.add(serverConv.id)
+    const mutatedGen = state.mutatedAtGen.get(serverConv.id) ?? 0
+    const localConv = currentById.get(serverConv.id)
+    if (mutatedGen > state.snapshotGen && localConv) {
+      const lastMessage =
+        localConv.last_message && serverConv.last_message
+          ? localConv.last_message.seq >= serverConv.last_message.seq
+            ? localConv.last_message
+            : serverConv.last_message
+          : (localConv.last_message ?? serverConv.last_message)
+      merged.push({
+        ...serverConv,
+        ...localConv,
+        last_seq: Math.max(localConv.last_seq, serverConv.last_seq),
+        last_read_seq:
+          localConv.last_read_seq !== undefined && serverConv.last_read_seq !== undefined
+            ? Math.max(localConv.last_read_seq, serverConv.last_read_seq)
+            : (localConv.last_read_seq ?? serverConv.last_read_seq),
+        unread_count:
+          localConv.unread_count !== undefined ? localConv.unread_count : serverConv.unread_count,
+        last_message: lastMessage,
+      })
+    } else {
+      merged.push(serverConv)
+    }
+  }
+
+  const newerOnly: Conversation[] = []
+  for (const localConv of current) {
+    if (seenIds.has(localConv.id)) continue
+    const removedGen = state.removedAtGen.get(localConv.id) ?? 0
+    const mutatedGen = state.mutatedAtGen.get(localConv.id) ?? 0
+    if (mutatedGen > state.snapshotGen && removedGen <= state.snapshotGen) {
+      newerOnly.push(localConv)
+    }
+  }
+
+  return newerOnly.length > 0 ? [...newerOnly, ...merged] : merged
 }
 
 /** Merges server messages into an existing list, resolving optimistic entries and keeping seq order. */

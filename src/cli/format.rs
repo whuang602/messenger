@@ -5,7 +5,7 @@ use time::{OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use crate::cli::client::HealthStatus;
-use crate::models::{ConversationSummary, Message, User};
+use crate::models::{Conversation, ConversationKind, ConversationSummary, Message, User};
 use crate::storage::{AuditReport, ValidationStats};
 
 static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
@@ -78,7 +78,7 @@ pub fn sanitize_terminal_text(input: &str, allow_newlines: bool) -> String {
             '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
                 consume_string_terminator(&mut chars, false);
             }
-            '\n' => {
+            '\n' | '\u{2028}' | '\u{2029}' => {
                 if allow_newlines {
                     out.push('\n');
                 } else {
@@ -194,32 +194,57 @@ pub fn format_users(users: &[User], me_id: Uuid) -> String {
     lines.join("\n")
 }
 
+pub fn group_display_name(conv: &Conversation) -> String {
+    conv.name
+        .as_deref()
+        .map(|n| sanitize_terminal_text(n, false))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| conv.id.to_string()[..8].to_string())
+}
+
 pub fn format_conversations(
     convs: &[ConversationSummary],
     me_id: Uuid,
     users_by_id: &HashMap<Uuid, String>,
 ) -> String {
     if convs.is_empty() {
-        return "No conversations yet. Send a message with `messenger send @<user> <msg>`.".into();
+        return "No conversations yet. Send a message with `messenger send @<user> <msg>` or create a group with `messenger group create <name> <@user1> [@user2 ...]`.".into();
     }
     let mut lines = Vec::with_capacity(convs.len() + 1);
     lines.push(format!(
-        "{:<20} {:<7} {:<6} {:<38} LAST MESSAGE",
-        "PEER", "UNREAD", "MSGS", "CONVERSATION ID"
+        "{:<30} {:<7} {:<6} {:<38} LAST MESSAGE",
+        "CONVERSATION", "UNREAD", "MSGS", "CONVERSATION ID"
     ));
     for c in convs {
-        let peer = c
-            .other_direct_member(me_id)
-            .map(|id| {
-                users_by_id
-                    .get(&id)
-                    .map(|name| format!("@{}", sanitize_terminal_text(name, false)))
-                    .unwrap_or_else(|| id.to_string())
-            })
-            .unwrap_or_else(|| "(group)".into());
+        let label = match c.kind {
+            ConversationKind::Direct => c
+                .other_direct_member(me_id)
+                .map(|id| {
+                    users_by_id
+                        .get(&id)
+                        .map(|name| format!("@{}", sanitize_terminal_text(name, false)))
+                        .unwrap_or_else(|| id.to_string())
+                })
+                .unwrap_or_else(|| c.id.to_string()),
+            ConversationKind::Group => {
+                let name = group_display_name(&c.conversation);
+                let count = c.members.len();
+                let unit = if count == 1 { "member" } else { "members" };
+                format!("[group] {name} ({count} {unit})")
+            }
+        };
         let preview = match &c.last_message {
             Some(msg) => {
-                let prefix = if msg.sender_id == me_id { "you: " } else { "" };
+                let prefix = if c.kind == ConversationKind::Group {
+                    users_by_id
+                        .get(&msg.sender_id)
+                        .map(|name| format!("@{}: ", sanitize_terminal_text(name, false)))
+                        .unwrap_or_else(|| format!("{}: ", &msg.sender_id.to_string()[..8]))
+                } else if msg.sender_id == me_id {
+                    "you: ".to_string()
+                } else {
+                    String::new()
+                };
                 let cleaned = sanitize_terminal_text(&msg.body, false);
                 let flat: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
                 let display = match &msg.attachment {
@@ -238,9 +263,83 @@ pub fn format_conversations(
             None => "-".into(),
         };
         lines.push(format!(
-            "{:<20} {:<7} {:<6} {:<38} {}",
-            peer, c.unread_count, c.last_seq, c.id, preview
+            "{:<30} {:<7} {:<6} {:<38} {}",
+            label, c.unread_count, c.last_seq, c.id, preview
         ));
+    }
+    lines.join("\n")
+}
+
+pub fn format_groups(groups: &[ConversationSummary]) -> String {
+    if groups.is_empty() {
+        return "No group conversations yet. Create one with `messenger group create <name> <@user1> [@user2 ...]`.".into();
+    }
+    let mut lines = Vec::with_capacity(groups.len() + 1);
+    lines.push(format!(
+        "{:<26} {:<8} {:<7} {:<17} GROUP ID",
+        "NAME", "MEMBERS", "UNREAD", "LAST ACTIVITY"
+    ));
+    for g in groups {
+        let name = group_display_name(&g.conversation);
+        let activity_ts = g
+            .last_message
+            .as_ref()
+            .map(|m| m.created_at)
+            .unwrap_or(g.created_at);
+        let activity = format!(
+            "{} {}",
+            format_local_date(activity_ts),
+            format_local_time(activity_ts)
+        );
+        lines.push(format!(
+            "{:<26} {:<8} {:<7} {:<17} {}",
+            name,
+            g.members.len(),
+            g.unread_count,
+            activity,
+            g.id
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn format_group_members(
+    conv: &Conversation,
+    me_id: Uuid,
+    users_by_id: &HashMap<Uuid, String>,
+) -> String {
+    let name = group_display_name(conv);
+    let count = conv.members.len();
+    let unit = if count == 1 { "member" } else { "members" };
+    let mut ordered = conv.members.clone();
+    ordered.sort_by(|a, b| {
+        let a_owner = conv.creator_id == Some(*a);
+        let b_owner = conv.creator_id == Some(*b);
+        b_owner.cmp(&a_owner).then_with(|| {
+            let a_name = users_by_id.get(a).map(String::as_str).unwrap_or("");
+            let b_name = users_by_id.get(b).map(String::as_str).unwrap_or("");
+            a_name.cmp(b_name).then_with(|| a.cmp(b))
+        })
+    });
+
+    let mut lines = Vec::with_capacity(ordered.len() + 2);
+    lines.push(format!("Group: {name} ({}) — {count} {unit}", conv.id));
+    lines.push(format!("{:<30} {:<38} ROLE", "USERNAME", "ID"));
+    for uid in ordered {
+        let base = users_by_id
+            .get(&uid)
+            .map(|n| format!("@{}", sanitize_terminal_text(n, false)))
+            .unwrap_or_else(|| uid.to_string());
+        let is_owner = conv.creator_id == Some(uid);
+        let is_me = uid == me_id;
+        let label = match (is_owner, is_me) {
+            (true, true) => format!("{base} (owner) (you)"),
+            (true, false) => format!("{base} (owner)"),
+            (false, true) => format!("{base} (you)"),
+            (false, false) => base,
+        };
+        let role = if is_owner { "owner" } else { "member" };
+        lines.push(format!("{:<30} {:<38} {role}", label, uid));
     }
     lines.join("\n")
 }
@@ -382,26 +481,12 @@ pub fn format_message_line(
     me_id: Uuid,
     users_by_id: &HashMap<Uuid, String>,
 ) -> String {
-    let time = format_local_time(msg.created_at);
-    let sender = if msg.sender_id == me_id {
-        "you".to_string()
-    } else {
-        users_by_id
-            .get(&msg.sender_id)
-            .map(|name| format!("@{}", sanitize_terminal_text(name, false)))
-            .unwrap_or_else(|| msg.sender_id.to_string()[..8].to_string())
-    };
-    let receipt = if msg.sender_id == me_id {
-        if msg.delivered_at.is_some() {
-            "  [✓✓]"
-        } else {
-            "  [✓]"
-        }
-    } else {
-        ""
-    };
-    let safe_body = sanitize_terminal_text(&msg.body, true);
-    let rendered_body = match &msg.attachment {
+    format_message_line_for(msg, me_id, users_by_id, false)
+}
+
+fn render_message_body(msg: &Message, allow_newlines: bool) -> String {
+    let safe_body = sanitize_terminal_text(&msg.body, allow_newlines);
+    match &msg.attachment {
         Some(att) => {
             let name = sanitize_terminal_text(&att.filename, false);
             let size = format_bytes(u64::try_from(att.byte_size).ok());
@@ -413,10 +498,56 @@ pub fn format_message_line(
             }
         }
         None => safe_body,
+    }
+}
+
+fn resolve_sender_handle(sender_id: Uuid, users_by_id: &HashMap<Uuid, String>) -> String {
+    users_by_id
+        .get(&sender_id)
+        .map(|name| format!("@{}", sanitize_terminal_text(name, false)))
+        .unwrap_or_else(|| sender_id.to_string()[..8].to_string())
+}
+
+pub fn format_message_line_for(
+    msg: &Message,
+    me_id: Uuid,
+    users_by_id: &HashMap<Uuid, String>,
+    is_group: bool,
+) -> String {
+    let time = format_local_time(msg.created_at);
+    let sender = if !is_group && msg.sender_id == me_id {
+        "you".to_string()
+    } else {
+        resolve_sender_handle(msg.sender_id, users_by_id)
     };
+    let receipt = if !is_group && msg.sender_id == me_id {
+        if msg.delivered_at.is_some() {
+            "  [✓✓]"
+        } else {
+            "  [✓]"
+        }
+    } else {
+        ""
+    };
+    let rendered_body = render_message_body(msg, true);
     format!(
         "[{time}] #{:<4} {}: {rendered_body}{receipt}",
         msg.seq, sender
+    )
+}
+
+pub fn format_watch_group_message(
+    group_name: &str,
+    msg: &Message,
+    users_by_id: &HashMap<Uuid, String>,
+) -> String {
+    let time = format_local_time(msg.created_at);
+    let safe_group = sanitize_terminal_text(group_name, false);
+    let sender = resolve_sender_handle(msg.sender_id, users_by_id);
+    let rendered_body = render_message_body(msg, true);
+    format!(
+        "[{time}] #{:<4} [{safe_group}] {sender}: {rendered_body}",
+        msg.seq
     )
 }
 
@@ -427,9 +558,24 @@ pub fn format_history(
     me_id: Uuid,
     users_by_id: &HashMap<Uuid, String>,
 ) -> String {
+    format_history_for(peer_label, messages, has_more, me_id, users_by_id, false)
+}
+
+pub fn format_history_for(
+    peer_label: &str,
+    messages: &[Message],
+    has_more: bool,
+    me_id: Uuid,
+    users_by_id: &HashMap<Uuid, String>,
+    is_group: bool,
+) -> String {
     let safe_peer = sanitize_terminal_text(peer_label, false);
     if messages.is_empty() {
-        return format!("No messages with {safe_peer} yet.");
+        return if is_group {
+            format!("No messages in group \"{safe_peer}\" yet.")
+        } else {
+            format!("No messages with {safe_peer} yet.")
+        };
     }
     let mut lines = Vec::new();
     let mut last_date = String::new();
@@ -439,7 +585,7 @@ pub fn format_history(
             lines.push(format!("--- {date} ---"));
             last_date = date;
         }
-        lines.push(format_message_line(msg, me_id, users_by_id));
+        lines.push(format_message_line_for(msg, me_id, users_by_id, is_group));
     }
     if has_more
         && let Some(oldest) = messages.first()
@@ -554,6 +700,14 @@ mod tests {
     fn sanitize_respects_allow_newlines() {
         assert_eq!(sanitize_terminal_text("line1\nline2\t!", true), "line1\nline2 !");
         assert_eq!(sanitize_terminal_text("line1\nline2\t!", false), "line1 line2 !");
+        assert_eq!(
+            sanitize_terminal_text("a\u{2028}b\u{2029}c", false),
+            "a b c"
+        );
+        assert_eq!(
+            sanitize_terminal_text("a\u{2028}b\u{2029}c", true),
+            "a\nb\nc"
+        );
     }
 
     #[test]
@@ -576,6 +730,8 @@ mod tests {
                 id: conv_id,
                 kind: ConversationKind::Direct,
                 direct_key: Some(format!("{me}:{peer}")),
+                name: None,
+                creator_id: None,
                 members: vec![me, peer],
                 last_seq: 3,
                 created_at: utc_now_micros(),
@@ -642,5 +798,83 @@ mod tests {
         // Standalone zero-width chars do not consume the visible preview budget.
         let zwsp_prefixed = format!("{}visible text", "\u{200b}".repeat(40));
         assert_eq!(truncate_graphemes(&zwsp_prefixed, 44), "visible text");
+    }
+
+    #[test]
+    fn formats_groups_conversations_members_and_watch_with_sanitization() {
+        use crate::models::{Conversation, ConversationKind, utc_now_micros};
+
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let carol = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+
+        let mut users = HashMap::new();
+        users.insert(alice, "alice".to_string());
+        users.insert(bob, "bob\x1b[31m".to_string());
+        users.insert(carol, "carol".to_string());
+
+        let msg = Message {
+            id: Uuid::new_v4(),
+            conversation_id: group_id,
+            seq: 4,
+            sender_id: alice,
+            recipient_id: None,
+            content_type: "text/plain".into(),
+            body: "hello \x1b[32mteam\x1b[0m".into(),
+            attachment: None,
+            created_at: utc_now_micros(),
+            delivered_at: Some(utc_now_micros()),
+        };
+
+        let group_conv = Conversation {
+            id: group_id,
+            kind: ConversationKind::Group,
+            direct_key: None,
+            name: Some("Design \x1b[31mTeam\x1b[0m".into()),
+            creator_id: Some(alice),
+            members: vec![alice, bob, carol],
+            last_seq: 4,
+            created_at: utc_now_micros(),
+        };
+
+        let summary = ConversationSummary {
+            conversation: group_conv.clone(),
+            last_read_seq: 2,
+            unread_count: 2,
+            last_message: Some(msg.clone()),
+        };
+
+        let convs_out = format_conversations(std::slice::from_ref(&summary), alice, &users);
+        assert!(!convs_out.contains('\x1b'));
+        assert!(convs_out.contains("[group] Design Team (3 members)"));
+        assert!(convs_out.contains("@alice: hello team"));
+
+        let groups_out = format_groups(std::slice::from_ref(&summary));
+        assert!(!groups_out.contains('\x1b'));
+        assert!(groups_out.contains("Design Team"));
+        assert!(groups_out.contains(&group_id.to_string()));
+
+        let members_out = format_group_members(&group_conv, alice, &users);
+        assert!(!members_out.contains('\x1b'));
+        assert!(members_out.contains("@alice (owner) (you)"));
+        assert!(members_out.contains("@bob"));
+        assert!(members_out.contains("@carol"));
+
+        // Group history lines always show @sender (including self) and omit 1-1 ✓✓ receipts.
+        let group_line = format_message_line_for(&msg, alice, &users, true);
+        assert!(!group_line.contains('\x1b'));
+        assert!(group_line.contains("@alice: hello team"));
+        assert!(!group_line.contains('✓'));
+
+        // 1-1 history lines preserve "you" and ✓✓ receipt semantics.
+        let dm_line = format_message_line_for(&msg, alice, &users, false);
+        assert!(dm_line.contains("you: hello team"));
+        assert!(dm_line.contains("[✓✓]"));
+
+        // Watch group message renders `[group-name] @sender: ...` safely.
+        let watch_line = format_watch_group_message("Design \x1b[31mTeam\x1b[0m", &msg, &users);
+        assert!(!watch_line.contains('\x1b'));
+        assert!(watch_line.contains("[Design Team] @alice: hello team"));
     }
 }

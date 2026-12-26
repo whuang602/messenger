@@ -33,6 +33,39 @@ pub enum PasswordSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConversationTarget {
+    DirectOrId(String),
+    Group(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupCommand {
+    Create {
+        name: String,
+        members: Vec<String>,
+    },
+    List,
+    Members {
+        group: String,
+    },
+    Add {
+        group: String,
+        user: String,
+    },
+    Remove {
+        group: String,
+        user: String,
+    },
+    Rename {
+        group: String,
+        new_name: String,
+    },
+    Leave {
+        group: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help(Option<String>),
     Version,
@@ -49,8 +82,9 @@ pub enum Command {
     Whoami,
     Users,
     Chats,
+    Group(GroupCommand),
     Send {
-        target: String,
+        target: ConversationTarget,
         body: Option<String>,
         image: Option<PathBuf>,
         read_stdin: bool,
@@ -60,17 +94,17 @@ pub enum Command {
         output: PathBuf,
     },
     History {
-        target: String,
+        target: ConversationTarget,
         limit: Option<usize>,
         before_seq: Option<i64>,
         after_seq: Option<i64>,
     },
     Chat {
-        target: String,
+        target: ConversationTarget,
         history: usize,
     },
     Read {
-        target: String,
+        target: ConversationTarget,
         seq: Option<i64>,
     },
     Watch,
@@ -225,6 +259,7 @@ where
             ensure_no_args(first, sub_args)?;
             Command::Chats
         }
+        "group" => parse_group(sub_args)?,
         "send" => parse_send(sub_args)?,
         "download" | "dl" => parse_download(sub_args)?,
         "history" | "messages" | "log" => parse_history(sub_args)?,
@@ -357,9 +392,114 @@ fn parse_auth(cmd: &str, args: &[String]) -> Result<(String, PasswordSource), St
     ))
 }
 
+fn parse_group(args: &[String]) -> Result<Command, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(
+            "missing group subcommand: expected `create`, `list`, `members`, `add`, `remove`, `rename`, or `leave`. Run `messenger help group`."
+                .into(),
+        );
+    };
+    let rest = &args[1..];
+    match sub {
+        "create" => {
+            let mut pos = collect_group_positionals("group create", rest)?;
+            if pos.len() < 2 {
+                return Err(
+                    "usage: messenger group create <name> <@user1> [@user2 ...]".into(),
+                );
+            }
+            let name = pos.remove(0);
+            Ok(Command::Group(GroupCommand::Create {
+                name,
+                members: pos,
+            }))
+        }
+        "list" | "ls" => {
+            ensure_no_args("group list", rest)?;
+            Ok(Command::Group(GroupCommand::List))
+        }
+        "members" => {
+            let mut pos = collect_group_positionals("group members", rest)?;
+            if pos.len() != 1 {
+                return Err("usage: messenger group members <group>".into());
+            }
+            Ok(Command::Group(GroupCommand::Members {
+                group: pos.remove(0),
+            }))
+        }
+        "add" => {
+            let mut pos = collect_group_positionals("group add", rest)?;
+            if pos.len() != 2 {
+                return Err("usage: messenger group add <group> <@username>".into());
+            }
+            let group = pos.remove(0);
+            let user = pos.remove(0);
+            Ok(Command::Group(GroupCommand::Add { group, user }))
+        }
+        "remove" | "rm" => {
+            let mut pos = collect_group_positionals("group remove", rest)?;
+            if pos.len() != 2 {
+                return Err("usage: messenger group remove <group> <@username>".into());
+            }
+            let group = pos.remove(0);
+            let user = pos.remove(0);
+            Ok(Command::Group(GroupCommand::Remove { group, user }))
+        }
+        "rename" => {
+            let mut pos = collect_group_positionals("group rename", rest)?;
+            if pos.len() != 2 {
+                return Err("usage: messenger group rename <group> <new-name>".into());
+            }
+            let group = pos.remove(0);
+            let new_name = pos.remove(0);
+            Ok(Command::Group(GroupCommand::Rename { group, new_name }))
+        }
+        "leave" => {
+            let mut pos = collect_group_positionals("group leave", rest)?;
+            if pos.len() != 1 {
+                return Err("usage: messenger group leave <group>".into());
+            }
+            Ok(Command::Group(GroupCommand::Leave {
+                group: pos.remove(0),
+            }))
+        }
+        other => Err(format!(
+            "unknown group subcommand '{other}' (expected `create`, `list`, `members`, `add`, `remove`, `rename`, or `leave`)"
+        )),
+    }
+}
+
+fn collect_group_positionals(cmd: &str, args: &[String]) -> Result<Vec<String>, String> {
+    let mut pos = Vec::new();
+    let mut after_dd = false;
+    for arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            return Err(format!("unknown option '{arg}' for `{cmd}`"));
+        }
+        pos.push(arg.clone());
+    }
+    Ok(pos)
+}
+
+fn set_group_option(group: &mut Option<String>, val: String, flag: &str) -> Result<(), String> {
+    if group.is_some() {
+        return Err("cannot specify --group more than once".into());
+    }
+    if val.trim().is_empty() {
+        return Err(format!("missing group name or ID for {flag}"));
+    }
+    *group = Some(val);
+    Ok(())
+}
+
 fn parse_send(args: &[String]) -> Result<Command, String> {
     let mut positional = Vec::new();
     let mut image: Option<PathBuf> = None;
+    let mut group: Option<String> = None;
     let mut i = 0;
     let mut after_dd = false;
     while i < args.len() {
@@ -371,6 +511,17 @@ fn parse_send(args: &[String]) -> Result<Command, String> {
         }
         if !after_dd {
             match arg.as_str() {
+                "-g" | "--group" => {
+                    let val = next_value(args, &mut i, arg)?;
+                    set_group_option(&mut group, val, arg)?;
+                    continue;
+                }
+                _ if arg.starts_with("--group=") => {
+                    let val = arg["--group=".len()..].to_string();
+                    set_group_option(&mut group, val, "--group=")?;
+                    i += 1;
+                    continue;
+                }
                 "-i" | "--image" => {
                     if image.is_some() {
                         return Err("cannot specify --image more than once".into());
@@ -404,14 +555,18 @@ fn parse_send(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
 
-    if positional.is_empty() {
-        return Err(
-            "missing target: usage `messenger send [--image <path>] <@user|uuid> [message...]`"
-                .into(),
-        );
-    }
+    let target = if let Some(group_ref) = group {
+        ConversationTarget::Group(group_ref)
+    } else {
+        if positional.is_empty() {
+            return Err(
+                "missing target: usage `messenger send [--image <path>] <@user|uuid> [message...]` or `messenger send --group <group> [--image <path>] [message...]`"
+                    .into(),
+            );
+        }
+        ConversationTarget::DirectOrId(positional.remove(0))
+    };
 
-    let target = positional.remove(0);
     let explicit_stdin = positional.len() == 1 && positional[0] == "-";
     let (body, read_stdin) = if explicit_stdin {
         (None, true)
@@ -492,6 +647,7 @@ fn parse_download(args: &[String]) -> Result<Command, String> {
 
 fn parse_history(args: &[String]) -> Result<Command, String> {
     let mut target: Option<String> = None;
+    let mut group: Option<String> = None;
     let mut limit: Option<usize> = None;
     let mut before_seq: Option<i64> = None;
     let mut after_seq: Option<i64> = None;
@@ -507,17 +663,28 @@ fn parse_history(args: &[String]) -> Result<Command, String> {
         }
         if !after_dd {
             match arg.as_str() {
+                "-g" | "--group" => {
+                    let val = next_value(args, &mut i, arg)?;
+                    set_group_option(&mut group, val, arg)?;
+                    continue;
+                }
+                _ if arg.starts_with("--group=") => {
+                    let val = arg["--group=".len()..].to_string();
+                    set_group_option(&mut group, val, "--group=")?;
+                    i += 1;
+                    continue;
+                }
                 "-n" | "--limit" => {
                     let v = next_value(args, &mut i, arg)?;
                     limit = Some(parse_usize(&v, arg)?);
                     continue;
                 }
-                "--before-seq" => {
+                "--before-seq" | "--before" => {
                     let v = next_value(args, &mut i, arg)?;
                     before_seq = Some(parse_i64(&v, arg)?);
                     continue;
                 }
-                "--after-seq" => {
+                "--after-seq" | "--after" => {
                     let v = next_value(args, &mut i, arg)?;
                     after_seq = Some(parse_i64(&v, arg)?);
                     continue;
@@ -532,8 +699,18 @@ fn parse_history(args: &[String]) -> Result<Command, String> {
                     i += 1;
                     continue;
                 }
+                _ if arg.starts_with("--before=") => {
+                    before_seq = Some(parse_i64(&arg["--before=".len()..], "--before")?);
+                    i += 1;
+                    continue;
+                }
                 _ if arg.starts_with("--after-seq=") => {
                     after_seq = Some(parse_i64(&arg["--after-seq=".len()..], "--after-seq")?);
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with("--after=") => {
+                    after_seq = Some(parse_i64(&arg["--after=".len()..], "--after")?);
                     i += 1;
                     continue;
                 }
@@ -554,9 +731,19 @@ fn parse_history(args: &[String]) -> Result<Command, String> {
         return Err("cannot combine --before-seq and --after-seq".into());
     }
 
-    let target = target.ok_or_else(|| {
-        "missing target: usage `messenger history <@user|conversation-id> [--limit N]`".to_string()
-    })?;
+    let target = match (group, target) {
+        (Some(_), Some(_)) => {
+            return Err("cannot combine --group with a positional target".into());
+        }
+        (Some(g), None) => ConversationTarget::Group(g),
+        (None, Some(t)) => ConversationTarget::DirectOrId(t),
+        (None, None) => {
+            return Err(
+                "missing target: usage `messenger history <@user|conversation-id> [--limit N]` or `messenger history --group <group> [--limit N]`"
+                    .into(),
+            );
+        }
+    };
 
     Ok(Command::History {
         target,
@@ -568,6 +755,7 @@ fn parse_history(args: &[String]) -> Result<Command, String> {
 
 fn parse_chat(args: &[String]) -> Result<Command, String> {
     let mut target: Option<String> = None;
+    let mut group: Option<String> = None;
     let mut history: usize = 20;
 
     let mut i = 0;
@@ -581,6 +769,17 @@ fn parse_chat(args: &[String]) -> Result<Command, String> {
         }
         if !after_dd {
             match arg.as_str() {
+                "-g" | "--group" => {
+                    let val = next_value(args, &mut i, arg)?;
+                    set_group_option(&mut group, val, arg)?;
+                    continue;
+                }
+                _ if arg.starts_with("--group=") => {
+                    let val = arg["--group=".len()..].to_string();
+                    set_group_option(&mut group, val, "--group=")?;
+                    i += 1;
+                    continue;
+                }
                 "-n" | "--history" => {
                     let v = next_value(args, &mut i, arg)?;
                     history = parse_usize(&v, arg)?;
@@ -604,14 +803,26 @@ fn parse_chat(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
 
-    let target = target
-        .ok_or_else(|| "missing target: usage `messenger chat <@user|conversation-id>`".to_string())?;
+    let target = match (group, target) {
+        (Some(_), Some(_)) => {
+            return Err("cannot combine --group with a positional target".into());
+        }
+        (Some(g), None) => ConversationTarget::Group(g),
+        (None, Some(t)) => ConversationTarget::DirectOrId(t),
+        (None, None) => {
+            return Err(
+                "missing target: usage `messenger chat <@user|conversation-id>` or `messenger chat --group <group>`"
+                    .into(),
+            );
+        }
+    };
 
     Ok(Command::Chat { target, history })
 }
 
 fn parse_read(args: &[String]) -> Result<Command, String> {
     let mut target: Option<String> = None;
+    let mut group: Option<String> = None;
     let mut seq: Option<i64> = None;
 
     let mut i = 0;
@@ -625,6 +836,17 @@ fn parse_read(args: &[String]) -> Result<Command, String> {
         }
         if !after_dd {
             match arg.as_str() {
+                "-g" | "--group" => {
+                    let val = next_value(args, &mut i, arg)?;
+                    set_group_option(&mut group, val, arg)?;
+                    continue;
+                }
+                _ if arg.starts_with("--group=") => {
+                    let val = arg["--group=".len()..].to_string();
+                    set_group_option(&mut group, val, "--group=")?;
+                    i += 1;
+                    continue;
+                }
                 "--seq" => {
                     let v = next_value(args, &mut i, arg)?;
                     seq = Some(parse_i64(&v, arg)?);
@@ -648,9 +870,19 @@ fn parse_read(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
 
-    let target = target.ok_or_else(|| {
-        "missing target: usage `messenger read <@user|conversation-id> [--seq N]`".to_string()
-    })?;
+    let target = match (group, target) {
+        (Some(_), Some(_)) => {
+            return Err("cannot combine --group with a positional target".into());
+        }
+        (Some(g), None) => ConversationTarget::Group(g),
+        (None, Some(t)) => ConversationTarget::DirectOrId(t),
+        (None, None) => {
+            return Err(
+                "missing target: usage `messenger read <@user|conversation-id> [--seq N]` or `messenger read --group <group> [--seq N]`"
+                    .into(),
+            );
+        }
+    };
 
     Ok(Command::Read { target, seq })
 }
@@ -756,24 +988,52 @@ Examples:
   messenger login alice --password-file ~/.config/messenger/alice.pw
 "
         .to_string(),
+        Some("group") => "\
+Usage: messenger group <SUBCOMMAND> [ARGS]
+
+Create and manage group conversations (up to 64 members).
+
+Subcommands:
+  create <name> <@u1> [@u2 ...]   Create a new group with the given members
+  list                            List your group conversations (alias: ls)
+  members <group>                 List members of a group (marks the owner)
+  add <group> <@username>         Add a member to a group (owner only)
+  remove <group> <@username>      Remove a member from a group (owner only; alias: rm)
+  rename <group> <new-name>       Rename a group (owner only)
+  leave <group>                   Leave a group (transfers ownership if you are the owner)
+
+<group> accepts a group UUID or an exact/case-insensitive group name.
+
+Examples:
+  messenger group create \"Design\" @bob @carol
+  messenger group list
+  messenger group members \"Design\"
+  messenger group add \"Design\" @dave
+  messenger group rename \"Design\" \"Product Design\"
+  messenger group leave \"Product Design\"
+"
+        .to_string(),
         Some("send") => "\
 Usage: messenger send [OPTIONS] <@username|user-id|conversation-id> [message...]
+       messenger send --group <group> [OPTIONS] [message...]
 
-Send a 1-1 direct message, optionally attaching a lossless image (PNG, JPEG,
-GIF, or WebP up to 10 MiB).
+Send a 1-1 direct message or group message, optionally attaching a lossless
+image (PNG, JPEG, GIF, or WebP up to 10 MiB).
 
 Without --image, omitting [message...] or passing `-` reads the message from
 standard input. With --image, omitting [message...] sends the image without a
 caption (pass `-` to read a caption from standard input).
 
 Options:
+  -g, --group <GROUP>   Send to a group conversation (by UUID or group name)
   -i, --image <PATH>    Attach an image file (verified byte-for-byte via SHA-256)
 
 Examples:
   messenger send @bob \"Hello from the terminal!\"
   echo \"Piped note\" | messenger send @bob -
   messenger send @bob --image ./photo.png
-  messenger send @bob -i ./diagram.webp \"Architecture draft\"
+  messenger send --group \"Design\" \"Kickoff at 2pm\"
+  messenger send --group \"Design\" -i ./diagram.webp \"Architecture draft\"
 "
         .to_string(),
         Some("download") | Some("dl") => "\
@@ -790,29 +1050,38 @@ Examples:
         .to_string(),
         Some("history") | Some("messages") | Some("log") => "\
 Usage: messenger history [OPTIONS] <@username|conversation-id>
+       messenger history --group <group> [OPTIONS]
 
-Show message history for a direct conversation (ascending sequence order) and
-advance your server-side read cursor to the newest displayed message.
+Show message history for a direct or group conversation (ascending sequence
+order) and advance your server-side read cursor to the newest displayed message.
 
 Options:
+  -g, --group <GROUP>   Show history for a group (by UUID or group name)
   -n, --limit <N>       Maximum messages to fetch (default: 50, max: 200)
-      --before-seq <N>  Fetch messages with seq < N (walk backwards)
-      --after-seq <N>   Fetch messages with seq > N (walk forwards)
+      --before-seq <N>  Fetch messages with seq < N (alias: --before)
+      --after-seq <N>   Fetch messages with seq > N (alias: --after)
 "
         .to_string(),
         Some("read") => "\
 Usage: messenger read [OPTIONS] <@username|conversation-id>
+       messenger read --group <group> [OPTIONS]
 
 Mark a conversation read up to --seq <N> (defaults to the conversation's latest
 message) and synchronize unread state across all your connected surfaces.
+
+Options:
+  -g, --group <GROUP>   Target a group conversation (by UUID or group name)
+      --seq <N>         Mark read through sequence number N
 "
         .to_string(),
         Some("chat") => "\
 Usage: messenger chat [OPTIONS] <@username|conversation-id>
+       messenger chat --group <group> [OPTIONS]
 
-Start an interactive real-time 1-1 terminal chat over WebSocket.
+Start an interactive real-time 1-1 or group terminal chat over WebSocket.
 
 Options:
+  -g, --group <GROUP>   Join a group conversation (by UUID or group name)
   -n, --history <N>     Recent messages to load on join (default: 20, 0 to skip)
 
 In-chat slash commands:
@@ -863,12 +1132,13 @@ Commands:
   logout                        Revoke the current session and remove local token
   whoami                        Show the authenticated user and active profile
   users                         List registered users
-  chats                         List your conversations with unread counts & previews
-  send <target> [msg...]        Send a 1-1 message (supports -i/--image <file> or stdin)
+  chats                         List your conversations (1-1 & groups) with unread counts
+  group <subcommand>            Create and manage group conversations
+  send <target> [msg...]        Send a 1-1 or --group message (supports -i/--image or stdin)
   download <att-id> <out-path>  Download and SHA-256-verify an image attachment
-  history <target>              Show conversation history (aliases: messages, log)
-  read <target>                 Mark a conversation read across all connected surfaces
-  chat <target>                 Open an interactive live 1-1 WebSocket chat
+  history <target>              Show 1-1 or --group history (aliases: messages, log)
+  read <target>                 Mark a 1-1 or --group conversation read across surfaces
+  chat <target>                 Open an interactive live 1-1 or --group WebSocket chat
   watch                         Stream all live WebSocket events (NDJSON with --json)
   admin <subcommand>            Run storage parity `validation` or `audit`
 
@@ -876,8 +1146,9 @@ Examples:
   messenger register alice
   messenger --profile bob register bob --password-stdin
   messenger send @bob \"Hey Bob!\"
-  messenger send @bob --image ./photo.png \"Check this out\"
-  messenger --profile bob chat @alice
+  messenger group create \"Design\" @bob @carol
+  messenger send --group \"Design\" --image ./photo.png \"Check this out\"
+  messenger --profile bob chat --group \"Design\"
   ADMIN_TOKEN=... messenger admin audit
 "
         ),
@@ -917,7 +1188,7 @@ mod tests {
         assert_eq!(
             parsed.command,
             Command::Send {
-                target: "@bob".into(),
+                target: ConversationTarget::DirectOrId("@bob".into()),
                 body: Some("hello world".into()),
                 image: None,
                 read_stdin: false,
@@ -981,7 +1252,7 @@ mod tests {
         assert_eq!(
             parsed.command,
             Command::Send {
-                target: "@bob".into(),
+                target: ConversationTarget::DirectOrId("@bob".into()),
                 body: Some("--json -p --image literal".into()),
                 image: None,
                 read_stdin: false,
@@ -995,9 +1266,20 @@ mod tests {
         assert_eq!(
             ok.command,
             Command::History {
-                target: "@bob".into(),
+                target: ConversationTarget::DirectOrId("@bob".into()),
                 limit: Some(25),
                 before_seq: Some(10),
+                after_seq: None,
+            }
+        );
+
+        let before_alias = parse_args(["history", "--group", "Team", "--before", "7"]).unwrap();
+        assert_eq!(
+            before_alias.command,
+            Command::History {
+                target: ConversationTarget::Group("Team".into()),
+                limit: None,
+                before_seq: Some(7),
                 after_seq: None,
             }
         );
@@ -1047,7 +1329,7 @@ mod tests {
         assert_eq!(
             send_img_caption.command,
             Command::Send {
-                target: "@bob".into(),
+                target: ConversationTarget::DirectOrId("@bob".into()),
                 body: Some("nice shot".into()),
                 image: Some(PathBuf::from("/tmp/pic.png")),
                 read_stdin: false,
@@ -1058,7 +1340,7 @@ mod tests {
         assert_eq!(
             send_img_only.command,
             Command::Send {
-                target: "@bob".into(),
+                target: ConversationTarget::DirectOrId("@bob".into()),
                 body: None,
                 image: Some(PathBuf::from("/tmp/pic.png")),
                 read_stdin: false,
@@ -1069,7 +1351,7 @@ mod tests {
         assert_eq!(
             send_img_stdin.command,
             Command::Send {
-                target: "@bob".into(),
+                target: ConversationTarget::DirectOrId("@bob".into()),
                 body: None,
                 image: Some(PathBuf::from("/tmp/pic.png")),
                 read_stdin: true,
@@ -1080,7 +1362,7 @@ mod tests {
         assert_eq!(
             send_text_stdin.command,
             Command::Send {
-                target: "@bob".into(),
+                target: ConversationTarget::DirectOrId("@bob".into()),
                 body: None,
                 image: None,
                 read_stdin: true,
@@ -1113,8 +1395,132 @@ mod tests {
     }
 
     #[test]
+    fn parses_group_subcommands_and_group_flags() {
+        assert_eq!(
+            parse_args(["group", "create", "Design", "@bob", "carol"])
+                .unwrap()
+                .command,
+            Command::Group(GroupCommand::Create {
+                name: "Design".into(),
+                members: vec!["@bob".into(), "carol".into()],
+            })
+        );
+        assert_eq!(
+            parse_args(["group", "list"]).unwrap().command,
+            Command::Group(GroupCommand::List)
+        );
+        assert_eq!(
+            parse_args(["group", "members", "Design"]).unwrap().command,
+            Command::Group(GroupCommand::Members {
+                group: "Design".into(),
+            })
+        );
+        assert_eq!(
+            parse_args(["group", "add", "Design", "@dave"])
+                .unwrap()
+                .command,
+            Command::Group(GroupCommand::Add {
+                group: "Design".into(),
+                user: "@dave".into(),
+            })
+        );
+        assert_eq!(
+            parse_args(["group", "remove", "Design", "@dave"])
+                .unwrap()
+                .command,
+            Command::Group(GroupCommand::Remove {
+                group: "Design".into(),
+                user: "@dave".into(),
+            })
+        );
+        assert_eq!(
+            parse_args(["group", "rename", "Design", "Product Design"])
+                .unwrap()
+                .command,
+            Command::Group(GroupCommand::Rename {
+                group: "Design".into(),
+                new_name: "Product Design".into(),
+            })
+        );
+        assert_eq!(
+            parse_args(["group", "leave", "Product Design"])
+                .unwrap()
+                .command,
+            Command::Group(GroupCommand::Leave {
+                group: "Product Design".into(),
+            })
+        );
+
+        assert!(parse_args(["group"]).is_err());
+        assert!(parse_args(["group", "create", "OnlyName"]).is_err());
+        assert!(parse_args(["group", "list", "extra"]).is_err());
+        assert!(parse_args(["group", "unknown"]).is_err());
+
+        // `send --group` supports text, image-only, image+text, and stdin
+        assert_eq!(
+            parse_args(["send", "--group", "Design", "hello", "team"])
+                .unwrap()
+                .command,
+            Command::Send {
+                target: ConversationTarget::Group("Design".into()),
+                body: Some("hello team".into()),
+                image: None,
+                read_stdin: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["send", "--group=Design", "--image", "/tmp/pic.png"])
+                .unwrap()
+                .command,
+            Command::Send {
+                target: ConversationTarget::Group("Design".into()),
+                body: None,
+                image: Some(PathBuf::from("/tmp/pic.png")),
+                read_stdin: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["send", "-g", "Design"]).unwrap().command,
+            Command::Send {
+                target: ConversationTarget::Group("Design".into()),
+                body: None,
+                image: None,
+                read_stdin: true,
+            }
+        );
+
+        // Mutual exclusivity on history / chat / read
+        assert!(parse_args(["history", "--group", "Design", "@bob"]).is_err());
+        assert!(parse_args(["chat", "--group", "Design", "@bob"]).is_err());
+        assert!(parse_args(["read", "--group", "Design", "@bob"]).is_err());
+        assert!(parse_args(["send", "--group", "A", "--group", "B", "hi"]).is_err());
+        assert!(parse_args(["send", "--group="]).is_err());
+
+        assert_eq!(
+            parse_args(["chat", "--group", "Design", "-n", "10"])
+                .unwrap()
+                .command,
+            Command::Chat {
+                target: ConversationTarget::Group("Design".into()),
+                history: 10,
+            }
+        );
+        assert_eq!(
+            parse_args(["read", "--group", "Design", "--seq", "4"])
+                .unwrap()
+                .command,
+            Command::Read {
+                target: ConversationTarget::Group("Design".into()),
+                seq: Some(4),
+            }
+        );
+    }
+
+    #[test]
     fn supports_subcommand_help() {
         let parsed = parse_args(["chat", "--help"]).unwrap();
         assert_eq!(parsed.command, Command::Help(Some("chat".into())));
+        let group_help = parse_args(["group", "--help"]).unwrap();
+        assert_eq!(group_help.command, Command::Help(Some("group".into())));
     }
 }

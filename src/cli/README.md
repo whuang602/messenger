@@ -39,7 +39,7 @@ messenger --profile alice send @bob --image ./photo.png "Optional caption"
 # Download an image attachment with automatic SHA-256 verification
 messenger --profile bob download <attachment-id> -o ./saved.png
 
-# Inspect directory, conversations, and paginated history
+# Inspect directory, conversations (1-1 DMs and [group] entries), and paginated history
 messenger --profile alice users
 messenger --profile alice conversations
 messenger --profile alice history @bob --limit 50
@@ -49,16 +49,39 @@ messenger --profile alice chat @bob
 messenger --profile alice watch
 ```
 
-All remote text is sanitized before printing (stripping ANSI CSI/OSC/DCS escape sequences, C0/C1 controls, and Unicode BiDi overrides).
+## Group Chats
+
+Manage groups with `messenger group <subcommand>` and target groups in `send`, `history`, `read`, or `chat` via `--group <id-or-name>` (resolves by UUID or exact/case-insensitive name; ambiguous names fail listing matching IDs):
+
+```bash
+# Create, inspect, and manage group membership
+messenger --profile alice group create "Design" @bob @carol
+messenger --profile alice group list
+messenger --profile alice group members "Design"
+messenger --profile alice group add "Design" @dave
+messenger --profile alice group remove "Design" @dave
+messenger --profile alice group rename "Design" "Product Design"
+messenger --profile alice group leave "Product Design"
+
+# Send text or lossless images to a group, view @sender-attributed history, or join live REPL
+messenger --profile alice send --group "Design" "Kickoff at 2pm"
+messenger --profile alice send --group "Design" --image ./spec.png "Updated mock"
+messenger --profile bob history --group "Design" --limit 50
+messenger --profile bob chat --group "Design"
+```
+
+In `chat --group`, live group messages display `@sender` attribution, rename/membership updates print inline notices, and removal exits cleanly. `watch` renders incoming group messages as `[group-name] @sender: ...` alongside `ConversationUpdated` and `ConversationRemoved` notices.
+
+All remote text (group names, usernames, message bodies, and filenames) is sanitized before printing (stripping ANSI CSI/OSC/DCS escape sequences, C0/C1 controls, and Unicode BiDi overrides).
 
 ## Storage Parity & Admin Commands
 
-Admin endpoints require `ADMIN_TOKEN` (supplied via `MESSENGER_ADMIN_TOKEN`, `--admin-token-file`, or `--admin-token-stdin` — never as a positional argument):
+Admin endpoints require `ADMIN_TOKEN` (supplied via `ADMIN_TOKEN`, `--admin-token-file`, or `--admin-token-stdin` — never as a positional argument):
 
 ```bash
 messenger --profile alice health
-MESSENGER_ADMIN_TOKEN="..." messenger --profile alice admin validation
-MESSENGER_ADMIN_TOKEN="..." messenger --profile alice admin audit
+ADMIN_TOKEN="..." messenger --server http://127.0.0.1:8080 admin validation
+ADMIN_TOKEN="..." messenger --server http://127.0.0.1:8080 admin audit
 ```
 
 Add `--json` to any command for machine-readable output (sensitive bearer tokens are omitted from `register`/`login` JSON output).
