@@ -391,6 +391,100 @@ impl ApiClient {
         decode_json(resp).await
     }
 
+    pub async fn create_group(
+        &self,
+        token: &str,
+        name: &str,
+        member_usernames: &[String],
+        member_ids: &[Uuid],
+    ) -> Result<Conversation, ClientError> {
+        let mut payload = json!({ "name": name });
+        if !member_usernames.is_empty() {
+            payload["member_usernames"] = json!(member_usernames);
+        }
+        if !member_ids.is_empty() {
+            payload["member_ids"] = json!(member_ids);
+        }
+        let resp = self
+            .http
+            .post(self.url("/api/v1/conversations/group"))
+            .bearer_auth(token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn rename_conversation(
+        &self,
+        token: &str,
+        conversation_id: Uuid,
+        name: &str,
+    ) -> Result<Conversation, ClientError> {
+        let resp = self
+            .http
+            .patch(self.url(&format!("/api/v1/conversations/{conversation_id}")))
+            .bearer_auth(token)
+            .json(&json!({ "name": name }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn add_conversation_member_by_username(
+        &self,
+        token: &str,
+        conversation_id: Uuid,
+        username: &str,
+    ) -> Result<Conversation, ClientError> {
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/conversations/{conversation_id}/members")))
+            .bearer_auth(token)
+            .json(&json!({ "username": username }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn add_conversation_member_by_id(
+        &self,
+        token: &str,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Conversation, ClientError> {
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/conversations/{conversation_id}/members")))
+            .bearer_auth(token)
+            .json(&json!({ "user_id": user_id }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn remove_conversation_member(
+        &self,
+        token: &str,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Conversation, ClientError> {
+        let resp = self
+            .http
+            .delete(self.url(&format!(
+                "/api/v1/conversations/{conversation_id}/members/{user_id}"
+            )))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
     pub async fn list_messages(
         &self,
         token: &str,

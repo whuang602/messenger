@@ -5,6 +5,10 @@ use uuid::Uuid;
 
 /// Maximum accepted raw image upload size (10 MiB).
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum number of members allowed in a group conversation.
+pub const MAX_GROUP_MEMBERS: usize = 64;
+/// Maximum number of Unicode scalar values allowed in a group conversation name.
+pub const MAX_GROUP_NAME_CHARS: usize = 64;
 
 /// Computes the lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -163,6 +167,70 @@ pub fn has_visible_message_content(body: &str) -> bool {
     body.chars().any(|c| !is_invisible_or_blank_char(c))
 }
 
+/// Validates and normalizes a group conversation name.
+///
+/// Trims leading/trailing whitespace, rejects empty or invisible-only names,
+/// rejects NUL, C0/C1 control characters, DEL, Unicode line/paragraph separators
+/// (`U+2028`/`U+2029`), BiDi override/isolate controls, and zero-width/invisible
+/// spoofing characters (while allowing emoji ZWJ `U+200D` and VS16 `U+FE0F` inside
+/// visible names), and enforces 1..=64 Unicode scalar values and at most 128 UTF-8 bytes.
+pub fn normalize_group_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !has_visible_message_content(trimmed) {
+        return Err("group name cannot be empty".into());
+    }
+    if trimmed.chars().any(is_disallowed_group_name_char) {
+        return Err(
+            "group name contains disallowed control, BiDi, or invisible formatting characters"
+                .into(),
+        );
+    }
+    let char_count = trimmed.chars().count();
+    if char_count == 0 || char_count > MAX_GROUP_NAME_CHARS {
+        return Err(format!(
+            "group name must be between 1 and {MAX_GROUP_NAME_CHARS} characters"
+        ));
+    }
+    if trimmed.len() > 128 {
+        return Err("group name must be at most 128 UTF-8 bytes".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_disallowed_group_name_char(c: char) -> bool {
+    c == '\0'
+        || c.is_control()
+        || matches!(
+            c,
+            // Soft hyphen, Combining Grapheme Joiner, Arabic Letter Mark
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                // Hangul Fillers, Khmer Vowel Inherent, Mongolian Vowel Separator
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180E}'
+                // Zero-width space/non-joiner and LRM/RLM (intentionally allow U+200D ZWJ for emoji)
+                | '\u{200B}'
+                | '\u{200C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                // Unicode Line / Paragraph Separators (single-line breaks)
+                | '\u{2028}'
+                | '\u{2029}'
+                // BiDi embeddings / overrides / pop
+                | '\u{202A}'..='\u{202E}'
+                // Word joiner, invisible math operators, BiDi isolates, deprecated format chars
+                | '\u{2060}'..='\u{206F}'
+                // Visually blank filler characters
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FFA0}'
+                // BOM / Zero-Width No-Break Space
+                | '\u{FEFF}'
+        )
+}
+
 /// Deterministic canonical key for a 1-1 conversation between two distinct users.
 pub fn direct_conversation_key(a: Uuid, b: Uuid) -> String {
     if a <= b {
@@ -269,6 +337,10 @@ pub struct Conversation {
     pub id: Uuid,
     pub kind: ConversationKind,
     pub direct_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_id: Option<Uuid>,
     /// Always kept sorted ascending so comparisons across storage engines are deterministic.
     pub members: Vec<Uuid>,
     pub last_seq: i64,
@@ -412,6 +484,12 @@ pub enum ServerWsMessage {
         conversation_id: Uuid,
         user_id: Uuid,
         last_read_seq: i64,
+    },
+    ConversationUpdated {
+        conversation: Conversation,
+    },
+    ConversationRemoved {
+        conversation_id: Uuid,
     },
     Pong,
     Error {

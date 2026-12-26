@@ -38,6 +38,8 @@ async fn custom_db_roundtrip_and_persistence() {
         id: Uuid::new_v4(),
         kind: ConversationKind::Direct,
         direct_key: Some(direct_conversation_key(alice.id, bob.id)),
+        name: None,
+        creator_id: None,
         members,
         last_seq: 0,
         created_at: utc_now_micros(),
@@ -204,6 +206,8 @@ fn make_conversation(a: Uuid, b: Uuid) -> Conversation {
         id: Uuid::new_v4(),
         kind: ConversationKind::Direct,
         direct_key: Some(direct_conversation_key(a, b)),
+        name: None,
+        creator_id: None,
         members,
         last_seq: 0,
         created_at: utc_now_micros(),
@@ -680,3 +684,247 @@ async fn custom_db_image_attachment_byte_for_byte_persistence() {
     assert_eq!(metas.len(), 2);
     reopened.shutdown().await;
 }
+
+#[test]
+fn normalize_group_name_validation_rules() {
+    use messenger_server::models::{MAX_GROUP_NAME_CHARS, normalize_group_name};
+
+    assert_eq!(
+        normalize_group_name("  Engineering Core  ").unwrap(),
+        "Engineering Core"
+    );
+    assert_eq!(
+        normalize_group_name("🚀 Team Alpha").unwrap(),
+        "🚀 Team Alpha"
+    );
+
+    // Exact boundary: 64 ASCII chars (64 bytes) ok; 65 chars rejected.
+    let ok_64 = "a".repeat(MAX_GROUP_NAME_CHARS);
+    assert_eq!(normalize_group_name(&ok_64).unwrap(), ok_64);
+    assert!(normalize_group_name(&"a".repeat(MAX_GROUP_NAME_CHARS + 1)).is_err());
+
+    // Exact UTF-8 byte boundary: 32 x 4-byte emoji = 128 bytes ok; 33 = 132 bytes rejected.
+    let ok_128_bytes = "🚀".repeat(32);
+    assert_eq!(ok_128_bytes.len(), 128);
+    assert_eq!(normalize_group_name(&ok_128_bytes).unwrap(), ok_128_bytes);
+    let too_many_bytes = "🚀".repeat(33);
+    assert_eq!(too_many_bytes.len(), 132);
+    assert!(normalize_group_name(&too_many_bytes).is_err());
+
+    // Empty / invisible-only names rejected.
+    for bad in [
+        "",
+        "    ",
+        "\t  \n ",
+        "\u{200b}",
+        "\u{200b}\u{feff}\u{200d}",
+        "\u{3164}",
+        "\u{2800}",
+    ] {
+        assert!(
+            normalize_group_name(bad).is_err(),
+            "expected empty/invisible name {bad:?} to be rejected"
+        );
+    }
+
+    // NUL, C0/C1 controls, DEL, BiDi override/isolate, U+2028/U+2029, and mixed zero-width/invisible spoof chars rejected.
+    for bad in [
+        "team\0alpha",
+        "team\nalpha",
+        "team\ralpha",
+        "team\x1b[31malpha",
+        "team\x7falpha",
+        "team\u{0085}alpha",
+        "team\u{009b}alpha",
+        "team\u{00ad}alpha",
+        "team\u{034f}alpha",
+        "team\u{061c}alpha",
+        "Design\u{200b}",
+        "Design\u{200c}Team",
+        "team\u{200e}alpha",
+        "team\u{200f}alpha",
+        "Line1\u{2028}Line2",
+        "Para1\u{2029}Para2",
+        "team\u{202a}alpha",
+        "team\u{202e}alpha",
+        "team\u{2060}alpha",
+        "team\u{2066}alpha",
+        "team\u{2069}alpha",
+        "Design\u{feff}",
+        "Design\u{2800}Blank",
+        "Design\u{3164}Filler",
+    ] {
+        assert!(
+            normalize_group_name(bad).is_err(),
+            "expected unsafe/invisible-spoofed name {bad:?} to be rejected"
+        );
+    }
+
+    // Standard emoji ZWJ (U+200D) and VS16 (U+FE0F) sequences inside visible names remain allowed.
+    for ok in [
+        "Family 👨\u{200d}👩\u{200d}👧\u{200d}👦",
+        "Heart ❤\u{fe0f}\u{200d}🔥",
+    ] {
+        assert_eq!(
+            normalize_group_name(ok).unwrap(),
+            ok,
+            "expected emoji ZWJ/VS16 name {ok:?} to be accepted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn custom_db_group_lifecycle_and_member_cleanup() {
+    use messenger_server::models::ReadCursor;
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("group_lifecycle.db");
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    let charlie = make_user("charlie");
+    let dave = make_user("dave");
+
+    let mut initial_members = vec![alice.id, bob.id, charlie.id];
+    initial_members.sort();
+    let group = Conversation {
+        id: Uuid::new_v4(),
+        kind: ConversationKind::Group,
+        direct_key: None,
+        name: Some("Launch Squad".into()),
+        creator_id: Some(alice.id),
+        members: initial_members.clone(),
+        last_seq: 0,
+        created_at: utc_now_micros(),
+    };
+
+    let msg1 = Message {
+        id: Uuid::new_v4(),
+        conversation_id: group.id,
+        seq: 1,
+        sender_id: alice.id,
+        recipient_id: None,
+        content_type: "text/plain".into(),
+        body: "Welcome team!".into(),
+        attachment: None,
+        created_at: utc_now_micros(),
+        delivered_at: None,
+    };
+    let msg2 = Message {
+        id: Uuid::new_v4(),
+        conversation_id: group.id,
+        seq: 2,
+        sender_id: bob.id,
+        recipient_id: None,
+        content_type: "text/plain".into(),
+        body: "Ready to ship".into(),
+        attachment: None,
+        created_at: utc_now_micros(),
+        delivered_at: None,
+    };
+
+    {
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+        for u in [&alice, &bob, &charlie, &dave] {
+            store.put_user(u.clone()).await.unwrap();
+        }
+        store.put_conversation(group.clone()).await.unwrap();
+        store.put_message(msg1.clone()).await.unwrap();
+        store.put_message(msg2.clone()).await.unwrap();
+
+        // Check unread counts across all 3 members.
+        let alice_sum = store.list_user_conversation_summaries(alice.id).await.unwrap();
+        assert_eq!(alice_sum.len(), 1);
+        assert_eq!(alice_sum[0].unread_count, 1); // msg2 from bob
+        assert_eq!(alice_sum[0].name.as_deref(), Some("Launch Squad"));
+        assert_eq!(alice_sum[0].creator_id, Some(alice.id));
+
+        let bob_sum = store.list_user_conversation_summaries(bob.id).await.unwrap();
+        assert_eq!(bob_sum[0].unread_count, 1); // msg1 from alice
+
+        let charlie_sum = store.list_user_conversation_summaries(charlie.id).await.unwrap();
+        assert_eq!(charlie_sum[0].unread_count, 2); // msg1 + msg2
+
+        // Bob advances read cursor to seq 2.
+        store
+            .put_read_cursor(ReadCursor {
+                conversation_id: group.id,
+                user_id: bob.id,
+                last_read_seq: 2,
+            })
+            .await
+            .unwrap();
+        let bob_sum = store.list_user_conversation_summaries(bob.id).await.unwrap();
+        assert_eq!(bob_sum[0].unread_count, 0);
+        assert_eq!(bob_sum[0].last_read_seq, 2);
+
+        // Add dave to existing group with 2 messages: dave should see unread_count == 2.
+        let mut with_dave = store.get_conversation(group.id).await.unwrap().unwrap();
+        with_dave.members.push(dave.id);
+        with_dave.members.sort();
+        store.put_conversation(with_dave.clone()).await.unwrap();
+        let dave_sum = store.list_user_conversation_summaries(dave.id).await.unwrap();
+        assert_eq!(dave_sum.len(), 1);
+        assert_eq!(dave_sum[0].unread_count, 2);
+
+        // Rename group.
+        let mut renamed = with_dave.clone();
+        renamed.name = Some("Launch Squad v2".into());
+        store.put_conversation(renamed.clone()).await.unwrap();
+        assert_eq!(
+            store
+                .get_conversation(group.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Launch Squad v2")
+        );
+
+        // Remove bob: must clean user_convs, read_cursor, and conv_unread_seqs.
+        let mut without_bob = renamed.clone();
+        without_bob.members.retain(|&id| id != bob.id);
+        store
+            .remove_conversation_member(without_bob.clone(), bob.id)
+            .await
+            .unwrap();
+
+        assert!(store.list_user_conversations(bob.id).await.unwrap().is_empty());
+        assert_eq!(store.get_read_cursor(group.id, bob.id).await.unwrap(), None);
+        let all_cursors = store.list_all_read_cursors().await.unwrap();
+        assert!(all_cursors.iter().all(|c| c.user_id != bob.id));
+
+        // A late put_read_cursor for removed non-member bob must be a no-op so it
+        // cannot stick and corrupt state if bob is later re-added.
+        store
+            .put_read_cursor(ReadCursor {
+                conversation_id: group.id,
+                user_id: bob.id,
+                last_read_seq: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.get_read_cursor(group.id, bob.id).await.unwrap(), None);
+
+        // Re-adding bob starts bob with fresh cursor 0 and unread_count == 1 (only alice's msg1).
+        store.put_conversation(renamed.clone()).await.unwrap();
+        let bob_readded = store.list_user_conversation_summaries(bob.id).await.unwrap();
+        assert_eq!(bob_readded.len(), 1);
+        assert_eq!(bob_readded[0].last_read_seq, 0);
+        assert_eq!(bob_readded[0].unread_count, 1);
+
+        store.shutdown().await;
+    }
+
+    // Reopen from disk and verify group metadata + messages persisted cleanly.
+    let reopened = CustomDbStore::open(&db_path).expect("reopen custom db");
+    let conv = reopened.get_conversation(group.id).await.unwrap().unwrap();
+    assert_eq!(conv.kind, ConversationKind::Group);
+    assert_eq!(conv.name.as_deref(), Some("Launch Squad v2"));
+    assert_eq!(conv.creator_id, Some(alice.id));
+    assert_eq!(conv.members.len(), 4);
+    assert_eq!(conv.last_seq, 2);
+    reopened.shutdown().await;
+}
+

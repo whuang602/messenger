@@ -1,12 +1,12 @@
 # Messenger
 
-A fast, real-time **1-1 chat server** written in Rust (`axum` + `tokio`), paired with a responsive **React/TypeScript web app** and a native **Rust CLI (`messenger`)**.
+A fast, real-time **1-1 and group chat server** written in Rust (`axum` + `tokio`), paired with a responsive **React/TypeScript web app** and a native **Rust CLI (`messenger`)**.
 
 Every write is persisted to **PostgreSQL** (source of truth) and mirrored **1-for-1** into [`whuang602/database`](https://github.com/whuang602/database) (`db-engine`) for backup and continuous parity validation against our external custom database engine.
 
 ## Goal
 
-Build a lean, security-first, **self-hostable private messenger** designed to run on a local Linux machine or Raspberry Pi (over LAN or Tailscale), while continuously stress-testing and validating our custom storage engine in real workloads. Near-term capabilities cover encrypted 1-1 messaging, lossless image transfer, multi-surface sync across web and CLI, native TLS, and AES-256-GCM encryption at rest; future milestones target group chats and client-side end-to-end encryption.
+Build a lean, security-first, **self-hostable private messenger** designed to run on a local Linux machine or Raspberry Pi (over LAN or Tailscale), while continuously stress-testing and validating our custom storage engine in real workloads. Current capabilities cover 1-1 and group chats (up to 64 members), lossless image transfer, multi-surface sync across web and CLI, native TLS, and AES-256-GCM encryption at rest; future milestones target Spaces/Channels and client-side end-to-end encryption.
 
 ## Architecture
 
@@ -42,7 +42,7 @@ To serve the web app directly from `messenger-server` on a single origin, build 
 
 Nuanced configuration, security controls, CLI workflows, and testing instructions live in each component's directory:
 
-- **[`src/README.md`](src/README.md)** — Core server, Argon2id auth, native TLS, AES-256-GCM at-rest encryption, mirrored storage (`db-engine`), environment variables, and CI/testing.
-- **[`src/cli/README.md`](src/cli/README.md)** — Native `messenger` CLI usage, `--ca-cert` TLS pinning, lossless `--image` send/download, profiles, and `admin` parity commands.
-- **[`web/README.md`](web/README.md)** — React/TypeScript web client architecture, single-use WS tickets, lossless images, mobile support, and npm security checks.
+- **[`src/README.md`](src/README.md)** — Core server, 1-1 & group REST/WebSocket APIs, Argon2id auth, native TLS, AES-256-GCM at-rest encryption, mirrored storage (`db-engine`), environment variables, and CI/testing.
+- **[`src/cli/README.md`](src/cli/README.md)** — Native `messenger` CLI usage, `messenger group` / `--group` workflows, `--ca-cert` TLS pinning, lossless `--image` send/download, profiles, and `admin` parity commands.
+- **[`web/README.md`](web/README.md)** — React/TypeScript web client architecture, group creation modal & info drawer, single-use WS tickets, lossless images, mobile support, and npm security checks.
 - **[`scripts/README.md`](scripts/README.md)** — Fresh-machine bootstrap script flags, Docker vs. native PostgreSQL modes, and Raspberry Pi setup.

@@ -14,6 +14,8 @@ export type ConversationKind = 'direct' | 'group'
 export interface Conversation {
   id: string
   kind: ConversationKind
+  name?: string | null
+  creator_id?: string | null
   direct_key: string | null
   members: string[]
   last_seq: number
@@ -137,6 +139,8 @@ export type ServerWsMessage =
       user_id: string
       last_read_seq: number
     }
+  | { type: 'conversation_updated'; conversation: Conversation }
+  | { type: 'conversation_removed'; conversation_id: string }
   | { type: 'pong' }
   | {
       type: 'error'

@@ -16,22 +16,25 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::cli::args::{
-    AdminTokenSource, Command, DEFAULT_PROFILE, DEFAULT_SERVER_URL, GlobalOptions, PasswordSource,
-    help_text, parse_args,
+    AdminTokenSource, Command, ConversationTarget, DEFAULT_PROFILE, DEFAULT_SERVER_URL,
+    GlobalOptions, GroupCommand, PasswordSource, help_text, parse_args,
 };
 use crate::cli::client::{
     ApiClient, ClientError, is_cleartext_non_loopback, normalize_server_url,
 };
 use crate::cli::format::{
-    format_audit_report, format_conversations, format_health, format_history, format_local_time,
-    format_message_line, format_users, format_validation_stats, sanitize_terminal_text,
+    format_audit_report, format_conversations, format_group_members, format_groups, format_health,
+    format_history_for, format_local_time, format_message_line, format_message_line_for,
+    format_users, format_validation_stats, format_watch_group_message, group_display_name,
+    sanitize_terminal_text,
 };
 use crate::cli::session::{
     SavedSession, default_config_dir, delete_session, load_session, save_session, validate_profile,
 };
 use crate::crypto;
 use crate::models::{
-    ClientWsMessage, Conversation, ServerWsMessage, has_visible_message_content, normalize_username,
+    ClientWsMessage, Conversation, ConversationKind, ConversationSummary, ServerWsMessage,
+    has_visible_message_content, normalize_group_name, normalize_username,
 };
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -322,6 +325,17 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             Ok(0)
         }
 
+        Command::Group(group_cmd) => {
+            let (api, saved) = require_session(
+                &config_dir,
+                &profile,
+                explicit_server.as_deref(),
+                ca_cert.as_deref(),
+            )?;
+            run_group_command(&api, &saved, group_cmd, json_output).await?;
+            Ok(0)
+        }
+
         Command::Send {
             target,
             body,
@@ -382,7 +396,8 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                 validate_message_body(&body)?;
             }
 
-            let resolved = resolve_target(&api, &saved, &target).await?;
+            let resolved = resolve_conversation_target(&api, &saved, &target).await?;
+            let is_group = resolved.conversation.kind == ConversationKind::Group;
             let client_msg_id = Uuid::new_v4().to_string();
 
             let (msg, uploaded_meta) = if let Some((
@@ -432,6 +447,20 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
 
             if json_output {
                 print_json(&msg)?;
+            } else if is_group {
+                let safe_group = sanitize_terminal_text(&resolved.peer_label, false);
+                if let Some(uploaded) = uploaded_meta {
+                    println!(
+                        "Sent image {} ({} · sha256:{}) to [group] {} (#{})",
+                        sanitize_terminal_text(&uploaded.filename, false),
+                        crate::cli::format::format_bytes(u64::try_from(uploaded.byte_size).ok()),
+                        &uploaded.sha256[..12],
+                        safe_group,
+                        msg.seq
+                    );
+                } else {
+                    println!("Sent to [group] {} (#{})", safe_group, msg.seq);
+                }
             } else {
                 let status = if msg.delivered_at.is_some() {
                     "✓✓ delivered"
@@ -507,7 +536,8 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                 explicit_server.as_deref(),
                 ca_cert.as_deref(),
             )?;
-            let resolved = resolve_target(&api, &saved, &target).await?;
+            let resolved = resolve_conversation_target(&api, &saved, &target).await?;
+            let is_group = resolved.conversation.kind == ConversationKind::Group;
             let users = api.list_users(&saved.token).await?;
             let users_by_id = username_map(&users, &saved.user);
 
@@ -541,12 +571,13 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             } else {
                 println!(
                     "{}",
-                    format_history(
+                    format_history_for(
                         &resolved.peer_label,
                         &page.messages,
                         page.has_more,
                         saved.user.id,
                         &users_by_id,
+                        is_group,
                     )
                 );
             }
@@ -560,13 +591,20 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                 explicit_server.as_deref(),
                 ca_cert.as_deref(),
             )?;
-            let resolved = resolve_target(&api, &saved, &target).await?;
+            let resolved = resolve_conversation_target(&api, &saved, &target).await?;
+            let is_group = resolved.conversation.kind == ConversationKind::Group;
             let target_seq = seq.unwrap_or(resolved.conversation.last_seq);
             let cursor = api
                 .mark_read(&saved.token, resolved.conversation.id, target_seq)
                 .await?;
             if json_output {
                 print_json(&cursor)?;
+            } else if is_group {
+                println!(
+                    "Marked [group] {} read through #{}",
+                    sanitize_terminal_text(&resolved.peer_label, false),
+                    cursor.last_read_seq
+                );
             } else {
                 println!(
                     "Marked {} read through #{}",
@@ -640,6 +678,327 @@ struct ResolvedTarget {
     peer_label: String,
 }
 
+async fn run_group_command(
+    api: &ApiClient,
+    saved: &SavedSession,
+    cmd: GroupCommand,
+    json_output: bool,
+) -> Result<(), CliFailure> {
+    match cmd {
+        GroupCommand::Create { name, members } => {
+            let normalized_name = normalize_group_name(&name).map_err(CliFailure::error)?;
+            let mut member_usernames = Vec::new();
+            let mut member_ids = Vec::new();
+            for raw in members {
+                let trimmed = raw.trim();
+                let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+                if let Ok(uid) = Uuid::parse_str(stripped) {
+                    member_ids.push(uid);
+                } else {
+                    let uname = normalize_username(stripped).map_err(CliFailure::error)?;
+                    member_usernames.push(uname);
+                }
+            }
+            let conv = api
+                .create_group(
+                    &saved.token,
+                    &normalized_name,
+                    &member_usernames,
+                    &member_ids,
+                )
+                .await?;
+            if json_output {
+                print_json(&conv)?;
+            } else {
+                let users = api.list_users(&saved.token).await.unwrap_or_default();
+                let users_by_id = username_map(&users, &saved.user);
+                let mut ordered = conv.members.clone();
+                ordered.sort_by(|a, b| {
+                    let a_owner = conv.creator_id == Some(*a);
+                    let b_owner = conv.creator_id == Some(*b);
+                    b_owner.cmp(&a_owner).then_with(|| {
+                        let a_name = users_by_id.get(a).map(String::as_str).unwrap_or("");
+                        let b_name = users_by_id.get(b).map(String::as_str).unwrap_or("");
+                        a_name.cmp(b_name).then_with(|| a.cmp(b))
+                    })
+                });
+                let member_labels: Vec<String> = ordered
+                    .into_iter()
+                    .map(|uid| {
+                        let handle = users_by_id
+                            .get(&uid)
+                            .map(|u| format!("@{}", sanitize_terminal_text(u, false)))
+                            .unwrap_or_else(|| uid.to_string());
+                        if conv.creator_id == Some(uid) {
+                            format!("{handle} (owner)")
+                        } else {
+                            handle
+                        }
+                    })
+                    .collect();
+                println!(
+                    "Created group \"{}\" ({})",
+                    group_display_name(&conv),
+                    conv.id
+                );
+                println!(
+                    "Members ({}): {}",
+                    conv.members.len(),
+                    member_labels.join(", ")
+                );
+            }
+            Ok(())
+        }
+
+        GroupCommand::List => {
+            let convs = api.list_conversations(&saved.token).await?;
+            let groups: Vec<ConversationSummary> = convs
+                .into_iter()
+                .filter(|c| c.kind == ConversationKind::Group)
+                .collect();
+            if json_output {
+                print_json(&json!({ "groups": groups }))?;
+            } else {
+                println!("{}", format_groups(&groups));
+            }
+            Ok(())
+        }
+
+        GroupCommand::Members { group } => {
+            let target = resolve_group(api, saved, &group).await?;
+            let users = api.list_users(&saved.token).await?;
+            let users_by_id = username_map(&users, &saved.user);
+            if json_output {
+                let mut ordered = target.members.clone();
+                ordered.sort_by(|a, b| {
+                    let a_owner = target.creator_id == Some(*a);
+                    let b_owner = target.creator_id == Some(*b);
+                    b_owner.cmp(&a_owner).then_with(|| {
+                        let a_name = users_by_id.get(a).map(String::as_str).unwrap_or("");
+                        let b_name = users_by_id.get(b).map(String::as_str).unwrap_or("");
+                        a_name.cmp(b_name).then_with(|| a.cmp(b))
+                    })
+                });
+                let members_json: Vec<serde_json::Value> = ordered
+                    .into_iter()
+                    .map(|uid| {
+                        json!({
+                            "id": uid,
+                            "username": users_by_id.get(&uid).cloned(),
+                            "is_owner": target.creator_id == Some(uid),
+                        })
+                    })
+                    .collect();
+                print_json(&json!({
+                    "conversation_id": target.id,
+                    "name": target.name,
+                    "creator_id": target.creator_id,
+                    "members": members_json,
+                }))?;
+            } else {
+                println!(
+                    "{}",
+                    format_group_members(&target.conversation, saved.user.id, &users_by_id)
+                );
+            }
+            Ok(())
+        }
+
+        GroupCommand::Add { group, user } => {
+            let target = resolve_group(api, saved, &group).await?;
+            let stripped = user.trim().strip_prefix('@').unwrap_or(user.trim());
+            let (updated, label) = if let Ok(uid) = Uuid::parse_str(stripped) {
+                let updated = api
+                    .add_conversation_member_by_id(&saved.token, target.id, uid)
+                    .await?;
+                (updated, uid.to_string())
+            } else {
+                let username = normalize_username(stripped).map_err(CliFailure::error)?;
+                let updated = api
+                    .add_conversation_member_by_username(&saved.token, target.id, &username)
+                    .await?;
+                (updated, format!("@{username}"))
+            };
+            if json_output {
+                print_json(&updated)?;
+            } else {
+                let count = updated.members.len();
+                let unit = if count == 1 { "member" } else { "members" };
+                println!(
+                    "Added {} to group \"{}\" ({}) — {count} {unit}",
+                    sanitize_terminal_text(&label, false),
+                    group_display_name(&updated),
+                    updated.id
+                );
+            }
+            Ok(())
+        }
+
+        GroupCommand::Remove { group, user } => {
+            let target = resolve_group(api, saved, &group).await?;
+            let stripped = user.trim().strip_prefix('@').unwrap_or(user.trim());
+            let (target_user_id, label) = if let Ok(uid) = Uuid::parse_str(stripped) {
+                (uid, uid.to_string())
+            } else {
+                let username = normalize_username(stripped).map_err(CliFailure::error)?;
+                let users = api.list_users(&saved.token).await?;
+                let found_id = if saved.user.username == username {
+                    Some(saved.user.id)
+                } else {
+                    users
+                        .into_iter()
+                        .find(|u| u.username == username)
+                        .map(|u| u.id)
+                };
+                let uid = found_id
+                    .ok_or_else(|| CliFailure::error(format!("user '@{username}' not found")))?;
+                (uid, format!("@{username}"))
+            };
+            let updated = api
+                .remove_conversation_member(&saved.token, target.id, target_user_id)
+                .await?;
+            if json_output {
+                print_json(&updated)?;
+            } else {
+                let count = updated.members.len();
+                let unit = if count == 1 { "member" } else { "members" };
+                println!(
+                    "Removed {} from group \"{}\" ({}) — {count} {unit}",
+                    sanitize_terminal_text(&label, false),
+                    group_display_name(&updated),
+                    updated.id
+                );
+            }
+            Ok(())
+        }
+
+        GroupCommand::Rename { group, new_name } => {
+            let normalized = normalize_group_name(&new_name).map_err(CliFailure::error)?;
+            let target = resolve_group(api, saved, &group).await?;
+            let old_name = group_display_name(&target.conversation);
+            let updated = api
+                .rename_conversation(&saved.token, target.id, &normalized)
+                .await?;
+            if json_output {
+                print_json(&updated)?;
+            } else {
+                println!(
+                    "Renamed group ({}) from \"{old_name}\" to \"{}\"",
+                    updated.id,
+                    group_display_name(&updated)
+                );
+            }
+            Ok(())
+        }
+
+        GroupCommand::Leave { group } => {
+            let target = resolve_group(api, saved, &group).await?;
+            let old_name = group_display_name(&target.conversation);
+            let updated = api
+                .remove_conversation_member(&saved.token, target.id, saved.user.id)
+                .await?;
+            if json_output {
+                print_json(&updated)?;
+            } else {
+                println!("Left group \"{old_name}\" ({})", target.id);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn ambiguous_group_error(query: &str, matches: &[&ConversationSummary]) -> CliFailure {
+    let items: Vec<String> = matches
+        .iter()
+        .map(|c| {
+            format!(
+                "{} (\"{}\", {} members)",
+                c.id,
+                group_display_name(&c.conversation),
+                c.members.len()
+            )
+        })
+        .collect();
+    CliFailure::error(format!(
+        "ambiguous group name '{}' matches {} groups; specify a group ID instead: {}",
+        query,
+        matches.len(),
+        items.join(", ")
+    ))
+}
+
+async fn resolve_group(
+    api: &ApiClient,
+    saved: &SavedSession,
+    raw_group: &str,
+) -> Result<ConversationSummary, CliFailure> {
+    let trimmed = raw_group.trim();
+    if trimmed.is_empty() {
+        return Err(CliFailure::error("group name or ID cannot be empty"));
+    }
+
+    let convs = api.list_conversations(&saved.token).await?;
+    let groups: Vec<ConversationSummary> = convs
+        .into_iter()
+        .filter(|c| c.kind == ConversationKind::Group)
+        .collect();
+
+    if let Ok(uuid) = Uuid::parse_str(trimmed) {
+        if let Some(found) = groups.into_iter().find(|c| c.id == uuid) {
+            return Ok(found);
+        }
+        return Err(CliFailure::error(format!(
+            "group '{trimmed}' not found (or you are not a member)"
+        )));
+    }
+
+    let exact: Vec<&ConversationSummary> = groups
+        .iter()
+        .filter(|c| c.name.as_deref() == Some(trimmed))
+        .collect();
+    match exact.len() {
+        1 => return Ok(exact[0].clone()),
+        n if n > 1 => return Err(ambiguous_group_error(trimmed, &exact)),
+        _ => {}
+    }
+
+    let lower = trimmed.to_lowercase();
+    let ci: Vec<&ConversationSummary> = groups
+        .iter()
+        .filter(|c| {
+            c.name
+                .as_deref()
+                .map(|n| n.to_lowercase() == lower)
+                .unwrap_or(false)
+        })
+        .collect();
+    match ci.len() {
+        1 => Ok(ci[0].clone()),
+        n if n > 1 => Err(ambiguous_group_error(trimmed, &ci)),
+        _ => Err(CliFailure::error(format!(
+            "group '{trimmed}' not found (run `messenger group list` to see your groups)"
+        ))),
+    }
+}
+
+async fn resolve_conversation_target(
+    api: &ApiClient,
+    saved: &SavedSession,
+    target: &ConversationTarget,
+) -> Result<ResolvedTarget, CliFailure> {
+    match target {
+        ConversationTarget::Group(group_ref) => {
+            let group = resolve_group(api, saved, group_ref).await?;
+            let peer_label = group_display_name(&group.conversation);
+            Ok(ResolvedTarget {
+                conversation: group.conversation,
+                peer_label,
+            })
+        }
+        ConversationTarget::DirectOrId(raw) => resolve_target(api, saved, raw).await,
+    }
+}
+
 async fn resolve_target(
     api: &ApiClient,
     saved: &SavedSession,
@@ -662,12 +1021,16 @@ async fn resolve_target(
     if let Ok(uuid) = Uuid::parse_str(trimmed) {
         let convs = api.list_conversations(&saved.token).await?;
         if let Some(existing) = convs.into_iter().find(|c| c.id == uuid) {
-            let users = api.list_users(&saved.token).await.unwrap_or_default();
-            let users_by_id = username_map(&users, &saved.user);
-            let peer_label = existing
-                .other_direct_member(saved.user.id)
-                .and_then(|id| users_by_id.get(&id).map(|name| format!("@{name}")))
-                .unwrap_or_else(|| existing.id.to_string());
+            let peer_label = if existing.kind == ConversationKind::Group {
+                group_display_name(&existing.conversation)
+            } else {
+                let users = api.list_users(&saved.token).await.unwrap_or_default();
+                let users_by_id = username_map(&users, &saved.user);
+                existing
+                    .other_direct_member(saved.user.id)
+                    .and_then(|id| users_by_id.get(&id).map(|name| format!("@{name}")))
+                    .unwrap_or_else(|| existing.id.to_string())
+            };
             return Ok(ResolvedTarget {
                 conversation: existing.conversation,
                 peer_label,
@@ -697,14 +1060,29 @@ async fn resolve_target(
 async fn run_interactive_chat(
     api: &ApiClient,
     saved: &SavedSession,
-    target: &str,
+    target: &ConversationTarget,
     history_limit: usize,
     json_output: bool,
 ) -> Result<(), CliFailure> {
-    let resolved = resolve_target(api, saved, target).await?;
+    let resolved = resolve_conversation_target(api, saved, target).await?;
     let conv_id = resolved.conversation.id;
-    let users = api.list_users(&saved.token).await?;
-    let mut users_by_id = username_map(&users, &saved.user);
+    let is_group = resolved.conversation.kind == ConversationKind::Group;
+    let mut current_label = resolved.peer_label.clone();
+    let mut current_member_count = resolved.conversation.members.len();
+
+    let (users, convs) = tokio::join!(
+        api.list_users(&saved.token),
+        api.list_conversations(&saved.token)
+    );
+    let mut users_by_id = username_map(&users?, &saved.user);
+    let mut convs_by_id: HashMap<Uuid, Conversation> = convs
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id, c.conversation))
+        .collect();
+    convs_by_id
+        .entry(conv_id)
+        .or_insert_with(|| resolved.conversation.clone());
 
     let mut oldest_seq: Option<i64> = None;
     let mut newest_seq: i64 = 0;
@@ -735,12 +1113,13 @@ async fn run_interactive_chat(
         } else if !page.messages.is_empty() {
             println!(
                 "{}",
-                format_history(
-                    &resolved.peer_label,
+                format_history_for(
+                    &current_label,
                     &page.messages,
                     page.has_more,
                     saved.user.id,
                     &users_by_id,
+                    is_group,
                 )
             );
         }
@@ -750,12 +1129,26 @@ async fn run_interactive_chat(
     let (mut ws_sink, mut ws_read) = ws_stream.split();
 
     if !json_output {
-        println!(
-            "Connected to {} as @{} — chatting with {}. Type a message or /help, /quit.",
-            sanitize_terminal_text(api.base_url(), false),
-            sanitize_terminal_text(&saved.user.username, false),
-            sanitize_terminal_text(&resolved.peer_label, false)
-        );
+        if is_group {
+            let unit = if current_member_count == 1 {
+                "member"
+            } else {
+                "members"
+            };
+            println!(
+                "Connected to {} as @{} — chatting in [group] {} ({current_member_count} {unit}). Type a message or /help, /quit.",
+                sanitize_terminal_text(api.base_url(), false),
+                sanitize_terminal_text(&saved.user.username, false),
+                sanitize_terminal_text(&current_label, false)
+            );
+        } else {
+            println!(
+                "Connected to {} as @{} — chatting with {}. Type a message or /help, /quit.",
+                sanitize_terminal_text(api.base_url(), false),
+                sanitize_terminal_text(&saved.user.username, false),
+                sanitize_terminal_text(&current_label, false)
+            );
+        }
         let _ = io::stdout().flush();
     }
 
@@ -764,6 +1157,7 @@ async fn run_interactive_chat(
         MAX_MESSAGE_BYTES + 2,
     );
     let mut pending_acks: HashSet<String> = HashSet::new();
+    let mut removed_from_chat = false;
 
     loop {
         tokio::select! {
@@ -775,23 +1169,34 @@ async fn run_interactive_chat(
                     Some(Ok(WsMessage::Text(text))) => {
                         match serde_json::from_str::<ServerWsMessage>(&text) {
                             Ok(frame) => {
-                                let mark_read_seq = handle_chat_frame(
+                                refresh_missing_user_for_frame(api, saved, &frame, &mut users_by_id).await;
+                                match handle_chat_frame(
                                     &frame,
                                     conv_id,
+                                    is_group,
+                                    &mut current_label,
+                                    &mut current_member_count,
                                     saved,
                                     &mut users_by_id,
+                                    &mut convs_by_id,
                                     &mut pending_acks,
                                     &mut oldest_seq,
                                     &mut newest_seq,
                                     json_output,
-                                )?;
-                                if let Some(seq) = mark_read_seq {
-                                    let mark = ClientWsMessage::MarkRead {
-                                        conversation_id: conv_id,
-                                        seq,
-                                    };
-                                    if let Ok(encoded) = serde_json::to_string(&mark) {
-                                        let _ = ws_sink.send(WsMessage::Text(encoded.into())).await;
+                                )? {
+                                    ChatFrameAction::None => {}
+                                    ChatFrameAction::MarkRead(seq) => {
+                                        let mark = ClientWsMessage::MarkRead {
+                                            conversation_id: conv_id,
+                                            seq,
+                                        };
+                                        if let Ok(encoded) = serde_json::to_string(&mark) {
+                                            let _ = ws_sink.send(WsMessage::Text(encoded.into())).await;
+                                        }
+                                    }
+                                    ChatFrameAction::ExitRemoved => {
+                                        removed_from_chat = true;
+                                        break;
                                     }
                                 }
                             }
@@ -829,7 +1234,8 @@ async fn run_interactive_chat(
                                 api,
                                 saved,
                                 conv_id,
-                                &resolved.peer_label,
+                                is_group,
+                                &current_label,
                                 &users_by_id,
                                 &mut oldest_seq,
                                 &mut newest_seq,
@@ -876,33 +1282,62 @@ async fn run_interactive_chat(
     }
 
     // Drain any in-flight message acknowledgments briefly before closing the socket.
-    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while !pending_acks.is_empty() {
-        let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(remaining, ws_read.next()).await {
-            Ok(Some(Ok(WsMessage::Text(text)))) => {
-                if let Ok(frame) = serde_json::from_str::<ServerWsMessage>(&text) {
-                    let _ = handle_chat_frame(
-                        &frame,
-                        conv_id,
-                        saved,
-                        &mut users_by_id,
-                        &mut pending_acks,
-                        &mut oldest_seq,
-                        &mut newest_seq,
-                        json_output,
-                    )?;
-                }
+    if !removed_from_chat {
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !pending_acks.is_empty() {
+            let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
             }
-            _ => break,
+            match tokio::time::timeout(remaining, ws_read.next()).await {
+                Ok(Some(Ok(WsMessage::Text(text)))) => {
+                    if let Ok(frame) = serde_json::from_str::<ServerWsMessage>(&text) {
+                        let action = handle_chat_frame(
+                            &frame,
+                            conv_id,
+                            is_group,
+                            &mut current_label,
+                            &mut current_member_count,
+                            saved,
+                            &mut users_by_id,
+                            &mut convs_by_id,
+                            &mut pending_acks,
+                            &mut oldest_seq,
+                            &mut newest_seq,
+                            json_output,
+                        )?;
+                        if matches!(action, ChatFrameAction::ExitRemoved) {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
         }
     }
 
     let _ = ws_sink.send(WsMessage::Close(None)).await;
     Ok(())
+}
+
+async fn refresh_missing_user_for_frame(
+    api: &ApiClient,
+    saved: &SavedSession,
+    frame: &ServerWsMessage,
+    users_by_id: &mut HashMap<Uuid, String>,
+) {
+    let sender_id = match frame {
+        ServerWsMessage::Message { message } | ServerWsMessage::MessageAck { message, .. } => {
+            Some(message.sender_id)
+        }
+        _ => None,
+    };
+    if let Some(uid) = sender_id
+        && !users_by_id.contains_key(&uid)
+        && let Ok(users) = api.list_users(&saved.token).await
+    {
+        *users_by_id = username_map(&users, &saved.user);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -987,17 +1422,27 @@ impl<R: AsyncBufRead + Unpin> BoundedLineReader<R> {
     }
 }
 
+enum ChatFrameAction {
+    None,
+    MarkRead(i64),
+    ExitRemoved,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_chat_frame(
     frame: &ServerWsMessage,
     conv_id: Uuid,
+    is_group: bool,
+    current_label: &mut String,
+    current_member_count: &mut usize,
     saved: &SavedSession,
     users_by_id: &mut HashMap<Uuid, String>,
+    convs_by_id: &mut HashMap<Uuid, Conversation>,
     pending_acks: &mut HashSet<String>,
     oldest_seq: &mut Option<i64>,
     newest_seq: &mut i64,
     json_output: bool,
-) -> Result<Option<i64>, CliFailure> {
+) -> Result<ChatFrameAction, CliFailure> {
     if json_output {
         print_json_line(frame)?;
     }
@@ -1016,7 +1461,10 @@ fn handle_chat_frame(
             if message.conversation_id == conv_id {
                 update_seq_bounds(oldest_seq, newest_seq, message.seq);
                 if !json_output {
-                    println!("{}", format_message_line(message, saved.user.id, users_by_id));
+                    println!(
+                        "{}",
+                        format_message_line_for(message, saved.user.id, users_by_id, is_group)
+                    );
                     let _ = io::stdout().flush();
                 }
             }
@@ -1025,11 +1473,14 @@ fn handle_chat_frame(
             if message.conversation_id == conv_id {
                 update_seq_bounds(oldest_seq, newest_seq, message.seq);
                 if !json_output {
-                    println!("{}", format_message_line(message, saved.user.id, users_by_id));
+                    println!(
+                        "{}",
+                        format_message_line_for(message, saved.user.id, users_by_id, is_group)
+                    );
                     let _ = io::stdout().flush();
                 }
                 if message.sender_id != saved.user.id && message.seq > 0 {
-                    return Ok(Some(message.seq));
+                    return Ok(ChatFrameAction::MarkRead(message.seq));
                 }
             } else if !json_output {
                 let sender = users_by_id
@@ -1052,7 +1503,17 @@ fn handle_chat_frame(
                     }
                     None => safe_body,
                 };
-                println!("[other chat {sender} #{}]: {rendered}", message.seq);
+                if let Some(other_conv) = convs_by_id.get(&message.conversation_id)
+                    && other_conv.kind == ConversationKind::Group
+                {
+                    println!(
+                        "[other group {} {sender} #{}]: {rendered}",
+                        group_display_name(other_conv),
+                        message.seq
+                    );
+                } else {
+                    println!("[other chat {sender} #{}]: {rendered}", message.seq);
+                }
                 let _ = io::stdout().flush();
             }
         }
@@ -1061,7 +1522,7 @@ fn handle_chat_frame(
             conversation_id,
             delivered_at,
         } => {
-            if *conversation_id == conv_id && !json_output {
+            if !is_group && *conversation_id == conv_id && !json_output {
                 println!(
                     "  ✓✓ delivered ({}) at {}",
                     &message_id.to_string()[..8],
@@ -1071,6 +1532,54 @@ fn handle_chat_frame(
             }
         }
         ServerWsMessage::ReadUpdated { .. } => {}
+        ServerWsMessage::ConversationUpdated { conversation } => {
+            convs_by_id.insert(conversation.id, conversation.clone());
+            if conversation.id == conv_id {
+                let new_label = group_display_name(conversation);
+                let new_count = conversation.members.len();
+                let renamed = new_label != *current_label;
+                *current_label = new_label.clone();
+                *current_member_count = new_count;
+                if !conversation.has_member(saved.user.id) {
+                    if !json_output {
+                        println!(
+                            "[group removed] you are no longer a member of \"{}\" — exiting chat.",
+                            sanitize_terminal_text(&new_label, false)
+                        );
+                        let _ = io::stdout().flush();
+                    }
+                    return Ok(ChatFrameAction::ExitRemoved);
+                }
+                if !json_output {
+                    let unit = if new_count == 1 { "member" } else { "members" };
+                    if renamed {
+                        println!(
+                            "[group updated] renamed to \"{}\" ({new_count} {unit})",
+                            sanitize_terminal_text(&new_label, false)
+                        );
+                    } else {
+                        println!(
+                            "[group updated] \"{}\" ({new_count} {unit})",
+                            sanitize_terminal_text(&new_label, false)
+                        );
+                    }
+                    let _ = io::stdout().flush();
+                }
+            }
+        }
+        ServerWsMessage::ConversationRemoved { conversation_id } => {
+            convs_by_id.remove(conversation_id);
+            if *conversation_id == conv_id {
+                if !json_output {
+                    println!(
+                        "[group removed] you are no longer a member of \"{}\" — exiting chat.",
+                        sanitize_terminal_text(current_label, false)
+                    );
+                    let _ = io::stdout().flush();
+                }
+                return Ok(ChatFrameAction::ExitRemoved);
+            }
+        }
         ServerWsMessage::Pong => {
             if !json_output {
                 println!("pong");
@@ -1094,7 +1603,7 @@ fn handle_chat_frame(
             }
         }
     }
-    Ok(None)
+    Ok(ChatFrameAction::None)
 }
 
 enum SlashOutcome {
@@ -1108,6 +1617,7 @@ async fn handle_slash_command<S>(
     api: &ApiClient,
     saved: &SavedSession,
     conv_id: Uuid,
+    is_group: bool,
     peer_label: &str,
     users_by_id: &HashMap<Uuid, String>,
     oldest_seq: &mut Option<i64>,
@@ -1161,12 +1671,13 @@ where
             } else {
                 println!(
                     "{}",
-                    format_history(
+                    format_history_for(
                         peer_label,
                         &page.messages,
                         page.has_more,
                         saved.user.id,
                         users_by_id,
+                        is_group,
                     )
                 );
             }
@@ -1188,7 +1699,10 @@ where
                 if json_output {
                     print_json_line(&json!({ "type": "sync", "message": msg }))?;
                 } else {
-                    println!("{}", format_message_line(msg, saved.user.id, users_by_id));
+                    println!(
+                        "{}",
+                        format_message_line_for(msg, saved.user.id, users_by_id, is_group)
+                    );
                 }
             }
             if let Some(last) = page.messages.last()
@@ -1219,8 +1733,16 @@ async fn run_watch(
     saved: &SavedSession,
     json_output: bool,
 ) -> Result<(), CliFailure> {
-    let users = api.list_users(&saved.token).await.unwrap_or_default();
-    let users_by_id = username_map(&users, &saved.user);
+    let (users_res, convs_res) = tokio::join!(
+        api.list_users(&saved.token),
+        api.list_conversations(&saved.token)
+    );
+    let mut users_by_id = username_map(&users_res.unwrap_or_default(), &saved.user);
+    let mut convs_by_id: HashMap<Uuid, Conversation> = convs_res
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id, c.conversation))
+        .collect();
 
     let ws_stream = api.connect_ws(&saved.token).await?;
     let (mut ws_sink, mut ws_read) = ws_stream.split();
@@ -1238,8 +1760,10 @@ async fn run_watch(
                                 if json_output {
                                     print_json_line(&frame)?;
                                 } else {
+                                    refresh_missing_user_for_frame(api, saved, &frame, &mut users_by_id).await;
                                     match &frame {
                                         ServerWsMessage::Connected { user } => {
+                                            users_by_id.insert(user.id, user.username.clone());
                                             println!(
                                                 "connected as @{} ({})",
                                                 sanitize_terminal_text(&user.username, false),
@@ -1247,18 +1771,62 @@ async fn run_watch(
                                             );
                                         }
                                         ServerWsMessage::Message { message } => {
-                                            println!(
-                                                "[conv {}] {}",
-                                                &message.conversation_id.to_string()[..8],
-                                                format_message_line(message, saved.user.id, &users_by_id)
-                                            );
+                                            if !convs_by_id.contains_key(&message.conversation_id)
+                                                && let Ok(convs) = api.list_conversations(&saved.token).await
+                                            {
+                                                for c in convs {
+                                                    convs_by_id.insert(c.id, c.conversation);
+                                                }
+                                            }
+                                            let is_group = convs_by_id
+                                                .get(&message.conversation_id)
+                                                .map(|c| c.kind == ConversationKind::Group)
+                                                .unwrap_or(message.recipient_id.is_none());
+                                            if is_group {
+                                                let group_name = convs_by_id
+                                                    .get(&message.conversation_id)
+                                                    .map(group_display_name)
+                                                    .unwrap_or_else(|| message.conversation_id.to_string()[..8].to_string());
+                                                println!(
+                                                    "{}",
+                                                    format_watch_group_message(&group_name, message, &users_by_id)
+                                                );
+                                            } else {
+                                                println!(
+                                                    "[conv {}] {}",
+                                                    &message.conversation_id.to_string()[..8],
+                                                    format_message_line(message, saved.user.id, &users_by_id)
+                                                );
+                                            }
                                         }
                                         ServerWsMessage::MessageAck { message, .. } => {
-                                            println!(
-                                                "[ack {}] {}",
-                                                &message.conversation_id.to_string()[..8],
-                                                format_message_line(message, saved.user.id, &users_by_id)
-                                            );
+                                            if !convs_by_id.contains_key(&message.conversation_id)
+                                                && let Ok(convs) = api.list_conversations(&saved.token).await
+                                            {
+                                                for c in convs {
+                                                    convs_by_id.insert(c.id, c.conversation);
+                                                }
+                                            }
+                                            let is_group = convs_by_id
+                                                .get(&message.conversation_id)
+                                                .map(|c| c.kind == ConversationKind::Group)
+                                                .unwrap_or(message.recipient_id.is_none());
+                                            if is_group {
+                                                let group_name = convs_by_id
+                                                    .get(&message.conversation_id)
+                                                    .map(group_display_name)
+                                                    .unwrap_or_else(|| message.conversation_id.to_string()[..8].to_string());
+                                                println!(
+                                                    "[ack] {}",
+                                                    format_watch_group_message(&group_name, message, &users_by_id)
+                                                );
+                                            } else {
+                                                println!(
+                                                    "[ack {}] {}",
+                                                    &message.conversation_id.to_string()[..8],
+                                                    format_message_line(message, saved.user.id, &users_by_id)
+                                                );
+                                            }
                                         }
                                         ServerWsMessage::Delivered { message_id, conversation_id, delivered_at } => {
                                             println!(
@@ -1273,6 +1841,45 @@ async fn run_watch(
                                                 "[read {}] last_read_seq=#{last_read_seq}",
                                                 &conversation_id.to_string()[..8]
                                             );
+                                        }
+                                        ServerWsMessage::ConversationUpdated { conversation } => {
+                                            convs_by_id.insert(conversation.id, conversation.clone());
+                                            if conversation.kind == ConversationKind::Group {
+                                                let unit = if conversation.members.len() == 1 {
+                                                    "member"
+                                                } else {
+                                                    "members"
+                                                };
+                                                println!(
+                                                    "[group updated] [{}] ({} {unit}, id={})",
+                                                    group_display_name(conversation),
+                                                    conversation.members.len(),
+                                                    &conversation.id.to_string()[..8]
+                                                );
+                                            } else {
+                                                println!(
+                                                    "[conv updated {}] direct ({} members)",
+                                                    &conversation.id.to_string()[..8],
+                                                    conversation.members.len()
+                                                );
+                                            }
+                                        }
+                                        ServerWsMessage::ConversationRemoved { conversation_id } => {
+                                            let removed = convs_by_id.remove(conversation_id);
+                                            if let Some(conv) = removed
+                                                && conv.kind == ConversationKind::Group
+                                            {
+                                                println!(
+                                                    "[group removed] [{}] (id={})",
+                                                    group_display_name(&conv),
+                                                    &conversation_id.to_string()[..8]
+                                                );
+                                            } else {
+                                                println!(
+                                                    "[group removed] (id={})",
+                                                    &conversation_id.to_string()[..8]
+                                                );
+                                            }
                                         }
                                         ServerWsMessage::Pong => println!("pong"),
                                         ServerWsMessage::Error { code, message, .. } => {

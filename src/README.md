@@ -1,6 +1,17 @@
 # Messenger Core Server (`src/`)
 
-The Rust backend (`messenger-server`) is built on `axum`, `tokio`, `sqlx`, `rustls`, and `time`. It handles 1-1 real-time messaging, lossless image attachments, authentication, transport/at-rest encryption, and 1-to-1 dual-database mirroring.
+The Rust backend (`messenger-server`) is built on `axum`, `tokio`, `sqlx`, `rustls`, and `time`. It handles 1-1 and group real-time messaging, lossless image attachments, authentication, transport/at-rest encryption, and 1-to-1 dual-database mirroring.
+
+## Group Chats API (`migrations/0005_group_chats.sql`, `src/routes/mod.rs`)
+
+Group conversations (`kind: "group"`) support 2–64 members, validated names (1–64 Unicode scalar values, max 128 UTF-8 bytes, no control/BiDi characters), owner permissions, and deterministic ownership transfer (promoting the smallest remaining member UUID if the owner leaves):
+
+- `POST /api/v1/conversations/group` — Create a group with `{ "name", "member_ids"?, "member_usernames"? }` (`201 Created`).
+- `PATCH /api/v1/conversations/{id}` — Rename a group with `{ "name" }` (owner-only).
+- `POST /api/v1/conversations/{id}/members` — Add a member with `{ "user_id"? | "username"? }` (owner-only).
+- `DELETE /api/v1/conversations/{id}/members/{user_id}` — Remove a member (owner-only) or leave a group (self-leave).
+- **Messaging & Images**: `POST /api/v1/messages` (or WS `send_message`) accepts `conversation_id` without `recipient_id` and fans out live frames to all group members. Lossless image uploads (`POST /api/v1/conversations/{id}/images`) and downloads (`GET /api/v1/attachments/{id}`) work identically for groups.
+- **WebSocket Events**: `conversation_updated` (broadcast to current members on create, rename, add, or remove/ownership transfer) and `conversation_removed` (sent to a removed or departing member).
 
 ## Security & Authentication
 

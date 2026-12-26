@@ -4,7 +4,10 @@ import {
   avatarTone,
   formatConversationPreview,
   formatRelativeDate,
+  groupNameFor,
   initialsFor,
+  isGroupConversation,
+  matchesConversationQuery,
   peerNameFor,
 } from '../utils'
 
@@ -26,6 +29,7 @@ interface SidebarProps {
   searchInputRef?: RefObject<HTMLInputElement | null>
   onSelectConversation: (convId: string) => void
   onStartDirectChat: (peer: User) => Promise<void>
+  onOpenCreateGroup: () => void
   onRefreshDirectory: () => Promise<void>
   onOpenParity: () => void
   onLogout: () => void | Promise<void>
@@ -44,6 +48,7 @@ export function Sidebar({
   searchInputRef,
   onSelectConversation,
   onStartDirectChat,
+  onOpenCreateGroup,
   onRefreshDirectory,
   onOpenParity,
   onLogout,
@@ -74,16 +79,10 @@ export function Sidebar({
   }, [conversations, messagesByConv])
 
   const filteredConversations = useMemo(() => {
-    const q = convQuery.trim().toLowerCase()
-    if (!q) return sortedConversations
+    if (!convQuery.trim()) return sortedConversations
     return sortedConversations.filter((conv) => {
-      const peerName = peerNameFor(conv, me.id, usersById).toLowerCase()
-      if (peerName.includes(q)) return true
-      const lastBody =
-        (messagesByConv[conv.id]?.at(-1) ?? conv.last_message)?.body.toLowerCase() ?? ''
-      if (lastBody.includes(q)) return true
-      const draft = draftsByConv[conv.id]?.toLowerCase() ?? ''
-      return draft.includes(q)
+      const last = messagesByConv[conv.id]?.at(-1) ?? conv.last_message ?? null
+      return matchesConversationQuery(conv, convQuery, me.id, usersById, last, draftsByConv[conv.id])
     })
   }, [sortedConversations, convQuery, me.id, usersById, messagesByConv, draftsByConv])
 
@@ -317,22 +316,41 @@ export function Sidebar({
         </div>
       )}
 
-      <h2 className="conv-section-label">Direct Messages</h2>
+      <div className="conv-section-head">
+        <h2 className="conv-section-label">Conversations</h2>
+        <button
+          id="new-group-btn"
+          type="button"
+          className="btn btn-secondary sidebar-group-btn"
+          onClick={onOpenCreateGroup}
+        >
+          + New Group
+        </button>
+      </div>
 
-      <nav className="conv-list" aria-label="Direct message threads">
+      <nav className="conv-list" aria-label="Conversations">
         {sortedConversations.length === 0 ? (
           <div className="conv-empty">
             <div>No conversations yet.</div>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => {
-                setShowDirectory(true)
-                void onRefreshDirectory()
-              }}
-            >
-              Start a 1-1 chat
-            </button>
+            <div className="conv-empty-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setShowDirectory(true)
+                  void onRefreshDirectory()
+                }}
+              >
+                Start a 1-1 chat
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={onOpenCreateGroup}
+              >
+                + New Group
+              </button>
+            </div>
           </div>
         ) : filteredConversations.length === 0 ? (
           <div className="conv-empty">
@@ -352,17 +370,20 @@ export function Sidebar({
           </div>
         ) : (
           filteredConversations.map((conv) => {
-            const peerName = peerNameFor(conv, me.id, usersById)
-            const tone = avatarTone(peerName)
+            const isGroup = isGroupConversation(conv)
+            const title = isGroup ? groupNameFor(conv) : peerNameFor(conv, me.id, usersById)
+            const tone = avatarTone(isGroup ? `group:${conv.id}:${title}` : title)
             const msgs = messagesByConv[conv.id] ?? []
             const last = msgs.length > 0 ? msgs[msgs.length - 1] : (conv.last_message ?? null)
             const unread = unreadByConv[conv.id] ?? 0
             const active = conv.id === selectedConvId
+            const memberCount = conv.members.length
             const preview = formatConversationPreview(
               draftsByConv[conv.id],
               last,
               me.id,
               conv.last_seq,
+              { kind: conv.kind, usersById },
             )
 
             return (
@@ -370,20 +391,47 @@ export function Sidebar({
                 key={conv.id}
                 type="button"
                 data-conv-id={conv.id}
+                data-conv-kind={conv.kind}
                 className={`conv-item ${active ? 'active' : ''}`}
                 aria-current={active ? 'true' : undefined}
                 onClick={() => onSelectConversation(conv.id)}
               >
                 <span
-                  className="avatar avatar-md"
+                  className={`avatar avatar-md ${isGroup ? 'avatar-group' : ''}`}
                   style={{ background: tone.bg, color: tone.fg }}
                   aria-hidden="true"
                 >
-                  {initialsFor(peerName)}
+                  {initialsFor(title)}
+                  {isGroup && (
+                    <span className="avatar-group-pip">
+                      <svg
+                        width="9"
+                        height="9"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                        <circle cx="9" cy="7" r="4" />
+                        <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                        <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                      </svg>
+                    </span>
+                  )}
                 </span>
                 <span className="conv-body">
                   <span className="conv-top">
-                    <span className="conv-name">@{peerName}</span>
+                    <span className="conv-title-wrap">
+                      <span className="conv-name">{isGroup ? title : `@${title}`}</span>
+                      {isGroup && (
+                        <span className="conv-member-chip">
+                          {memberCount} {memberCount === 1 ? 'member' : 'members'}
+                        </span>
+                      )}
+                    </span>
                     <span className="conv-time">
                       {formatRelativeDate(last?.created_at ?? conv.created_at)}
                     </span>

@@ -1,6 +1,6 @@
 pub mod ws;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, patch, post};
 use axum::{Json, Router};
 use time::OffsetDateTime;
 use serde::{Deserialize, Serialize};
@@ -32,9 +32,10 @@ use crate::error::AppError;
 use crate::hub::{ConnId, ConnectionHub};
 use crate::models::{
     Attachment, AttachmentMeta, Conversation, ConversationKind, ConversationSummary,
-    MAX_IMAGE_BYTES, Message, ReadCursor, ServerWsMessage, Session, User,
+    MAX_GROUP_MEMBERS, MAX_IMAGE_BYTES, Message, ReadCursor, ServerWsMessage, Session, User,
     detect_image_content_type, direct_conversation_key, has_visible_message_content,
-    normalize_username, sanitize_attachment_filename, sha256_hex, utc_now_micros,
+    normalize_group_name, normalize_username, sanitize_attachment_filename, sha256_hex,
+    utc_now_micros,
 };
 use crate::storage::mirrored::MirroredStore;
 use crate::storage::{AuditReport, NewMessage, ValidationStats};
@@ -56,6 +57,10 @@ const ARGON2_PERMIT_WAIT: Duration = Duration::from_secs(2);
 const LOGIN_MAX_FAILURES_PER_WINDOW: usize = 10;
 const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_FAILURE_MAP_CAP: usize = 10_000;
+/// Group creation throttling: max group creations per user within the sliding window.
+const GROUP_CREATE_MAX_PER_WINDOW: usize = 20;
+const GROUP_CREATE_WINDOW: Duration = Duration::from_secs(60);
+const GROUP_CREATE_MAP_CAP: usize = 10_000;
 /// Single-use WebSocket ticket lifetime and capacities.
 const WS_TICKET_TTL: Duration = Duration::from_secs(30);
 const WS_TICKET_MAP_CAP: usize = 10_000;
@@ -79,6 +84,7 @@ pub struct AppState {
     argon2_register_permits: Arc<Semaphore>,
     argon2_login_permits: Arc<Semaphore>,
     login_failures: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+    group_creations: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
     ws_tickets: Arc<Mutex<HashMap<String, WsTicketEntry>>>,
 }
 
@@ -112,6 +118,7 @@ impl AppState {
             argon2_register_permits: Arc::new(Semaphore::new(ARGON2_REGISTER_CONCURRENCY)),
             argon2_login_permits: Arc::new(Semaphore::new(ARGON2_LOGIN_CONCURRENCY)),
             login_failures: Arc::new(Mutex::new(HashMap::new())),
+            group_creations: Arc::new(Mutex::new(HashMap::new())),
             ws_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -337,6 +344,61 @@ impl AppState {
         guard.remove(username);
     }
 
+    fn check_group_create_rate_limit(&self, user_id: Uuid) -> Result<(), AppError> {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(GROUP_CREATE_WINDOW).unwrap_or(now);
+        let mut guard = self
+            .group_creations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(timestamps) = guard.get_mut(&user_id) {
+            timestamps.retain(|&t| t > cutoff);
+            if timestamps.len() >= GROUP_CREATE_MAX_PER_WINDOW {
+                return Err(AppError::TooManyRequests(
+                    "too many group creations; please wait a minute and try again".into(),
+                ));
+            }
+            if timestamps.is_empty() {
+                guard.remove(&user_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn acquire_group_create_rate_limit_slot(&self, user_id: Uuid) -> Result<(), AppError> {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(GROUP_CREATE_WINDOW).unwrap_or(now);
+        let mut guard = self
+            .group_creations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= GROUP_CREATE_MAP_CAP && !guard.contains_key(&user_id) {
+            guard.retain(|_, ts| {
+                ts.retain(|&t| t > cutoff);
+                !ts.is_empty()
+            });
+            while guard.len() >= GROUP_CREATE_MAP_CAP {
+                let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, ts)| ts.last().copied().unwrap_or(cutoff))
+                    .map(|(&k, _)| k)
+                else {
+                    break;
+                };
+                guard.remove(&oldest_key);
+            }
+        }
+        let entry = guard.entry(user_id).or_default();
+        entry.retain(|&t| t > cutoff);
+        if entry.len() >= GROUP_CREATE_MAX_PER_WINDOW {
+            return Err(AppError::TooManyRequests(
+                "too many group creations; please wait a minute and try again".into(),
+            ));
+        }
+        entry.push(now);
+        Ok(())
+    }
+
     /// Core 1-1 message pipeline shared by both HTTP `POST /api/v1/messages` and
     /// WebSocket `send_message` frames.
     pub async fn send_direct_message(
@@ -390,17 +452,29 @@ impl AppState {
                         "you are not a member of this conversation".into(),
                     ));
                 }
-                let recipient = conv.other_direct_member(sender_id).ok_or_else(|| {
-                    AppError::BadRequest("only 1-1 direct conversations are supported yet".into())
-                })?;
-                if let Some(explicit) = maybe_recipient
-                    && explicit != recipient
-                {
-                    return Err(AppError::BadRequest(
-                        "recipient_id does not match the conversation peer".into(),
-                    ));
+                match conv.kind {
+                    ConversationKind::Direct => {
+                        let recipient = conv.other_direct_member(sender_id).ok_or_else(|| {
+                            AppError::BadRequest("invalid direct conversation".into())
+                        })?;
+                        if let Some(explicit) = maybe_recipient
+                            && explicit != recipient
+                        {
+                            return Err(AppError::BadRequest(
+                                "recipient_id does not match the conversation peer".into(),
+                            ));
+                        }
+                        (conv, Some(recipient))
+                    }
+                    ConversationKind::Group => {
+                        if maybe_recipient.is_some() {
+                            return Err(AppError::BadRequest(
+                                "recipient_id cannot be set on group messages".into(),
+                            ));
+                        }
+                        (conv, None)
+                    }
                 }
-                (conv, recipient)
             }
             (None, Some(recipient_id)) => {
                 if recipient_id == sender_id {
@@ -414,7 +488,7 @@ impl AppState {
                 let conv = self
                     .get_or_create_direct_conversation(sender_id, recipient_id)
                     .await?;
-                (conv, recipient_id)
+                (conv, Some(recipient_id))
             }
             (None, None) => {
                 return Err(AppError::BadRequest(
@@ -458,13 +532,13 @@ impl AppState {
             return Err(AppError::BadRequest("invalid content_type".into()));
         }
 
-        let mut msg = self
+        let (mut msg, committed_members) = self
             .store
             .create_message(&NewMessage {
                 id: Uuid::new_v4(),
                 conversation_id: conversation.id,
                 sender_id,
-                recipient_id: Some(recipient_id),
+                recipient_id,
                 content_type,
                 body: input.body,
                 attachment_id: input.attachment_id,
@@ -472,44 +546,64 @@ impl AppState {
             })
             .await?;
 
-        // Attempt immediate real-time delivery over WebSocket if the recipient is online.
-        // Only recipient connections count toward `delivered_at`.
-        let delivered_conns = self.hub.send_to_user(
-            recipient_id,
-            ServerWsMessage::Message {
-                message: msg.clone(),
-            },
-        );
+        match conversation.kind {
+            ConversationKind::Direct => {
+                if let Some(recipient_id) = recipient_id {
+                    // Attempt immediate real-time delivery over WebSocket if the recipient is online.
+                    // Only recipient connections count toward `delivered_at`.
+                    let delivered_conns = self.hub.send_to_user(
+                        recipient_id,
+                        ServerWsMessage::Message {
+                            message: msg.clone(),
+                        },
+                    );
 
-        if delivered_conns > 0 {
-            let delivered_at = utc_now_micros();
-            match self
-                .store
-                .mark_message_delivered(msg.id, delivered_at)
-                .await
-            {
-                Ok(Some(update)) => {
-                    msg = update.message;
-                    if update.newly_delivered
-                        && let Some(ts) = msg.delivered_at
-                    {
+                    if delivered_conns > 0 {
+                        let delivered_at = utc_now_micros();
+                        match self
+                            .store
+                            .mark_message_delivered(msg.id, delivered_at)
+                            .await
+                        {
+                            Ok(Some(update)) => {
+                                msg = update.message;
+                                if update.newly_delivered
+                                    && let Some(ts) = msg.delivered_at
+                                {
+                                    self.hub.send_to_user(
+                                        sender_id,
+                                        ServerWsMessage::Delivered {
+                                            message_id: msg.id,
+                                            conversation_id: msg.conversation_id,
+                                            delivered_at: ts,
+                                        },
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::error!(
+                                    message_id = %msg.id,
+                                    error = %err,
+                                    "failed to persist delivered_at after live push"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ConversationKind::Group => {
+                // Fan out using the exact post-lock committed member list so a
+                // concurrently removed member never receives post-removal pushes.
+                for &member_id in &committed_members {
+                    if member_id != sender_id {
                         self.hub.send_to_user(
-                            sender_id,
-                            ServerWsMessage::Delivered {
-                                message_id: msg.id,
-                                conversation_id: msg.conversation_id,
-                                delivered_at: ts,
+                            member_id,
+                            ServerWsMessage::Message {
+                                message: msg.clone(),
                             },
                         );
                     }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::error!(
-                        message_id = %msg.id,
-                        error = %err,
-                        "failed to persist delivered_at after live push"
-                    );
                 }
             }
         }
@@ -592,6 +686,8 @@ impl AppState {
             id: Uuid::new_v4(),
             kind: ConversationKind::Direct,
             direct_key: Some(direct_conversation_key(user_a, user_b)),
+            name: None,
+            creator_id: None,
             members,
             last_seq: 0,
             created_at: utc_now_micros(),
@@ -640,6 +736,19 @@ pub fn build_router_with_options(
         .route(
             "/api/v1/conversations/direct",
             post(create_direct_conversation),
+        )
+        .route(
+            "/api/v1/conversations/group",
+            post(create_group_conversation),
+        )
+        .route("/api/v1/conversations/{id}", patch(rename_conversation))
+        .route(
+            "/api/v1/conversations/{id}/members",
+            post(add_conversation_member),
+        )
+        .route(
+            "/api/v1/conversations/{id}/members/{user_id}",
+            delete(remove_conversation_member),
         )
         .route(
             "/api/v1/conversations/{id}/messages",
@@ -894,7 +1003,13 @@ const HEADER_X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-s
 
 fn build_cors_layer(allowed_origins: Option<&[String]>) -> CorsLayer {
     let base = CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([AUTHORIZATION, CONTENT_TYPE, HEADER_X_FILENAME])
         .expose_headers([HEADER_X_CONTENT_SHA256, ETAG, CONTENT_DISPOSITION]);
 
@@ -1309,6 +1424,320 @@ async fn create_direct_conversation(
         .get_or_create_direct_conversation(auth.user.id, peer.id)
         .await?;
     Ok(Json(conv))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateGroupRequest {
+    name: String,
+    #[serde(default)]
+    member_ids: Vec<Uuid>,
+    #[serde(default)]
+    member_usernames: Vec<String>,
+}
+
+async fn create_group_conversation(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<CreateGroupRequest>,
+) -> Result<(StatusCode, Json<Conversation>), AppError> {
+    if req
+        .member_ids
+        .len()
+        .saturating_add(req.member_usernames.len())
+        > MAX_GROUP_MEMBERS * 2
+    {
+        return Err(AppError::BadRequest(format!(
+            "too many member entries (maximum {})",
+            MAX_GROUP_MEMBERS * 2
+        )));
+    }
+
+    state.check_group_create_rate_limit(auth.user.id)?;
+
+    let name = normalize_group_name(&req.name).map_err(AppError::BadRequest)?;
+
+    let unique_ids: BTreeSet<Uuid> = req.member_ids.into_iter().collect();
+    let mut unique_usernames = BTreeSet::new();
+    for raw_name in req.member_usernames {
+        let normalized = normalize_username(&raw_name).map_err(AppError::BadRequest)?;
+        unique_usernames.insert(normalized);
+    }
+
+    let non_self_ids = unique_ids.iter().filter(|&&id| id != auth.user.id).count();
+    let non_self_usernames = unique_usernames
+        .iter()
+        .filter(|u| u.as_str() != auth.user.username.as_str())
+        .count();
+    if non_self_ids >= MAX_GROUP_MEMBERS || non_self_usernames >= MAX_GROUP_MEMBERS {
+        return Err(AppError::BadRequest(format!(
+            "group conversation cannot exceed {MAX_GROUP_MEMBERS} members"
+        )));
+    }
+
+    let mut resolved_members = BTreeSet::new();
+    resolved_members.insert(auth.user.id);
+
+    for uid in unique_ids {
+        if uid == auth.user.id {
+            continue;
+        }
+        if resolved_members.len() >= MAX_GROUP_MEMBERS {
+            return Err(AppError::BadRequest(format!(
+                "group conversation cannot exceed {MAX_GROUP_MEMBERS} members"
+            )));
+        }
+        state
+            .store
+            .get_user_by_id(uid)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("member user '{uid}' not found")))?;
+        resolved_members.insert(uid);
+    }
+
+    for uname in unique_usernames {
+        if uname == auth.user.username {
+            continue;
+        }
+        let user = state
+            .store
+            .get_user_by_username(&uname)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("member user '{uname}' not found")))?;
+        resolved_members.insert(user.id);
+        if resolved_members.len() > MAX_GROUP_MEMBERS {
+            return Err(AppError::BadRequest(format!(
+                "group conversation cannot exceed {MAX_GROUP_MEMBERS} members"
+            )));
+        }
+    }
+
+    let members: Vec<Uuid> = resolved_members.into_iter().collect();
+    if members.len() < 2 {
+        return Err(AppError::BadRequest(
+            "group conversation requires at least 2 members".into(),
+        ));
+    }
+
+    state.acquire_group_create_rate_limit_slot(auth.user.id)?;
+
+    let proposed = Conversation {
+        id: Uuid::new_v4(),
+        kind: ConversationKind::Group,
+        direct_key: None,
+        name: Some(name),
+        creator_id: Some(auth.user.id),
+        members,
+        last_seq: 0,
+        created_at: utc_now_micros(),
+    };
+
+    let conv = state.store.create_group_conversation(&proposed).await?;
+
+    for &member_id in &conv.members {
+        state.hub.send_to_user(
+            member_id,
+            ServerWsMessage::ConversationUpdated {
+                conversation: conv.clone(),
+            },
+        );
+    }
+
+    Ok((StatusCode::CREATED, Json(conv)))
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameConversationRequest {
+    name: String,
+}
+
+async fn rename_conversation(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(conversation_id): Path<Uuid>,
+    Json(req): Json<RenameConversationRequest>,
+) -> Result<Json<Conversation>, AppError> {
+    let conv = state
+        .store
+        .get_conversation(conversation_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
+
+    if !conv.has_member(auth.user.id) {
+        return Err(AppError::Forbidden(
+            "you are not a member of this conversation".into(),
+        ));
+    }
+    if conv.kind != ConversationKind::Group {
+        return Err(AppError::BadRequest(
+            "only group conversations can be renamed".into(),
+        ));
+    }
+    if conv.creator_id != Some(auth.user.id) {
+        return Err(AppError::Forbidden(
+            "only the group owner can rename this conversation".into(),
+        ));
+    }
+
+    let name = normalize_group_name(&req.name).map_err(AppError::BadRequest)?;
+    let updated = state
+        .store
+        .rename_conversation(conversation_id, auth.user.id, &name)
+        .await?
+        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
+
+    for &member_id in &updated.members {
+        state.hub.send_to_user(
+            member_id,
+            ServerWsMessage::ConversationUpdated {
+                conversation: updated.clone(),
+            },
+        );
+    }
+
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+struct AddMemberRequest {
+    #[serde(default)]
+    user_id: Option<Uuid>,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+async fn add_conversation_member(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(conversation_id): Path<Uuid>,
+    Json(req): Json<AddMemberRequest>,
+) -> Result<Json<Conversation>, AppError> {
+    let conv = state
+        .store
+        .get_conversation(conversation_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
+
+    if !conv.has_member(auth.user.id) {
+        return Err(AppError::Forbidden(
+            "you are not a member of this conversation".into(),
+        ));
+    }
+    if conv.kind != ConversationKind::Group {
+        return Err(AppError::BadRequest(
+            "cannot add members to a direct conversation".into(),
+        ));
+    }
+    if conv.creator_id != Some(auth.user.id) {
+        return Err(AppError::Forbidden(
+            "only the group owner can add members".into(),
+        ));
+    }
+
+    let target = match (req.user_id, req.username) {
+        (Some(id), maybe_raw_name) => {
+            let user = state
+                .store
+                .get_user_by_id(id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+            if let Some(raw_name) = maybe_raw_name {
+                let name = normalize_username(&raw_name).map_err(AppError::BadRequest)?;
+                if user.username != name {
+                    return Err(AppError::BadRequest(
+                        "user_id and username refer to different users".into(),
+                    ));
+                }
+            }
+            user
+        }
+        (None, Some(raw_name)) => {
+            let name = normalize_username(&raw_name).map_err(AppError::BadRequest)?;
+            state
+                .store
+                .get_user_by_username(&name)
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("user '{name}' not found")))?
+        }
+        (None, None) => {
+            return Err(AppError::BadRequest(
+                "either user_id or username is required".into(),
+            ));
+        }
+    };
+
+    let updated = state
+        .store
+        .add_conversation_member(conversation_id, auth.user.id, target.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
+
+    for &member_id in &updated.members {
+        state.hub.send_to_user(
+            member_id,
+            ServerWsMessage::ConversationUpdated {
+                conversation: updated.clone(),
+            },
+        );
+    }
+
+    Ok(Json(updated))
+}
+
+async fn remove_conversation_member(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((conversation_id, target_user_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Conversation>, AppError> {
+    let conv = state
+        .store
+        .get_conversation(conversation_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
+
+    if !conv.has_member(auth.user.id) {
+        return Err(AppError::Forbidden(
+            "you are not a member of this conversation".into(),
+        ));
+    }
+    if conv.kind != ConversationKind::Group {
+        return Err(AppError::BadRequest(
+            "cannot remove members from a direct conversation".into(),
+        ));
+    }
+
+    let is_owner = conv.creator_id == Some(auth.user.id);
+    let is_self = target_user_id == auth.user.id;
+    if !is_owner && !is_self {
+        return Err(AppError::Forbidden(
+            "only the group owner can remove other members".into(),
+        ));
+    }
+    if !conv.has_member(target_user_id) {
+        return Err(AppError::NotFound(
+            "user is not a member of this conversation".into(),
+        ));
+    }
+
+    let updated = state
+        .store
+        .remove_conversation_member(conversation_id, auth.user.id, target_user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
+
+    for &member_id in &updated.members {
+        state.hub.send_to_user(
+            member_id,
+            ServerWsMessage::ConversationUpdated {
+                conversation: updated.clone(),
+            },
+        );
+    }
+    state.hub.send_to_user(
+        target_user_id,
+        ServerWsMessage::ConversationRemoved { conversation_id },
+    );
+
+    Ok(Json(updated))
 }
 
 #[derive(Debug, Deserialize)]

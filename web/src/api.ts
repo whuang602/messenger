@@ -268,6 +268,66 @@ export class MessengerApi {
     })
   }
 
+  async createGroupConversation(
+    token: string,
+    payload: { name: string; member_ids?: string[]; member_usernames?: string[] },
+    signal?: AbortSignal,
+  ): Promise<Conversation> {
+    return this.request<Conversation>('/api/v1/conversations/group', {
+      method: 'POST',
+      token,
+      body: payload,
+      signal,
+    })
+  }
+
+  async renameGroup(
+    token: string,
+    conversationId: string,
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<Conversation> {
+    return this.request<Conversation>(`/api/v1/conversations/${encodeURIComponent(conversationId)}`, {
+      method: 'PATCH',
+      token,
+      body: { name },
+      signal,
+    })
+  }
+
+  async addGroupMember(
+    token: string,
+    conversationId: string,
+    member: { user_id?: string; username?: string },
+    signal?: AbortSignal,
+  ): Promise<Conversation> {
+    return this.request<Conversation>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/members`,
+      {
+        method: 'POST',
+        token,
+        body: member,
+        signal,
+      },
+    )
+  }
+
+  async removeGroupMember(
+    token: string,
+    conversationId: string,
+    userId: string,
+    signal?: AbortSignal,
+  ): Promise<Conversation> {
+    return this.request<Conversation>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/members/${encodeURIComponent(userId)}`,
+      {
+        method: 'DELETE',
+        token,
+        signal,
+      },
+    )
+  }
+
   /**
    * Lists one page of messages. Supply at most one cursor: `beforeSeq` pages backwards
    * (newest first window), `afterSeq` pages forwards. Supplying both throws (the server rejects it).
