@@ -195,18 +195,26 @@ export class MessengerApi {
     throw MessengerApi.toError(raw)
   }
 
-  async register(username: string, signal?: AbortSignal): Promise<AuthResponse> {
+  async register(
+    username: string,
+    password: string,
+    signal?: AbortSignal,
+  ): Promise<AuthResponse> {
     return this.request<AuthResponse>('/api/v1/users/register', {
       method: 'POST',
-      body: { username },
+      body: { username, password },
       signal,
     })
   }
 
-  async login(username: string, signal?: AbortSignal): Promise<AuthResponse> {
+  async login(
+    username: string,
+    password: string,
+    signal?: AbortSignal,
+  ): Promise<AuthResponse> {
     return this.request<AuthResponse>('/api/v1/auth/login', {
       method: 'POST',
-      body: { username },
+      body: { username, password },
       signal,
     })
   }

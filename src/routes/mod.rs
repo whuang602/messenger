@@ -7,7 +7,8 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY,
-    CONTENT_TYPE, ETAG, HeaderName, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CONTENT_TYPE, ETAG, HeaderName, REFERRER_POLICY, STRICT_TRANSPORT_SECURITY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
@@ -21,6 +22,7 @@ use tower_http::services::ServeFile;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use crate::crypto;
 use crate::error::AppError;
 use crate::hub::{ConnId, ConnectionHub};
 use crate::models::{
@@ -43,6 +45,7 @@ pub struct AppState {
     pub store: MirroredStore,
     pub hub: ConnectionHub,
     pub admin_token: Option<String>,
+    pub tls_enabled: bool,
 }
 
 impl AppState {
@@ -57,13 +60,22 @@ impl AppState {
             admin_token: admin_token
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty()),
+            tls_enabled: false,
         }
     }
 
-    pub async fn authenticate_token(&self, token: &str) -> Result<User, AppError> {
+    pub fn with_tls_enabled(mut self, enabled: bool) -> Self {
+        self.tls_enabled = enabled;
+        self
+    }
+
+    /// Validates a raw bearer token against its SHA-256 hash stored in `sessions`,
+    /// returning the authenticated [`User`] and the session's stored token hash.
+    pub async fn authenticate_session(&self, raw_token: &str) -> Result<(User, String), AppError> {
+        let token_hash = crypto::hash_session_token(raw_token);
         let session = self
             .store
-            .get_session(token)
+            .get_session(&token_hash)
             .await?
             .ok_or_else(|| AppError::Unauthorized("invalid or expired token".into()))?;
 
@@ -73,7 +85,11 @@ impl AppState {
             .await?
             .ok_or_else(|| AppError::Unauthorized("session user not found".into()))?;
 
-        Ok(user)
+        Ok((user, token_hash))
+    }
+
+    pub async fn authenticate_token(&self, token: &str) -> Result<User, AppError> {
+        self.authenticate_session(token).await.map(|(user, _)| user)
     }
 
     /// Core 1-1 message pipeline shared by both HTTP `POST /api/v1/messages` and
@@ -410,7 +426,10 @@ pub fn build_router_with_options(
     }
 
     router
-        .layer(middleware::from_fn(add_security_headers))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            add_security_headers,
+        ))
         .layer(cors)
         .layer(trace)
         .with_state(state)
@@ -422,7 +441,11 @@ async fn api_not_found() -> AppError {
 
 const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 
-async fn add_security_headers(req: Request<Body>, next: Next) -> Response {
+async fn add_security_headers(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
     let path = req.uri().path();
     let is_api = path == "/api" || path.starts_with("/api/");
     let mut response = next.run(req).await;
@@ -443,6 +466,13 @@ async fn add_security_headers(req: Request<Body>, next: Next) -> Response {
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(DEFAULT_CSP),
     );
+    if state.tls_enabled {
+        insert_header_if_absent(
+            headers,
+            STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     if is_api {
         insert_header_if_absent(
             headers,
@@ -648,7 +678,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 pub struct AuthContext {
     pub user: User,
-    pub token: String,
+    pub token_hash: String,
 }
 
 pub struct AdminAuth;
@@ -675,8 +705,8 @@ impl FromRequestParts<AppState> for AuthContext {
     ) -> Result<Self, Self::Rejection> {
         let token = extract_bearer_token(&parts.headers)
             .ok_or_else(|| AppError::Unauthorized("missing Authorization: Bearer <token>".into()))?;
-        let user = state.authenticate_token(&token).await?;
-        Ok(AuthContext { user, token })
+        let (user, token_hash) = state.authenticate_session(&token).await?;
+        Ok(AuthContext { user, token_hash })
     }
 }
 
@@ -709,6 +739,8 @@ struct HealthResponse {
     postgres: &'static str,
     custom_db_file_bytes: Option<u64>,
     online_users: usize,
+    tls: bool,
+    encryption_at_rest: bool,
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
@@ -725,13 +757,25 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRespon
             postgres: if pg_ok { "connected" } else { "unreachable" },
             custom_db_file_bytes: state.store.custom_db().file_size_bytes(),
             online_users: state.hub.online_user_count(),
+            tls: state.tls_enabled,
+            encryption_at_rest: state.store.encryption_enabled(),
         }),
     )
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct AuthRequest {
     username: String,
+    password: String,
+}
+
+impl std::fmt::Debug for AuthRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRequest")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -745,17 +789,28 @@ async fn register_user(
     Json(req): Json<AuthRequest>,
 ) -> Result<(StatusCode, Json<AuthResponse>), AppError> {
     let username = normalize_username(&req.username).map_err(AppError::BadRequest)?;
-    let now = utc_now_micros();
+    crypto::validate_password(&req.password).map_err(AppError::BadRequest)?;
 
+    let password = req.password;
+    let password_hash = tokio::task::spawn_blocking(move || crypto::hash_password(&password))
+        .await
+        .map_err(|e| AppError::Internal(format!("password hashing task failed: {e}")))?
+        .map_err(AppError::BadRequest)?;
+
+    let now = utc_now_micros();
     let user = User {
         id: Uuid::new_v4(),
         username,
         created_at: now,
     };
-    state.store.create_user(&user).await?;
+    state
+        .store
+        .create_user_with_password(&user, Some(password_hash))
+        .await?;
 
+    let raw_token = crypto::generate_session_token();
     let session = Session {
-        token: Uuid::new_v4().to_string(),
+        token: crypto::hash_session_token(&raw_token),
         user_id: user.id,
         created_at: now,
     };
@@ -765,7 +820,7 @@ async fn register_user(
         StatusCode::CREATED,
         Json(AuthResponse {
             user,
-            token: session.token,
+            token: raw_token,
         }),
     ))
 }
@@ -775,15 +830,40 @@ async fn login_user(
     Json(req): Json<AuthRequest>,
 ) -> Result<Json<AuthResponse>, AppError> {
     let username = normalize_username(&req.username).map_err(AppError::BadRequest)?;
+    if req.password.is_empty() {
+        return Err(AppError::BadRequest("password is required".into()));
+    }
 
-    let user = state
+    let maybe_creds = state
         .store
-        .get_user_by_username(&username)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("user '{username}' not found")))?;
+        .get_user_credentials_by_username(&username)
+        .await?;
+    let password = req.password;
+    let hash_opt = maybe_creds.as_ref().and_then(|c| c.password_hash.clone());
 
+    let verified = tokio::task::spawn_blocking(move || match hash_opt {
+        Some(hash) => crypto::verify_password(&password, &hash),
+        None => {
+            crypto::dummy_verify_password(&password);
+            false
+        }
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password verification task failed: {e}")))?;
+
+    if !verified {
+        return Err(AppError::Unauthorized(
+            "invalid username or password".into(),
+        ));
+    }
+
+    let user = maybe_creds
+        .expect("verified login implies user credentials exist")
+        .user;
+
+    let raw_token = crypto::generate_session_token();
     let session = Session {
-        token: Uuid::new_v4().to_string(),
+        token: crypto::hash_session_token(&raw_token),
         user_id: user.id,
         created_at: utc_now_micros(),
     };
@@ -791,7 +871,7 @@ async fn login_user(
 
     Ok(Json(AuthResponse {
         user,
-        token: session.token,
+        token: raw_token,
     }))
 }
 
@@ -799,8 +879,8 @@ async fn logout_user(
     State(state): State<AppState>,
     auth: AuthContext,
 ) -> Result<StatusCode, AppError> {
-    state.store.delete_session(&auth.token).await?;
-    state.hub.disconnect_session(auth.user.id, &auth.token);
+    state.store.delete_session(&auth.token_hash).await?;
+    state.hub.disconnect_session(auth.user.id, &auth.token_hash);
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -136,12 +136,20 @@ pub fn format_health(server_url: &str, h: &HealthStatus) -> String {
          Status:       {}\n\
          PostgreSQL:   {}\n\
          Online users: {}\n\
-         db-engine:    {}",
+         db-engine:    {}\n\
+         TLS:          {}\n\
+         At-rest enc:  {}",
         sanitize_terminal_text(server_url, false),
         sanitize_terminal_text(&h.status, false),
         sanitize_terminal_text(&h.postgres, false),
         h.online_users,
-        format_bytes(h.custom_db_file_bytes)
+        format_bytes(h.custom_db_file_bytes),
+        if h.tls { "enabled" } else { "disabled" },
+        if h.encryption_at_rest {
+            "enabled (AES-256-GCM)"
+        } else {
+            "disabled"
+        }
     )
 }
 

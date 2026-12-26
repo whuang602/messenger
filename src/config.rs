@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use axum::http::HeaderValue;
 
+use crate::crypto::DataCipher;
 use crate::storage::MirrorMode;
 
 /// Runtime configuration for the messenger server, loaded from environment variables.
@@ -31,6 +32,13 @@ pub struct Config {
     /// When `true` and `db-engine` starts empty (e.g., after recreating or upgrading the `.db` file),
     /// backfill existing PostgreSQL rows into `db-engine` before serving traffic.
     pub backfill_custom_db_on_start: bool,
+    /// Optional AES-256-GCM key (`DATA_ENCRYPTION_KEY`) for encrypting message bodies and
+    /// image attachments at rest in both PostgreSQL and `db-engine`.
+    pub data_cipher: Option<DataCipher>,
+    /// Optional PEM certificate chain path (`TLS_CERT_PATH`) for native HTTPS / WSS.
+    pub tls_cert_path: Option<PathBuf>,
+    /// Optional PEM private key path (`TLS_KEY_PATH`) for native HTTPS / WSS.
+    pub tls_key_path: Option<PathBuf>,
 }
 
 impl Config {
@@ -126,6 +134,38 @@ impl Config {
             Err(_) => true,
         };
 
+        let data_cipher = match env::var("DATA_ENCRYPTION_KEY") {
+            Ok(raw) if !raw.trim().is_empty() => Some(DataCipher::from_encoded(&raw)?),
+            _ => None,
+        };
+
+        let tls_cert_path = env::var("TLS_CERT_PATH")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let tls_key_path = env::var("TLS_KEY_PATH")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        match (&tls_cert_path, &tls_key_path) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(
+                    "TLS_CERT_PATH and TLS_KEY_PATH must both be set to enable native TLS".into(),
+                );
+            }
+            (Some(cert), Some(key)) => {
+                if !cert.is_file() {
+                    return Err(format!("TLS_CERT_PATH '{}' is not a readable file", cert.display()));
+                }
+                if !key.is_file() {
+                    return Err(format!("TLS_KEY_PATH '{}' is not a readable file", key.display()));
+                }
+            }
+            (None, None) => {}
+        }
+
         Ok(Self {
             bind_addr,
             database_url,
@@ -137,6 +177,9 @@ impl Config {
             pg_max_connections,
             static_dir,
             backfill_custom_db_on_start,
+            data_cipher,
+            tls_cert_path,
+            tls_key_path,
         })
     }
 }

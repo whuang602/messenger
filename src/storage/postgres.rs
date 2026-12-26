@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::models::{
     Attachment, AttachmentMeta, Conversation, ConversationKind, ConversationSummary, Message,
-    ReadCursor, Session, User,
+    ReadCursor, Session, User, UserCredentials,
 };
 use crate::storage::{
     DeliveryUpdate, NewMessage, ReadCursorUpdate, StorageError, StorageResult,
@@ -43,11 +43,20 @@ impl PostgresStore {
     }
 
     pub async fn create_user(&self, user: &User) -> StorageResult<()> {
+        self.create_user_with_password(user, None).await
+    }
+
+    pub async fn create_user_with_password(
+        &self,
+        user: &User,
+        password_hash: Option<&str>,
+    ) -> StorageResult<()> {
         let result = sqlx::query(
-            "INSERT INTO users (id, username, created_at) VALUES ($1, $2, $3)",
+            "INSERT INTO users (id, username, password_hash, created_at) VALUES ($1, $2, $3, $4)",
         )
         .bind(user.id)
         .bind(&user.username)
+        .bind(password_hash)
         .bind(user.created_at)
         .execute(&self.pool)
         .await;
@@ -96,6 +105,27 @@ impl PostgresStore {
         }))
     }
 
+    pub async fn get_user_credentials_by_username(
+        &self,
+        username: &str,
+    ) -> StorageResult<Option<UserCredentials>> {
+        let row = sqlx::query(
+            "SELECT id, username, password_hash, created_at FROM users WHERE username = $1",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| UserCredentials {
+            user: User {
+                id: r.get("id"),
+                username: r.get("username"),
+                created_at: r.get("created_at"),
+            },
+            password_hash: r.get("password_hash"),
+        }))
+    }
+
     pub async fn list_users(&self) -> StorageResult<Vec<User>> {
         let rows = sqlx::query(
             "SELECT id, username, created_at FROM users ORDER BY created_at ASC, id ASC",
@@ -109,6 +139,26 @@ impl PostgresStore {
                 id: r.get("id"),
                 username: r.get("username"),
                 created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn list_user_credentials(&self) -> StorageResult<Vec<UserCredentials>> {
+        let rows = sqlx::query(
+            "SELECT id, username, password_hash, created_at FROM users ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| UserCredentials {
+                user: User {
+                    id: r.get("id"),
+                    username: r.get("username"),
+                    created_at: r.get("created_at"),
+                },
+                password_hash: r.get("password_hash"),
             })
             .collect())
     }
@@ -889,6 +939,28 @@ impl PostgresStore {
                 id: r.get("id"),
                 username: r.get("username"),
                 created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn list_user_credentials_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> StorageResult<Vec<UserCredentials>> {
+        let rows = sqlx::query(
+            "SELECT id, username, password_hash, created_at FROM users ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| UserCredentials {
+                user: User {
+                    id: r.get("id"),
+                    username: r.get("username"),
+                    created_at: r.get("created_at"),
+                },
+                password_hash: r.get("password_hash"),
             })
             .collect())
     }

@@ -32,6 +32,7 @@ use messenger_server::storage::postgres::PostgresStore;
 use messenger_server::storage::{AuditReport, DiscrepancyKind, ValidationStats};
 
 const ADMIN_TOKEN: &str = "integration-admin-token-0123456789";
+const TEST_PASSWORD: &str = "integration-test-password-123";
 const NO_FRAME_WINDOW: Duration = Duration::from_millis(400);
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -192,10 +193,14 @@ impl TestServer {
     }
 
     async fn register(&self, username: &str) -> AuthResponse {
+        self.register_with_password(username, TEST_PASSWORD).await
+    }
+
+    async fn register_with_password(&self, username: &str, password: &str) -> AuthResponse {
         let resp = self
             .client
             .post(self.url("/api/v1/users/register"))
-            .json(&json!({ "username": username }))
+            .json(&json!({ "username": username, "password": password }))
             .send()
             .await
             .expect("register request");
@@ -204,10 +209,14 @@ impl TestServer {
     }
 
     async fn login(&self, username: &str) -> AuthResponse {
+        self.login_with_password(username, TEST_PASSWORD).await
+    }
+
+    async fn login_with_password(&self, username: &str, password: &str) -> AuthResponse {
         let resp = self
             .client
             .post(self.url("/api/v1/auth/login"))
-            .json(&json!({ "username": username }))
+            .json(&json!({ "username": username, "password": password }))
             .send()
             .await
             .expect("login request");
@@ -586,7 +595,7 @@ async fn offline_delivery_logout_and_authorization_checks() {
     let dup = server
         .client
         .post(server.url("/api/v1/users/register"))
-        .json(&json!({ "username": "Alice" }))
+        .json(&json!({ "username": "Alice", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap();
@@ -933,10 +942,11 @@ async fn drift_reports_never_leak_session_tokens_or_message_bodies() {
         .await
         .unwrap();
     // Drift 2: Bob's session vanishes from db-engine (still valid in Postgres).
+    let bob_token_hash = messenger_server::crypto::hash_session_token(&bob.token);
     server
         .store
         .custom_db()
-        .debug_delete_raw_key(format!("session:{}", bob.token))
+        .debug_delete_raw_key(format!("session:{bob_token_hash}"))
         .await
         .unwrap();
 
@@ -980,12 +990,16 @@ async fn drift_reports_never_leak_session_tokens_or_message_bodies() {
     );
 
     for (label, text) in [("validation", &stats_text), ("audit", &audit_text)] {
-        for token in [&alice.token, &bob.token] {
+        for token in [&alice.token, &bob.token, &bob_token_hash] {
             assert!(
                 !text.contains(token.as_str()),
-                "{label} response leaked a raw session token"
+                "{label} response leaked a session token or full token hash"
             );
         }
+        assert!(
+            !text.contains("$argon2id$"),
+            "{label} response leaked a password hash"
+        );
         assert!(
             !text.contains(SECRET_BODY),
             "{label} response leaked a plaintext message body"
@@ -1348,7 +1362,7 @@ async fn login_issues_new_tokens_and_bearer_scheme_is_case_insensitive() {
     let padded = server
         .client
         .post(server.url("/api/v1/auth/login"))
-        .json(&json!({ "username": "  ALICE " }))
+        .json(&json!({ "username": "  ALICE ", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap();
@@ -1392,19 +1406,19 @@ async fn login_issues_new_tokens_and_bearer_scheme_is_case_insensitive() {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "header {header:?}");
     }
 
-    // Unknown / invalid usernames.
+    // Unknown user returns 401 (not 404) to prevent username enumeration; invalid syntax returns 400.
     let unknown = server
         .client
         .post(server.url("/api/v1/auth/login"))
-        .json(&json!({ "username": "nobody" }))
+        .json(&json!({ "username": "nobody", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap();
-    assert_error(unknown, StatusCode::NOT_FOUND, "not_found").await;
+    assert_error(unknown, StatusCode::UNAUTHORIZED, "unauthorized").await;
     let invalid = server
         .client
         .post(server.url("/api/v1/auth/login"))
-        .json(&json!({ "username": "bad name!" }))
+        .json(&json!({ "username": "bad name!", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap();
@@ -1442,7 +1456,7 @@ async fn input_validation_rejects_nul_bytes_oversized_bodies_and_unicode_lookali
     let kelvin = server
         .client
         .post(server.url("/api/v1/users/register"))
-        .json(&json!({ "username": "\u{212A}evin" }))
+        .json(&json!({ "username": "\u{212A}evin", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap();
@@ -1745,7 +1759,7 @@ async fn restart_reopens_postgres_and_custom_db_and_audit_stays_in_sync() {
     let relogin: AuthResponse = server
         .client
         .post(format!("{base}/api/v1/auth/login"))
-        .json(&json!({ "username": "bob" }))
+        .json(&json!({ "username": "bob", "password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap()
@@ -2284,7 +2298,7 @@ async fn rejects_padded_usernames_and_invisible_only_unicode_messages() {
         let resp = server
             .client
             .post(server.url("/api/v1/users/register"))
-            .json(&json!({ "username": bad_username }))
+            .json(&json!({ "username": bad_username, "password": TEST_PASSWORD }))
             .send()
             .await
             .unwrap();
@@ -2749,4 +2763,503 @@ async fn image_transfer_security_rejects_svg_spoofed_oversized_unauthorized_and_
             "{label} should contain redacted attachment byte marker"
         );
     }
+}
+
+#[tokio::test]
+async fn password_auth_enforces_argon2_hashing_hashed_sessions_and_anti_enumeration() {
+    use messenger_server::crypto::hash_session_token;
+    use sqlx::Row;
+
+    let server = TestServer::start().await;
+
+    // 1. Short or blank passwords are rejected with 400.
+    for bad_pw in ["", "short", "1234567", "        ", "valid\0pass"] {
+        let resp = server
+            .client
+            .post(server.url("/api/v1/users/register"))
+            .json(&json!({ "username": "alice", "password": bad_pw }))
+            .send()
+            .await
+            .unwrap();
+        assert_error(resp, StatusCode::BAD_REQUEST, "bad_request").await;
+    }
+
+    // 2. Register with a strong password.
+    let secret_pw = "correct-horse-battery-staple-99";
+    let alice = server.register_with_password("alice", secret_pw).await;
+    assert!(alice.token.len() >= 43, "bearer token must have >=256-bit entropy");
+
+    // 3. Raw PostgreSQL users.password_hash must store an Argon2id PHC hash, never plaintext.
+    let row = sqlx::query("SELECT password_hash FROM users WHERE id = $1")
+        .bind(alice.user.id)
+        .fetch_one(server.store.postgres().pool())
+        .await
+        .unwrap();
+    let stored_hash: Option<String> = row.get("password_hash");
+    let stored_hash = stored_hash.expect("password_hash must be stored");
+    assert!(stored_hash.starts_with("$argon2id$"));
+    assert!(!stored_hash.contains(secret_pw));
+
+    // Mirror in custom DB must store the exact same Argon2id hash.
+    let custom_creds = server
+        .store
+        .custom_db()
+        .get_user_credentials_by_username("alice".into())
+        .await
+        .unwrap()
+        .expect("custom db creds");
+    assert_eq!(custom_creds.password_hash.as_deref(), Some(stored_hash.as_str()));
+
+    // 4. Raw PostgreSQL sessions.token must store SHA-256(raw_token), never the raw bearer token.
+    let expected_hash = hash_session_token(&alice.token);
+    let sess_tokens: Vec<String> = sqlx::query("SELECT token FROM sessions WHERE user_id = $1")
+        .bind(alice.user.id)
+        .fetch_all(server.store.postgres().pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get("token"))
+        .collect();
+    assert_eq!(sess_tokens, vec![expected_hash.clone()]);
+    assert!(!sess_tokens.contains(&alice.token));
+
+    // 5. Public endpoints (/users/me and /users) must NEVER expose password_hash.
+    let me_text = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!me_text.contains("password_hash"));
+    assert!(!me_text.contains("$argon2id$"));
+
+    let users_text = server
+        .client
+        .get(server.url("/api/v1/users"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!users_text.contains("password_hash"));
+    assert!(!users_text.contains("$argon2id$"));
+
+    // 6. Wrong password and unknown user both return 401 with identical error message.
+    let wrong_pw = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .json(&json!({ "username": "alice", "password": "wrong-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_pw.status(), StatusCode::UNAUTHORIZED);
+    let wrong_body: Value = wrong_pw.json().await.unwrap();
+
+    let unknown_user = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .json(&json!({ "username": "nonexistent_user", "password": "wrong-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_user.status(), StatusCode::UNAUTHORIZED);
+    let unknown_body: Value = unknown_user.json().await.unwrap();
+    assert_eq!(wrong_body, unknown_body, "login errors must not enumerate users");
+
+    // 7. Correct password logs in cleanly and full audit is 100% in sync.
+    let relogin = server.login_with_password("alice", secret_pw).await;
+    assert_eq!(relogin.user.id, alice.user.id);
+    assert_ne!(relogin.token, alice.token);
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn encryption_at_rest_protects_messages_and_attachments_across_both_dbs_and_backfill() {
+    use messenger_server::crypto::{
+        DataCipher, ENCRYPTED_ATTACHMENT_MAGIC, ENCRYPTED_BODY_PREFIX,
+    };
+    use messenger_server::models::sha256_hex;
+    use sqlx::Row;
+
+    let base_db_url = base_database_url();
+    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
+    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .unwrap();
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    admin_pool.close().await;
+    let _db_guard = DbGuard { admin_url, db_name };
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let custom_db_path = tempdir.path().join("encrypted_custom.db");
+    let cipher = DataCipher::from_bytes([0x5A; 32]);
+    let store = open_store(&test_db_url, &custom_db_path)
+        .await
+        .with_cipher(Some(cipher.clone()));
+    store.migrate().await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = spawn_app(listener, store.clone(), Some(ADMIN_TOKEN.to_string()));
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // /health reports encryption_at_rest = true, tls = false.
+    let health: Value = client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["encryption_at_rest"], true);
+    assert_eq!(health["tls"], false);
+
+    // Register Alice and Bob.
+    let alice: AuthResponse = client
+        .post(format!("{base_url}/api/v1/users/register"))
+        .json(&json!({ "username": "alice", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob: AuthResponse = client
+        .post(format!("{base_url}/api/v1/users/register"))
+        .json(&json!({ "username": "bob", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let conv: Conversation = client
+        .post(format!("{base_url}/api/v1/conversations/direct"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "peer_username": "bob" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Upload an image with a recognizable marker and send an encrypted text+image message.
+    let mut raw_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    raw_png.extend_from_slice(b"SUPER-SECRET-PNG-BYTES-98765");
+    let expected_sha = sha256_hex(&raw_png);
+
+    let att_meta: messenger_server::models::AttachmentMeta = client
+        .post(format!("{base_url}/api/v1/conversations/{}/images", conv.id))
+        .bearer_auth(&alice.token)
+        .header("Content-Type", "image/png")
+        .header("X-Filename", "secret.png")
+        .body(raw_png.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(att_meta.sha256, expected_sha);
+    assert_eq!(att_meta.byte_size, raw_png.len() as i64);
+
+    let secret_body = "TOP-SECRET-MESSAGE-BODY-2026 🔐";
+    let sent: Message = client
+        .post(format!("{base_url}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "conversation_id": conv.id,
+            "body": secret_body,
+            "attachment_id": att_meta.id,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sent.body, secret_body);
+
+    // 1. Inspect raw PostgreSQL & db-engine rows: BOTH must hold identical ciphertext, NEVER plaintext!
+    let pg_body: String = sqlx::query("SELECT body FROM messages WHERE id = $1")
+        .bind(sent.id)
+        .fetch_one(store.postgres().pool())
+        .await
+        .unwrap()
+        .get("body");
+    assert!(pg_body.starts_with(ENCRYPTED_BODY_PREFIX));
+    assert!(!pg_body.contains(secret_body));
+
+    let custom_raw_msg = store.custom_db().get_message(sent.id).await.unwrap().unwrap();
+    assert_eq!(custom_raw_msg.body, pg_body);
+
+    let pg_att_bytes: Vec<u8> = sqlx::query("SELECT data FROM attachments WHERE id = $1")
+        .bind(att_meta.id)
+        .fetch_one(store.postgres().pool())
+        .await
+        .unwrap()
+        .get("data");
+    assert!(pg_att_bytes.starts_with(ENCRYPTED_ATTACHMENT_MAGIC));
+    assert!(!pg_att_bytes.starts_with(b"\x89PNG"));
+    assert!(
+        !pg_att_bytes
+            .windows(b"SUPER-SECRET-PNG-BYTES".len())
+            .any(|w| w == b"SUPER-SECRET-PNG-BYTES")
+    );
+
+    let custom_raw_att = store
+        .custom_db()
+        .get_attachment(att_meta.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(custom_raw_att.data, pg_att_bytes);
+
+    // 2. Clients read exact decrypted message, conversation summary preview, and byte-exact PNG.
+    let history: MessagesListResponse = client
+        .get(format!("{base_url}/api/v1/conversations/{}/messages", conv.id))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history.messages.len(), 1);
+    assert_eq!(history.messages[0].body, secret_body);
+
+    let convs: ConversationsListResponse = client
+        .get(format!("{base_url}/api/v1/conversations"))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        convs.conversations[0]
+            .last_message
+            .as_ref()
+            .unwrap()
+            .body,
+        secret_body
+    );
+
+    let dl = client
+        .get(format!("{base_url}/api/v1/attachments/{}", att_meta.id))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(
+        dl.headers().get("x-content-sha256").unwrap().to_str().unwrap(),
+        expected_sha
+    );
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), raw_png.as_slice());
+
+    // 3. Full audit reports 100% 1-to-1 encrypted parity (including decrypted SHA-256 check).
+    let audit: AuditReport = client
+        .post(format!("{base_url}/api/v1/storage/audit"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+    assert_eq!(audit.messages_checked, 1);
+    assert_eq!(audit.attachments_checked, 1);
+
+    // 4. Wrong key and missing key both refuse to decrypt stored ciphertext.
+    let wrong_key_store = store
+        .clone()
+        .with_cipher(Some(DataCipher::from_bytes([0xBB; 32])));
+    assert!(wrong_key_store.get_message(sent.id).await.is_err());
+    assert!(wrong_key_store.get_attachment(att_meta.id).await.is_err());
+
+    let no_key_store = store.clone().with_cipher(None);
+    assert!(no_key_store.get_message(sent.id).await.is_err());
+    assert!(no_key_store.get_attachment(att_meta.id).await.is_err());
+
+    // 5. Startup backfill into a brand new empty db-engine preserves encrypted parity 1-to-1.
+    server_task.abort();
+    store.shutdown().await;
+
+    let backfill_custom_path = tempdir.path().join("backfilled_encrypted.db");
+    let backfilled = open_store(&test_db_url, &backfill_custom_path)
+        .await
+        .with_cipher(Some(cipher));
+    let summary = backfilled.backfill_custom_db_if_empty().await.unwrap();
+    assert!(!summary.skipped);
+    assert_eq!(summary.users, 2);
+    assert_eq!(summary.messages, 1);
+    assert_eq!(summary.attachments, 1);
+
+    let audit_after = backfilled.run_full_audit().await.unwrap();
+    assert!(
+        audit_after.in_sync,
+        "backfill discrepancies: {:?}",
+        audit_after.discrepancies
+    );
+    assert_eq!(
+        backfilled.get_message(sent.id).await.unwrap().unwrap().body,
+        secret_body
+    );
+    assert_eq!(
+        backfilled
+            .get_attachment(att_meta.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .data,
+        raw_png
+    );
+    backfilled.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_tls_serves_https_hsts_and_wss_with_end_to_end_messaging() {
+    use messenger_server::cli::client::ApiClient;
+    use messenger_server::crypto::load_tls_server_config;
+    use messenger_server::tls;
+
+    // 1. Generate ephemeral CA + server certificate for 127.0.0.1 / localhost.
+    let cert_dir = tempfile::tempdir().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let server_params = rcgen::CertificateParams::new(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let server_cert = server_params
+        .signed_by(&server_key, &ca_cert, &ca_key)
+        .unwrap();
+
+    let ca_path = cert_dir.path().join("ca.pem");
+    let cert_path = cert_dir.path().join("server.crt");
+    let key_path = cert_dir.path().join("server.key");
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+    std::fs::write(&cert_path, server_cert.pem()).unwrap();
+    std::fs::write(&key_path, server_key.serialize_pem()).unwrap();
+
+    // 2. Spin up isolated store + native TLS server.
+    let base_db_url = base_database_url();
+    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
+    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .unwrap();
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    admin_pool.close().await;
+    let _db_guard = DbGuard { admin_url, db_name };
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let store = open_store(&test_db_url, &tempdir.path().join("tls.db")).await;
+    store.migrate().await.unwrap();
+
+    let state = AppState::with_admin_token(store.clone(), Some(ADMIN_TOKEN.to_string()))
+        .with_tls_enabled(true);
+    let app = build_router(state);
+    let tls_cfg = load_tls_server_config(&cert_path, &key_path).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("https://{addr}");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let _ = tls::serve_tls(listener, app, tls_cfg, async {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+
+    // 3. Verify HSTS header via reqwest configured with the test CA.
+    let reqwest_ca = reqwest::Certificate::from_pem(ca_cert.pem().as_bytes()).unwrap();
+    let https_client = reqwest::Client::builder()
+        .add_root_certificate(reqwest_ca)
+        .build()
+        .unwrap();
+    let resp = https_client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("strict-transport-security")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "max-age=31536000; includeSubDomains"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["tls"], true);
+
+    // 4. Verify HTTPS REST + WSS real-time delivery via ApiClient::with_ca_cert.
+    let api = ApiClient::with_ca_cert(&base_url, Some(&ca_path)).unwrap();
+    let alice = api.register("alice", TEST_PASSWORD).await.unwrap();
+    let bob = api.register("bob", TEST_PASSWORD).await.unwrap();
+
+    let mut bob_ws = api.connect_ws(&bob.token).await.unwrap();
+    let connected_frame = bob_ws.next().await.unwrap().unwrap();
+    let connected: ServerWsMessage =
+        serde_json::from_str(connected_frame.to_text().unwrap()).unwrap();
+    assert!(matches!(connected, ServerWsMessage::Connected { .. }));
+
+    let conv = api
+        .create_direct_by_username(&alice.token, "bob")
+        .await
+        .unwrap();
+    let sent = api
+        .send_message(&alice.token, conv.id, "encrypted in transit!", None)
+        .await
+        .unwrap();
+    assert_eq!(sent.body, "encrypted in transit!");
+
+    let pushed_frame = bob_ws.next().await.unwrap().unwrap();
+    let pushed: ServerWsMessage = serde_json::from_str(pushed_frame.to_text().unwrap()).unwrap();
+    match pushed {
+        ServerWsMessage::Message { message } => {
+            assert_eq!(message.id, sent.id);
+            assert_eq!(message.body, "encrypted in transit!");
+        }
+        other => panic!("expected Message frame over wss://, got {other:?}"),
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    store.shutdown().await;
 }

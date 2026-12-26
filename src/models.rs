@@ -177,6 +177,28 @@ pub struct User {
     pub created_at: DateTime<Utc>,
 }
 
+/// Internal storage representation pairing a public [`User`] with its optional Argon2id
+/// `password_hash`. Never serialized directly to public API responses.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserCredentials {
+    #[serde(flatten)]
+    pub user: User,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
+}
+
+impl std::fmt::Debug for UserCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserCredentials")
+            .field("user", &self.user)
+            .field(
+                "password_hash",
+                &self.password_hash.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub token: String,
@@ -201,15 +223,23 @@ impl ConversationKind {
     }
 }
 
-impl TryFrom<&str> for ConversationKind {
-    type Error = String;
+impl std::str::FromStr for ConversationKind {
+    type Err = String;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "direct" => Ok(ConversationKind::Direct),
             "group" => Ok(ConversationKind::Group),
             other => Err(format!("unknown conversation kind '{other}'")),
         }
+    }
+}
+
+impl TryFrom<&str> for ConversationKind {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 

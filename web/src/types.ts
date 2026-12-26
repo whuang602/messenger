@@ -65,6 +65,8 @@ export interface HealthResponse {
   postgres: string
   custom_db_file_bytes: number | null
   online_users: number
+  tls?: boolean
+  encryption_at_rest?: boolean
 }
 
 export interface MessagesListResponse {

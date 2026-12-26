@@ -95,6 +95,27 @@ describe('MessengerApi', () => {
     assert.equal(calls[0].init.body, JSON.stringify({ peer_user_id: 'u2' }))
   })
 
+  it('sends username and password for register and login', async () => {
+    const authRes = {
+      user: { id: 'u1', username: 'alice', created_at: '2026-01-01T00:00:00Z' },
+      token: 'tok-123',
+    }
+    const calls = mockFetch(200, authRes)
+    const api = new MessengerApi('https://chat.example.com/')
+    await api.register('alice', 'correct-horse-battery')
+    await api.login('alice', 'correct-horse-battery')
+    assert.equal(calls[0].url, 'https://chat.example.com/api/v1/users/register')
+    assert.equal(
+      calls[0].init.body,
+      JSON.stringify({ username: 'alice', password: 'correct-horse-battery' }),
+    )
+    assert.equal(calls[1].url, 'https://chat.example.com/api/v1/auth/login')
+    assert.equal(
+      calls[1].init.body,
+      JSON.stringify({ username: 'alice', password: 'correct-horse-battery' }),
+    )
+  })
+
   it('handles 204 responses', async () => {
     mockFetch(204, undefined)
     assert.equal(await new MessengerApi('').logout('tok'), undefined)

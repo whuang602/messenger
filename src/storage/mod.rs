@@ -31,6 +31,9 @@ pub enum StorageError {
 
     #[error("task join error: {0}")]
     Join(String),
+
+    #[error("encryption error: {0}")]
+    Encryption(String),
 }
 
 pub type StorageResult<T> = Result<T, StorageError>;

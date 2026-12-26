@@ -65,18 +65,18 @@ pub async fn ws_handler(
         .or_else(|| extract_bearer_token(&headers))
         .ok_or_else(|| AppError::Unauthorized("missing auth token".into()))?;
 
-    let user = state.authenticate_token(&token).await?;
+    let (user, token_hash) = state.authenticate_session(&token).await?;
 
     Ok(ws
         .max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, user, token)))
+        .on_upgrade(move |socket| handle_socket(socket, state, user, token_hash)))
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_token: String) {
+async fn handle_socket(socket: WebSocket, state: AppState, user: User, session_token_hash: String) {
     let user_id = user.id;
     let (conn_id, mut rx, hub_shutdown_rx) =
-        state.hub.register_with_session(user_id, session_token);
+        state.hub.register_with_session(user_id, session_token_hash);
     let _unregister_guard = UnregisterGuard {
         hub: state.hub.clone(),
         user_id,

@@ -4,8 +4,8 @@ pub mod format;
 pub mod session;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -16,8 +16,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::cli::args::{
-    AdminTokenSource, Command, DEFAULT_PROFILE, DEFAULT_SERVER_URL, GlobalOptions, help_text,
-    parse_args,
+    AdminTokenSource, Command, DEFAULT_PROFILE, DEFAULT_SERVER_URL, GlobalOptions, PasswordSource,
+    help_text, parse_args,
 };
 use crate::cli::client::{
     ApiClient, ClientError, is_cleartext_non_loopback, normalize_server_url,
@@ -29,6 +29,7 @@ use crate::cli::format::{
 use crate::cli::session::{
     SavedSession, default_config_dir, delete_session, load_session, save_session, validate_profile,
 };
+use crate::crypto;
 use crate::models::{
     ClientWsMessage, Conversation, ServerWsMessage, has_visible_message_content, normalize_username,
 };
@@ -87,8 +88,8 @@ pub async fn run_from_env() -> ExitCode {
     }
 }
 
-fn build_client(server_url: &str) -> Result<ApiClient, CliFailure> {
-    let api = ApiClient::new(server_url)?;
+fn build_client(server_url: &str, ca_cert: Option<&Path>) -> Result<ApiClient, CliFailure> {
+    let api = ApiClient::with_ca_cert(server_url, ca_cert)?;
     if is_cleartext_non_loopback(api.base_url()) {
         eprintln!(
             "warning: connecting over unencrypted http:// to non-loopback host '{}'; credentials and messages are sent in cleartext (use https:// outside trusted local networks)",
@@ -116,6 +117,7 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
     let config_dir = resolve_config_dir(&parsed.global)?;
     let profile = resolve_profile(&parsed.global)?;
     let explicit_server = resolve_explicit_server(&parsed.global)?;
+    let ca_cert = resolve_ca_cert(&parsed.global);
     let json_output = parsed.global.json;
 
     match parsed.command {
@@ -128,7 +130,7 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                         .map(|s| s.server_url)
                 })
                 .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = build_client(&server_url)?;
+            let api = build_client(&server_url, ca_cert.as_deref())?;
             let (status, health) = api.health().await?;
             if json_output {
                 print_json(&health)?;
@@ -138,11 +140,16 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             Ok(if status.is_success() { 0 } else { 1 })
         }
 
-        Command::Register { username } => {
+        Command::Register {
+            username,
+            password_source,
+        } => {
             let normalized = normalize_username(&username).map_err(CliFailure::error)?;
+            let password = resolve_password(password_source, true)?;
+            crypto::validate_password(&password).map_err(CliFailure::error)?;
             let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = build_client(&server_url)?;
-            let auth = api.register(&normalized).await?;
+            let api = build_client(&server_url, ca_cert.as_deref())?;
+            let auth = api.register(&normalized, &password).await?;
             let saved = SavedSession {
                 server_url: api.base_url().to_string(),
                 token: auth.token.clone(),
@@ -168,11 +175,18 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             Ok(0)
         }
 
-        Command::Login { username } => {
+        Command::Login {
+            username,
+            password_source,
+        } => {
             let normalized = normalize_username(&username).map_err(CliFailure::error)?;
+            let password = resolve_password(password_source, false)?;
+            if password.is_empty() {
+                return Err(CliFailure::error("password cannot be empty"));
+            }
             let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = build_client(&server_url)?;
-            let auth = api.login(&normalized).await?;
+            let api = build_client(&server_url, ca_cert.as_deref())?;
+            let auth = api.login(&normalized, &password).await?;
             let saved = SavedSession {
                 server_url: api.base_url().to_string(),
                 token: auth.token.clone(),
@@ -218,7 +232,7 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
                     saved.server_url
                 )));
             }
-            let api = build_client(&saved.server_url)?;
+            let api = build_client(&saved.server_url, ca_cert.as_deref())?;
             let remote_err = api.logout(&saved.token).await.err();
             delete_session(&config_dir, &profile)?;
             if json_output {
@@ -247,7 +261,12 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
         }
 
         Command::Whoami => {
-            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let (api, saved) = require_session(
+                &config_dir,
+                &profile,
+                explicit_server.as_deref(),
+                ca_cert.as_deref(),
+            )?;
             let me = api.get_me(&saved.token).await?;
             if json_output {
                 print_json(&json!({
@@ -268,7 +287,12 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
         }
 
         Command::Users => {
-            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let (api, saved) = require_session(
+                &config_dir,
+                &profile,
+                explicit_server.as_deref(),
+                ca_cert.as_deref(),
+            )?;
             let users = api.list_users(&saved.token).await?;
             if json_output {
                 print_json(&json!({ "users": users }))?;
@@ -279,7 +303,12 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
         }
 
         Command::Chats => {
-            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let (api, saved) = require_session(
+                &config_dir,
+                &profile,
+                explicit_server.as_deref(),
+                ca_cert.as_deref(),
+            )?;
             let (users, convs) = tokio::try_join!(
                 api.list_users(&saved.token),
                 api.list_conversations(&saved.token)
@@ -301,7 +330,12 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
         } => {
             use crate::models::{MAX_IMAGE_BYTES, detect_image_content_type, sha256_hex};
 
-            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let (api, saved) = require_session(
+                &config_dir,
+                &profile,
+                explicit_server.as_deref(),
+                ca_cert.as_deref(),
+            )?;
 
             // Validate and load the local image before reading stdin or making network requests.
             let prepared_image = if let Some(file) = image {
@@ -428,7 +462,12 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             attachment_id,
             output,
         } => {
-            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let (api, saved) = require_session(
+                &config_dir,
+                &profile,
+                explicit_server.as_deref(),
+                ca_cert.as_deref(),
+            )?;
             let att_uuid = Uuid::parse_str(attachment_id.trim())
                 .map_err(|_| CliFailure::error(format!("invalid attachment UUID '{attachment_id}'")))?;
             let downloaded = api.download_attachment(&saved.token, att_uuid).await?;
@@ -462,7 +501,12 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             before_seq,
             after_seq,
         } => {
-            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let (api, saved) = require_session(
+                &config_dir,
+                &profile,
+                explicit_server.as_deref(),
+                ca_cert.as_deref(),
+            )?;
             let resolved = resolve_target(&api, &saved, &target).await?;
             let users = api.list_users(&saved.token).await?;
             let users_by_id = username_map(&users, &saved.user);
@@ -510,7 +554,12 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
         }
 
         Command::Read { target, seq } => {
-            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let (api, saved) = require_session(
+                &config_dir,
+                &profile,
+                explicit_server.as_deref(),
+                ca_cert.as_deref(),
+            )?;
             let resolved = resolve_target(&api, &saved, &target).await?;
             let target_seq = seq.unwrap_or(resolved.conversation.last_seq);
             let cursor = api
@@ -529,13 +578,23 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
         }
 
         Command::Chat { target, history } => {
-            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let (api, saved) = require_session(
+                &config_dir,
+                &profile,
+                explicit_server.as_deref(),
+                ca_cert.as_deref(),
+            )?;
             run_interactive_chat(&api, &saved, &target, history, json_output).await?;
             Ok(0)
         }
 
         Command::Watch => {
-            let (api, saved) = require_session(&config_dir, &profile, explicit_server.as_deref())?;
+            let (api, saved) = require_session(
+                &config_dir,
+                &profile,
+                explicit_server.as_deref(),
+                ca_cert.as_deref(),
+            )?;
             run_watch(&api, &saved, json_output).await?;
             Ok(0)
         }
@@ -544,7 +603,7 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             let token = resolve_admin_token(token_source)?;
             // Never implicitly reuse a user profile's server_url for ADMIN_TOKEN.
             let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = build_client(&server_url)?;
+            let api = build_client(&server_url, ca_cert.as_deref())?;
             let stats = api.storage_validation(&token).await?;
             if json_output {
                 print_json(&stats)?;
@@ -558,7 +617,7 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             let token = resolve_admin_token(token_source)?;
             // Never implicitly reuse a user profile's server_url for ADMIN_TOKEN.
             let server_url = explicit_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-            let api = build_client(&server_url)?;
+            let api = build_client(&server_url, ca_cert.as_deref())?;
             let report = api.storage_audit(&token).await?;
             if json_output {
                 print_json(&report)?;
@@ -1289,6 +1348,105 @@ fn resolve_explicit_server(global: &GlobalOptions) -> Result<Option<String>, Cli
     }
 }
 
+fn resolve_ca_cert(global: &GlobalOptions) -> Option<PathBuf> {
+    global.ca_cert.clone().or_else(|| {
+        std::env::var("MESSENGER_CA_CERT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn resolve_password(source: PasswordSource, confirm: bool) -> Result<String, CliFailure> {
+    match source {
+        PasswordSource::Stdin => {
+            let raw = read_bounded_secret(io::stdin(), "stdin", "password")?;
+            Ok(strip_trailing_newline(&raw).to_string())
+        }
+        PasswordSource::File(path) => {
+            let meta = std::fs::symlink_metadata(&path).map_err(|err| {
+                CliFailure::error(format!(
+                    "failed to inspect password file '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CliFailure::error(format!(
+                    "password path '{}' must be a regular file (not a symlink)",
+                    path.display()
+                )));
+            }
+            let file = std::fs::File::open(&path).map_err(|err| {
+                CliFailure::error(format!(
+                    "failed to open password file '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            let raw = read_bounded_secret(file, &path.display().to_string(), "password")?;
+            Ok(strip_trailing_newline(&raw).to_string())
+        }
+        PasswordSource::EnvOrPrompt => {
+            if let Ok(env_pw) = std::env::var("MESSENGER_PASSWORD")
+                && !env_pw.is_empty()
+            {
+                return Ok(env_pw);
+            }
+            if !io::stdin().is_terminal() {
+                return Err(CliFailure::error(
+                    "missing password: set MESSENGER_PASSWORD, pass --password-stdin / --password-file <PATH>, or run interactively in a terminal",
+                ));
+            }
+            let first = prompt_hidden_password("Password: ")?;
+            if confirm {
+                let second = prompt_hidden_password("Confirm password: ")?;
+                if first != second {
+                    return Err(CliFailure::error("passwords do not match"));
+                }
+            }
+            Ok(first)
+        }
+    }
+}
+
+fn strip_trailing_newline(s: &str) -> &str {
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s)
+}
+
+fn prompt_hidden_password(prompt: &str) -> Result<String, CliFailure> {
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+
+    #[cfg(unix)]
+    struct EchoGuard(bool);
+
+    #[cfg(unix)]
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = std::process::Command::new("stty").arg("echo").status();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let _guard = {
+        let disabled = std::process::Command::new("stty")
+            .arg("-echo")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        EchoGuard(disabled)
+    };
+
+    let mut line = String::new();
+    let res = io::stdin().read_line(&mut line);
+    eprintln!();
+    res.map_err(|err| CliFailure::error(format!("failed to read password: {err}")))?;
+    Ok(strip_trailing_newline(&line).to_string())
+}
+
 fn resolve_admin_token(source: AdminTokenSource) -> Result<String, CliFailure> {
     let raw = match source {
         AdminTokenSource::Env => std::env::var("ADMIN_TOKEN").ok().ok_or_else(|| {
@@ -1296,7 +1454,7 @@ fn resolve_admin_token(source: AdminTokenSource) -> Result<String, CliFailure> {
                 "missing admin token: set ADMIN_TOKEN, or pass --admin-token-stdin / --admin-token-file <PATH>",
             )
         })?,
-        AdminTokenSource::Stdin => read_bounded_secret(io::stdin(), "stdin")?,
+        AdminTokenSource::Stdin => read_bounded_secret(io::stdin(), "stdin", "admin token")?,
         AdminTokenSource::File(path) => {
             let meta = std::fs::symlink_metadata(&path).map_err(|err| {
                 CliFailure::error(format!(
@@ -1316,7 +1474,7 @@ fn resolve_admin_token(source: AdminTokenSource) -> Result<String, CliFailure> {
                     path.display()
                 ))
             })?;
-            read_bounded_secret(file, &path.display().to_string())?
+            read_bounded_secret(file, &path.display().to_string(), "admin token")?
         }
     };
 
@@ -1327,25 +1485,35 @@ fn resolve_admin_token(source: AdminTokenSource) -> Result<String, CliFailure> {
     Ok(token)
 }
 
-fn read_bounded_secret<R: Read>(reader: R, label: &str) -> Result<String, CliFailure> {
+fn read_bounded_secret<R: Read>(
+    reader: R,
+    label: &str,
+    secret_name: &str,
+) -> Result<String, CliFailure> {
     let mut buf = Vec::new();
     reader
         .take((MAX_ADMIN_TOKEN_BYTES + 1) as u64)
         .read_to_end(&mut buf)
-        .map_err(|err| CliFailure::error(format!("failed to read admin token from {label}: {err}")))?;
+        .map_err(|err| {
+            CliFailure::error(format!("failed to read {secret_name} from {label}: {err}"))
+        })?;
     if buf.len() > MAX_ADMIN_TOKEN_BYTES {
         return Err(CliFailure::error(format!(
-            "admin token from {label} exceeds maximum size of {MAX_ADMIN_TOKEN_BYTES} bytes"
+            "{secret_name} from {label} exceeds maximum size of {MAX_ADMIN_TOKEN_BYTES} bytes"
         )));
     }
-    String::from_utf8(buf)
-        .map_err(|err| CliFailure::error(format!("admin token from {label} is not valid UTF-8: {err}")))
+    String::from_utf8(buf).map_err(|err| {
+        CliFailure::error(format!(
+            "{secret_name} from {label} is not valid UTF-8: {err}"
+        ))
+    })
 }
 
 fn require_session(
-    config_dir: &std::path::Path,
+    config_dir: &Path,
     profile: &str,
     explicit_server: Option<&str>,
+    ca_cert: Option<&Path>,
 ) -> Result<(ApiClient, SavedSession), CliFailure> {
     let saved = load_session(config_dir, profile)?.ok_or_else(|| {
         CliFailure::error(format!(
@@ -1360,7 +1528,7 @@ fn require_session(
             saved.server_url
         )));
     }
-    let api = build_client(&saved.server_url)?;
+    let api = build_client(&saved.server_url, ca_cert)?;
     Ok((api, saved))
 }
 
