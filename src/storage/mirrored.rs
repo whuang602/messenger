@@ -378,8 +378,16 @@ impl MirroredStore {
                 (total_us as f64 / count as f64) / 1000.0
             }
         };
-        // Do filesystem I/O before taking the telemetry lock.
-        let custom_db_file_bytes = self.custom_db.file_size_bytes();
+        // Read in-memory engine stats before taking the telemetry lock.
+        let db_stats = self.custom_db.stats().ok();
+        let custom_db_file_bytes = db_stats
+            .map(|s| s.file_bytes)
+            .or_else(|| self.custom_db.file_size_bytes());
+        let custom_db_live_bytes = db_stats.map_or(0, |s| s.live_bytes);
+        let custom_db_dead_bytes = db_stats.map_or(0, |s| s.dead_bytes);
+        let custom_db_live_keys = db_stats.map_or(0, |s| s.live_keys);
+        let custom_db_recovered_bytes = db_stats.map_or(0, |s| s.recovered_bytes);
+        let custom_db_compactions = self.custom_db.compactions();
         let custom_db_queue_depth = self.custom_db.queue_depth();
 
         let state = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,6 +404,11 @@ impl MirroredStore {
             avg_postgres_read_ms: avg_ms(state.total_pg_read_us, state.reads_checked),
             avg_custom_db_read_ms: avg_ms(state.total_custom_read_us, state.reads_checked),
             custom_db_file_bytes,
+            custom_db_live_bytes,
+            custom_db_dead_bytes,
+            custom_db_live_keys,
+            custom_db_recovered_bytes,
+            custom_db_compactions,
             mirror_mode: self.mode,
             custom_db_queue_depth,
             recent_discrepancies: state.discrepancies.iter().cloned().collect(),
@@ -1161,11 +1174,25 @@ impl MirroredStore {
         let pg_elapsed = t0.elapsed();
 
         if self.mode.verifies_reads() {
-            match self
+            let (mut custom_res, mut custom_elapsed) = self
                 .custom_db
-                .exec_timed(move |engine| ops::get_attachment(engine, id))
-                .await
+                .read_timed(move |engine| ops::get_attachment(engine, id))
+                .await;
+            if let Ok(ref custom_val) = custom_res
+                && *custom_val != pg_val
             {
+                // Fast-path lock-free reads can briefly observe pre-write state in
+                // Async mode or during concurrent Sync writes; flush and retry once
+                // before recording a discrepancy.
+                let _ = self.custom_db.flush().await;
+                let (retry_res, retry_elapsed) = self
+                    .custom_db
+                    .read_timed(move |engine| ops::get_attachment(engine, id))
+                    .await;
+                custom_res = retry_res;
+                custom_elapsed = retry_elapsed;
+            }
+            match (custom_res, custom_elapsed) {
                 (Ok(custom_val), custom_elapsed) => {
                     let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
                     guard.reads_checked += 1;
@@ -1293,7 +1320,10 @@ impl MirroredStore {
         let mut discrepancies = Vec::new();
 
         // 1. Users (including Argon2id password_hash; redacted in snapshots)
+        // Flush after each Postgres read so lock-free custom DB reads observe
+        // every mirrored write already enqueued before that Postgres snapshot.
         let pg_creds = self.postgres.list_user_credentials().await?;
+        self.custom_db.flush().await?;
         let custom_creds = self.custom_db.list_user_credentials().await?;
         compare_maps(
             "user",
@@ -1309,6 +1339,7 @@ impl MirroredStore {
 
         // 2. Sessions (compared by full token; tokens are redacted in all output)
         let pg_sessions = self.postgres.list_sessions().await?;
+        self.custom_db.flush().await?;
         let custom_sessions = self.custom_db.list_sessions().await?;
         compare_maps(
             "session",
@@ -1320,6 +1351,7 @@ impl MirroredStore {
 
         // 3. Conversations
         let pg_convs = self.postgres.list_all_conversations().await?;
+        self.custom_db.flush().await?;
         let custom_convs = self.custom_db.list_all_conversations().await?;
         compare_maps(
             "conversation",
@@ -1331,6 +1363,7 @@ impl MirroredStore {
 
         // 4. Messages
         let pg_msgs = self.postgres.list_all_messages().await?;
+        self.custom_db.flush().await?;
         let custom_msgs = self.custom_db.list_all_messages().await?;
         compare_maps(
             "message",
@@ -1342,6 +1375,7 @@ impl MirroredStore {
 
         // 5. Read cursors
         let pg_cursors = self.postgres.list_all_read_cursors().await?;
+        self.custom_db.flush().await?;
         let custom_cursors = self.custom_db.list_all_read_cursors().await?;
         compare_maps(
             "read_cursor",
@@ -1359,6 +1393,7 @@ impl MirroredStore {
 
         // 5b. Member history visibility cutoffs (`visible_from_seq`)
         let pg_visibilities = self.postgres.list_all_member_visibilities().await?;
+        self.custom_db.flush().await?;
         let custom_visibilities = self.custom_db.list_all_member_visibilities().await?;
         compare_maps(
             "member_visibility",
@@ -1376,6 +1411,7 @@ impl MirroredStore {
 
         // 6. Attachments (metadata + exact raw stored byte-for-byte comparison + decrypted SHA-256)
         let pg_att_metas = self.postgres.list_all_attachment_metas().await?;
+        self.custom_db.flush().await?;
         let custom_att_metas = self.custom_db.list_all_attachment_metas().await?;
         compare_maps(
             "attachment",
@@ -1611,8 +1647,8 @@ impl MirroredStore {
             .await;
     }
 
-    /// Runs `f` on the custom DB worker and verifies its result against the
-    /// PostgreSQL value (only in modes that verify reads).
+    /// Runs `f` concurrently against the shared custom DB `Engine` handle and
+    /// verifies its result against the PostgreSQL value (only in modes that verify reads).
     async fn shadow_read<T, K, F>(
         &self,
         operation: &'static str,
@@ -1623,12 +1659,26 @@ impl MirroredStore {
     ) where
         T: PartialEq + Serialize + Send + 'static,
         K: FnOnce() -> String,
-        F: FnOnce(&mut Engine) -> StorageResult<T> + Send + 'static,
+        F: Fn(&Engine) -> StorageResult<T> + Clone + Send + 'static,
     {
         if !self.mode.verifies_reads() {
             return;
         }
-        let (custom_res, custom_elapsed) = self.custom_db.exec_timed(f).await;
+        let (mut custom_res, mut custom_elapsed) = self.custom_db.read_timed(f.clone()).await;
+        if let Ok(ref custom_val) = custom_res
+            && custom_val != pg_val
+        {
+            // Fast-path lock-free reads can briefly observe pre-write state in
+            // `MirrorMode::Async` (read-after-write before the worker applies
+            // the enqueued job), during concurrent `MirrorMode::Sync` writes
+            // (committed to PG while queued for `fsync`), or across a concurrent
+            // multi-key `WriteBatch`. Flush pending writes and retry once before
+            // recording a discrepancy.
+            let _ = self.custom_db.flush().await;
+            let (retry_res, retry_elapsed) = self.custom_db.read_timed(f).await;
+            custom_res = retry_res;
+            custom_elapsed = retry_elapsed;
+        }
         verify_read(
             &self.telemetry,
             operation,

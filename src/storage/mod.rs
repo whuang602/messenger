@@ -163,6 +163,21 @@ pub struct ValidationStats {
     pub avg_postgres_read_ms: f64,
     pub avg_custom_db_read_ms: f64,
     pub custom_db_file_bytes: Option<u64>,
+    /// Estimated live payload bytes in `db-engine` (excluding obsolete/dead records).
+    #[serde(default)]
+    pub custom_db_live_bytes: u64,
+    /// Reclaimable obsolete/dead bytes currently in `db-engine`.
+    #[serde(default)]
+    pub custom_db_dead_bytes: u64,
+    /// Number of live keys currently indexed in `db-engine`.
+    #[serde(default)]
+    pub custom_db_live_keys: usize,
+    /// Torn trailing bytes recovered when `db-engine` opened.
+    #[serde(default)]
+    pub custom_db_recovered_bytes: u64,
+    /// Number of online compactions completed by `db-engine` since startup.
+    #[serde(default)]
+    pub custom_db_compactions: u64,
     /// Active mirroring mode.
     #[serde(default)]
     pub mirror_mode: MirrorMode,

@@ -623,6 +623,9 @@ async fn end_to_end_online_1_to_1_websocket_and_full_db_parity() {
     assert_eq!(stats.read_errors, 0);
     assert!(stats.recent_discrepancies.is_empty());
     assert!(stats.custom_db_file_bytes.unwrap_or(0) > 0);
+    assert!(stats.custom_db_live_bytes > 0);
+    assert!(stats.custom_db_live_keys > 0);
+    assert_eq!(stats.custom_db_recovered_bytes, 0);
 
     let audit = server.audit().await;
     assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);

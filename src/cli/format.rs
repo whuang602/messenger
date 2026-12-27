@@ -626,7 +626,7 @@ pub fn format_validation_stats(stats: &ValidationStats) -> String {
          Reads checked: {}/{} matched ({} mismatches, {} errors)\n\
          Avg write ms:  PG {:.2} ms | db-engine {:.2} ms\n\
          Avg read ms:   PG {:.2} ms | db-engine {:.2} ms\n\
-         db-engine:     {} (queue depth: {})",
+         db-engine:     {} (live: {}, dead: {}, keys: {}, compactions: {}, queue depth: {})",
         stats.mirror_mode,
         stats.writes_succeeded,
         stats.writes_attempted,
@@ -640,6 +640,10 @@ pub fn format_validation_stats(stats: &ValidationStats) -> String {
         stats.avg_postgres_read_ms,
         stats.avg_custom_db_read_ms,
         format_bytes(stats.custom_db_file_bytes),
+        format_bytes(Some(stats.custom_db_live_bytes)),
+        format_bytes(Some(stats.custom_db_dead_bytes)),
+        stats.custom_db_live_keys,
+        stats.custom_db_compactions,
         stats.custom_db_queue_depth,
     );
 

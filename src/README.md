@@ -37,10 +37,12 @@ Group conversations (`kind: "group"`) support 2–64 members, validated names (1
 
 ## Mirrored Storage (`src/storage/`)
 
-Every write commits to **PostgreSQL** first, then mirrors 1-for-1 into the external [`whuang602/database`](https://github.com/whuang602/database) (`db-engine`) file (`0600`, exclusively locked):
+Every write commits to **PostgreSQL** first, then mirrors 1-for-1 into the external [`whuang602/database`](https://github.com/whuang602/database) (`db-engine` v0.2, Format v2) file opened natively with `0600` permissions, `O_NOFOLLOW` symlink refusal, exclusive OS file locking, and automatic torn-tail crash recovery:
 
+- **Indexed Concurrent Reads & Atomic Batches**: `db-engine` v0.2 maintains an in-memory `BTreeMap` index for `O(log N)` lookups and ordered prefix scans (`scan_prefix`), eliminating legacy global JSON index arrays. Writes commit as atomic single-frame CRC-32 `WriteBatch` operations on a dedicated FIFO worker thread, while reads execute concurrently via lock-free positional `pread` on Unix without queueing behind writes.
+- **Online Compaction & Live Metrics**: The write worker automatically runs online compaction when dead bytes cross reclaim thresholds (2 MiB + >= 25% dead, or 16 MiB), and `GET /api/v1/storage/validation` exposes `custom_db_live_bytes`, `custom_db_dead_bytes`, `custom_db_live_keys`, `custom_db_recovered_bytes`, and `custom_db_compactions` alongside parity telemetry.
 - **Shadow Verification & Redacted Telemetry**: Reads are shadow-verified against `db-engine` without failing user requests; drift snapshots recursively redact tokens, password hashes, message bodies, and raw image bytes.
-- **Startup Backfill & Full Audits**: Empty `db-engine` files automatically backfill from PostgreSQL under a repeatable-read snapshot. `GET /api/v1/storage/validation` and `POST /api/v1/storage/audit` (gated by `ADMIN_TOKEN`) expose live parity metrics and full row/index audits.
+- **Startup Backfill, Full Audits & v1 → v2 Upgrade**: Empty `db-engine` files automatically backfill from PostgreSQL under a repeatable-read snapshot. Format v1 database files from `db-engine` v0.1 are rejected on open with an actionable error — remove or archive any legacy v1 file before restarting so startup backfill rebuilds it cleanly in Format v2 from PostgreSQL. `GET /api/v1/storage/validation` and `POST /api/v1/storage/audit` (gated by `ADMIN_TOKEN`) expose live parity metrics and full row/index audits.
 - **External `db-engine` Updates**: Pull upstream changes with `cargo update -p db-engine`, or test a local checkout via `[patch."https://github.com/whuang602/database.git"]` in `.cargo/config.toml`.
 
 ## Environment Variables
