@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ApiClientError, MessengerApi } from '../api'
-import type { AccentId, ResolvedTheme, ThemeMode } from '../hooks/useAppearance'
+import type {
+  AccentId,
+  ResolvedTheme,
+  ThemeMode,
+  ThemeTransitionOrigin,
+} from '../hooks/useAppearance'
 import type { AuthResponse, HealthResponse } from '../types'
 import { formatUserError } from '../utils'
 import { SettingsPopover } from './SettingsPopover'
@@ -13,7 +18,7 @@ interface AuthViewProps {
   themeMode: ThemeMode
   resolvedTheme: ResolvedTheme
   accent: AccentId
-  onThemeModeChange: (mode: ThemeMode) => void
+  onThemeModeChange: (mode: ThemeMode, origin?: ThemeTransitionOrigin) => void
   onAccentChange: (accent: AccentId) => void
   onServerUrlChange: (url: string) => void
   onAuthenticated: (auth: AuthResponse, requestUrl: string) => void

@@ -763,7 +763,7 @@ button {
   position: absolute;
   bottom: calc(100% + 10px);
   z-index: 50;
-  width: 268px;
+  width: 264px;
   padding: 12px;
   border-radius: 14px;
   background: var(--bg-elevated);
@@ -1007,7 +1007,7 @@ button {
   min-height: 0;
   width: 100%;
   height: 100%;
-  transition: gap 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: gap 320ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .workspace.sidebar-collapsed .workspace-content {
@@ -1022,17 +1022,22 @@ button {
   display: flex;
   flex-direction: column;
   background: transparent;
-  overflow: visible;
-  transition: width 220ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 160ms ease;
+  overflow: hidden;
+  visibility: visible;
+  transition:
+    width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0ms linear 0ms;
   padding-top: env(safe-area-inset-top);
   padding-bottom: env(safe-area-inset-bottom);
 }
 
 .workspace.sidebar-collapsed .sidebar {
   width: 0;
-  opacity: 0;
-  overflow: hidden;
+  visibility: hidden;
   pointer-events: none;
+  transition:
+    width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0ms linear 320ms;
 }
 
 .sidebar-inner {
@@ -1041,6 +1046,20 @@ button {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform, opacity;
+}
+
+.workspace.sidebar-collapsed .sidebar-inner {
+  opacity: 0;
+  transform: translateX(-28px);
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease-out;
 }
 
 .sidebar-header {
@@ -1475,6 +1494,38 @@ button {
 
 .mobile-back-btn {
   display: none;
+}
+
+.expand-sidebar-btn {
+  opacity: 0;
+  transform: translateX(-10px) scale(0.88);
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    opacity 160ms ease,
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 120ms ease,
+    visibility 0ms linear 180ms;
+}
+
+.workspace.sidebar-collapsed .expand-sidebar-btn {
+  opacity: 1;
+  transform: translateX(0) scale(1);
+  pointer-events: auto;
+  visibility: visible;
+  transition:
+    opacity 220ms ease 90ms,
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1) 70ms,
+    border-color 120ms ease,
+    visibility 0ms linear 0ms;
+}
+
+.workspace.sidebar-collapsed .expand-sidebar-btn:hover:not(:disabled) {
+  transform: translateY(-0.5px);
+}
+
+.workspace.sidebar-collapsed .expand-sidebar-btn:active:not(:disabled) {
+  transform: scale(0.95);
 }
 
 .float-identity {
@@ -2924,7 +2975,7 @@ html.keyboard-open .composer-wrap {
 
   .sidebar {
     width: 100%;
-    opacity: 1 !important;
+    visibility: visible !important;
     pointer-events: auto !important;
     background: var(--bg-surface);
   }
@@ -2935,6 +2986,8 @@ html.keyboard-open .composer-wrap {
 
   .sidebar-inner {
     width: 100%;
+    opacity: 1 !important;
+    transform: none !important;
   }
 
   .workspace.mobile-chat-open .sidebar {
@@ -3033,6 +3086,33 @@ html.keyboard-open .composer-wrap {
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
   }
+}
+
+/* ---------- Radial Theme Ripple Transition ---------- */
+
+html.theme-ripple-active::view-transition-old(root),
+html.theme-ripple-active::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html.theme-ripple-active::view-transition-old(root) {
+  z-index: 1;
+}
+
+html.theme-ripple-active::view-transition-new(root) {
+  z-index: 9999;
+}
+
+html.theme-fade-fallback,
+html.theme-fade-fallback *,
+html.theme-fade-fallback *::before,
+html.theme-fade-fallback *::after {
+  transition:
+    background-color 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 260ms ease,
+    border-color 280ms ease,
+    box-shadow 320ms ease !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

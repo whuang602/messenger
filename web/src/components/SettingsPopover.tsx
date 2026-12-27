@@ -4,6 +4,7 @@ import {
   type AccentId,
   type ResolvedTheme,
   type ThemeMode,
+  type ThemeTransitionOrigin,
 } from '../hooks/useAppearance'
 import { validateBaseUrl } from '../api'
 
@@ -11,7 +12,7 @@ interface SettingsPopoverBaseProps {
   themeMode: ThemeMode
   resolvedTheme: ResolvedTheme
   accent: AccentId
-  onThemeModeChange: (mode: ThemeMode) => void
+  onThemeModeChange: (mode: ThemeMode, origin?: ThemeTransitionOrigin) => void
   onAccentChange: (accent: AccentId) => void
   align?: 'up-right' | 'up-left'
 }
@@ -150,7 +151,13 @@ export function SettingsPopover(props: SettingsPopoverProps) {
                   type="button"
                   aria-pressed={themeMode === choice.id}
                   className={themeMode === choice.id ? 'active' : ''}
-                  onClick={() => onThemeModeChange(choice.id)}
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect()
+                    onThemeModeChange(choice.id, {
+                      x: rect.left + rect.width / 2,
+                      y: rect.top + rect.height / 2,
+                    })
+                  }}
                 >
                   {choice.label}
                 </button>

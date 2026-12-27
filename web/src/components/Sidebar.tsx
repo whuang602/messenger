@@ -1,5 +1,10 @@
 import { useMemo, useRef, useState, type RefObject } from 'react'
-import type { AccentId, ResolvedTheme, ThemeMode } from '../hooks/useAppearance'
+import type {
+  AccentId,
+  ResolvedTheme,
+  ThemeMode,
+  ThemeTransitionOrigin,
+} from '../hooks/useAppearance'
 import type { Conversation, SocketStatus, UiMessage, User } from '../types'
 import {
   avatarTone,
@@ -34,7 +39,7 @@ interface SidebarProps {
   resolvedTheme: ResolvedTheme
   accent: AccentId
   searchInputRef?: RefObject<HTMLInputElement | null>
-  onThemeModeChange: (mode: ThemeMode) => void
+  onThemeModeChange: (mode: ThemeMode, origin?: ThemeTransitionOrigin) => void
   onAccentChange: (accent: AccentId) => void
   onToggleCollapse: () => void
   onSelectConversation: (convId: string) => void
