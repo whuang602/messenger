@@ -441,35 +441,35 @@ export function ChatPane({
   if (!conversation) {
     return (
       <main className="chat-stage" aria-label="Message panel">
-        {sidebarCollapsed && (
-          <div className="chat-floating-chrome empty-chrome">
-            <div className="float-corner float-corner-left">
-              <button
-                id="expand-sidebar-btn"
-                type="button"
-                className="float-glass-btn desktop-only-btn"
-                aria-label="Show sidebar"
-                title={`Show sidebar (${EXPAND_SHORTCUT})`}
-                onClick={onToggleSidebar}
+        <div className="chat-floating-chrome empty-chrome">
+          <div className="float-corner float-corner-left">
+            <button
+              id="expand-sidebar-btn"
+              type="button"
+              className="float-glass-btn desktop-only-btn expand-sidebar-btn"
+              aria-label="Show sidebar"
+              aria-hidden={!sidebarCollapsed || undefined}
+              tabIndex={sidebarCollapsed ? 0 : -1}
+              title={`Show sidebar (${EXPAND_SHORTCUT})`}
+              onClick={onToggleSidebar}
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.95"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
               >
-                <svg
-                  width="16"
-                  height="16"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.95"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <rect x="3" y="3" width="18" height="18" rx="3" />
-                  <line x1="9" y1="3" x2="9" y2="21" />
-                </svg>
-              </button>
-            </div>
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <line x1="9" y1="3" x2="9" y2="21" />
+              </svg>
+            </button>
           </div>
-        )}
+        </div>
         <div className="chat-empty-state">
           <div className="chat-empty-glyph" aria-hidden="true">
             <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
@@ -516,31 +516,31 @@ export function ChatPane({
             </svg>
           </button>
 
-          {sidebarCollapsed && (
-            <button
-              id="expand-sidebar-btn"
-              type="button"
-              className="float-glass-btn desktop-only-btn"
-              aria-label="Show sidebar"
-              title={`Show sidebar (${EXPAND_SHORTCUT})`}
-              onClick={onToggleSidebar}
+          <button
+            id="expand-sidebar-btn"
+            type="button"
+            className="float-glass-btn desktop-only-btn expand-sidebar-btn"
+            aria-label="Show sidebar"
+            aria-hidden={!sidebarCollapsed || undefined}
+            tabIndex={sidebarCollapsed ? 0 : -1}
+            title={`Show sidebar (${EXPAND_SHORTCUT})`}
+            onClick={onToggleSidebar}
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.95"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
             >
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.95"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <rect x="3" y="3" width="18" height="18" rx="3" />
-                <line x1="9" y1="3" x2="9" y2="21" />
-              </svg>
-            </button>
-          )}
+              <rect x="3" y="3" width="18" height="18" rx="3" />
+              <line x1="9" y1="3" x2="9" y2="21" />
+            </svg>
+          </button>
         </div>
 
         {isGroup ? (

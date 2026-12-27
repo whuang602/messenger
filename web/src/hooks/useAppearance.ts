@@ -1,9 +1,15 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { safeStorageGet, safeStorageSet } from '../utils.ts'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type ResolvedTheme = 'light' | 'dark'
 export type AccentId = 'blue' | 'indigo' | 'teal' | 'emerald' | 'amber' | 'rose' | 'graphite'
+
+export interface ThemeTransitionOrigin {
+  x: number
+  y: number
+}
 
 export interface AccentOption {
   id: AccentId
@@ -29,6 +35,17 @@ export const ACCENT_OPTIONS: readonly AccentOption[] = [
 
 const VALID_THEMES = new Set<ThemeMode>(['system', 'light', 'dark'])
 const VALID_ACCENTS = new Set<AccentId>(ACCENT_OPTIONS.map((a) => a.id))
+const RIPPLE_DURATION_MS = 600
+const RIPPLE_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)'
+
+interface ViewTransitionHandle {
+  ready: Promise<void>
+  finished: Promise<void>
+}
+
+type DocumentWithViewTransition = Document & {
+  startViewTransition?: (updateCallback: () => void) => ViewTransitionHandle
+}
 
 export function normalizeThemeMode(raw: string | null | undefined): ThemeMode {
   if (raw && VALID_THEMES.has(raw as ThemeMode)) {
@@ -49,11 +66,33 @@ export function resolveTheme(mode: ThemeMode, systemPrefersDark: boolean): Resol
   return systemPrefersDark ? 'dark' : 'light'
 }
 
+/** Computes the minimum radius from `origin` needed to cover all four viewport corners. */
+export function computeRippleRadius(
+  origin: ThemeTransitionOrigin,
+  viewportWidth: number,
+  viewportHeight: number,
+): number {
+  const safeW = Math.max(0, viewportWidth)
+  const safeH = Math.max(0, viewportHeight)
+  const clampedX = Math.min(Math.max(origin.x, 0), safeW)
+  const clampedY = Math.min(Math.max(origin.y, 0), safeH)
+  const dx = Math.max(clampedX, safeW - clampedX)
+  const dy = Math.max(clampedY, safeH - clampedY)
+  return Math.ceil(Math.hypot(dx, dy))
+}
+
 function getSystemPrefersDark(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return false
   }
   return window.matchMedia('(prefers-color-scheme: dark)').matches
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false
+  }
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
 export function readStoredThemeMode(): ThemeMode {
@@ -90,9 +129,9 @@ export interface AppearanceController {
   themeMode: ThemeMode
   resolvedTheme: ResolvedTheme
   accent: AccentId
-  setThemeMode: (mode: ThemeMode) => void
+  setThemeMode: (mode: ThemeMode, origin?: ThemeTransitionOrigin) => void
   setAccent: (accent: AccentId) => void
-  cycleThemeMode: () => void
+  cycleThemeMode: (origin?: ThemeTransitionOrigin) => void
 }
 
 export function useAppearance(): AppearanceController {
@@ -100,7 +139,23 @@ export function useAppearance(): AppearanceController {
   const [accent, setAccentState] = useState<AccentId>(readStoredAccentId)
   const [systemDark, setSystemDark] = useState<boolean>(getSystemPrefersDark)
 
+  const themeModeRef = useRef(themeMode)
+  const accentRef = useRef(accent)
+  const systemDarkRef = useRef(systemDark)
+  const transitionEpochRef = useRef(0)
+  const fallbackTimerRef = useRef<number | null>(null)
+
   const resolvedTheme = resolveTheme(themeMode, systemDark)
+
+  useEffect(() => {
+    themeModeRef.current = themeMode
+  }, [themeMode])
+  useEffect(() => {
+    accentRef.current = accent
+  }, [accent])
+  useEffect(() => {
+    systemDarkRef.current = systemDark
+  }, [systemDark])
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
@@ -114,31 +169,132 @@ export function useAppearance(): AppearanceController {
     applyAppearanceToDocument(resolvedTheme, accent)
   }, [resolvedTheme, accent])
 
-  const setThemeMode = useCallback((mode: ThemeMode) => {
-    const next = normalizeThemeMode(mode)
-    setThemeModeState(next)
-    if (typeof window !== 'undefined') {
-      safeStorageSet(window.localStorage, THEME_STORAGE_KEY, next)
+  useEffect(() => {
+    return () => {
+      if (fallbackTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(fallbackTimerRef.current)
+      }
     }
   }, [])
 
+  const applyThemeWithRipple = useCallback(
+    (nextMode: ThemeMode, origin?: ThemeTransitionOrigin) => {
+      const next = normalizeThemeMode(nextMode)
+      if (typeof window !== 'undefined') {
+        safeStorageSet(window.localStorage, THEME_STORAGE_KEY, next)
+      }
+
+      const prevResolved = resolveTheme(themeModeRef.current, systemDarkRef.current)
+      const nextResolved = resolveTheme(next, systemDarkRef.current)
+
+      // No visual theme change (e.g. System -> Dark when OS is already dark) or reduced motion.
+      if (
+        prevResolved === nextResolved ||
+        typeof document === 'undefined' ||
+        typeof window === 'undefined' ||
+        prefersReducedMotion()
+      ) {
+        themeModeRef.current = next
+        setThemeModeState(next)
+        return
+      }
+
+      const root = document.documentElement
+      const doc = document as DocumentWithViewTransition
+      const epoch = ++transitionEpochRef.current
+
+      if (typeof doc.startViewTransition === 'function') {
+        const pt: ThemeTransitionOrigin = origin ?? {
+          x: window.innerWidth / 2,
+          y: window.innerHeight / 2,
+        }
+        const endRadius = computeRippleRadius(pt, window.innerWidth, window.innerHeight)
+
+        root.classList.add('theme-ripple-active')
+
+        const transition = doc.startViewTransition(() => {
+          themeModeRef.current = next
+          applyAppearanceToDocument(nextResolved, accentRef.current)
+          flushSync(() => {
+            setThemeModeState(next)
+          })
+        })
+
+        void transition.ready
+          .then(() => {
+            if (epoch !== transitionEpochRef.current) return
+            root.animate(
+              {
+                clipPath: [
+                  `circle(0px at ${pt.x}px ${pt.y}px)`,
+                  `circle(${endRadius}px at ${pt.x}px ${pt.y}px)`,
+                ],
+              },
+              {
+                duration: RIPPLE_DURATION_MS,
+                easing: RIPPLE_EASING,
+                pseudoElement: '::view-transition-new(root)',
+              },
+            )
+          })
+          .catch(() => {
+            // Gracefully ignore aborted view transitions when toggled rapidly.
+          })
+
+        void transition.finished
+          .catch(() => {
+            // Ignore aborted transition rejections.
+          })
+          .finally(() => {
+            if (epoch === transitionEpochRef.current) {
+              root.classList.remove('theme-ripple-active')
+            }
+          })
+        return
+      }
+
+      // Smooth fallback for browsers without View Transitions API.
+      if (fallbackTimerRef.current !== null) {
+        window.clearTimeout(fallbackTimerRef.current)
+      }
+      root.classList.add('theme-fade-fallback')
+      themeModeRef.current = next
+      applyAppearanceToDocument(nextResolved, accentRef.current)
+      setThemeModeState(next)
+      fallbackTimerRef.current = window.setTimeout(() => {
+        fallbackTimerRef.current = null
+        if (epoch === transitionEpochRef.current) {
+          root.classList.remove('theme-fade-fallback')
+        }
+      }, 360)
+    },
+    [],
+  )
+
+  const setThemeMode = useCallback(
+    (mode: ThemeMode, origin?: ThemeTransitionOrigin) => {
+      applyThemeWithRipple(mode, origin)
+    },
+    [applyThemeWithRipple],
+  )
+
   const setAccent = useCallback((nextAccent: AccentId) => {
     const next = normalizeAccentId(nextAccent)
+    accentRef.current = next
     setAccentState(next)
     if (typeof window !== 'undefined') {
       safeStorageSet(window.localStorage, ACCENT_STORAGE_KEY, next)
     }
   }, [])
 
-  const cycleThemeMode = useCallback(() => {
-    setThemeModeState((prev) => {
+  const cycleThemeMode = useCallback(
+    (origin?: ThemeTransitionOrigin) => {
+      const prev = themeModeRef.current
       const next: ThemeMode = prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'
-      if (typeof window !== 'undefined') {
-        safeStorageSet(window.localStorage, THEME_STORAGE_KEY, next)
-      }
-      return next
-    })
-  }, [])
+      applyThemeWithRipple(next, origin)
+    },
+    [applyThemeWithRipple],
+  )
 
   return {
     themeMode,
