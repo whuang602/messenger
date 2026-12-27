@@ -6,6 +6,7 @@ import {
   MAX_GROUP_NAME_CHARS,
   MAX_GROUP_SELECTABLE_PEERS,
   avatarTone,
+  formatUserError,
   initialsFor,
   validateGroupName,
 } from '../utils'
@@ -17,7 +18,11 @@ interface GroupModalProps {
   me: User
   users: User[]
   onRefreshDirectory: () => Promise<void>
-  onCreateGroup: (name: string, memberIds: string[]) => Promise<void>
+  onCreateGroup: (
+    name: string,
+    memberIds: string[],
+    shareHistoryWithNewMembers: boolean,
+  ) => Promise<void>
   onClose: () => void
 }
 
@@ -31,6 +36,7 @@ export function GroupModal({
   const [name, setName] = useState('')
   const [search, setSearch] = useState('')
   const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [shareHistoryWithNewMembers, setShareHistoryWithNewMembers] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -162,11 +168,9 @@ export function GroupModal({
     setSubmitting(true)
     setError(null)
     try {
-      await onCreateGroup(nameCheck.trimmed, selectedIds)
+      await onCreateGroup(nameCheck.trimmed, selectedIds, shareHistoryWithNewMembers)
     } catch (err) {
-      setError(
-        err instanceof Error && err.message ? err.message : 'Could not create group chat.',
-      )
+      setError(formatUserError(err, 'Could not create group chat.'))
       setSubmitting(false)
     }
   }
@@ -358,6 +362,29 @@ export function GroupModal({
                   })
                 )}
               </div>
+            </div>
+
+            <div className="field">
+              <label className="checkbox-card" htmlFor="group-share-history-checkbox">
+                <input
+                  id="group-share-history-checkbox"
+                  className="checkbox-input"
+                  type="checkbox"
+                  checked={shareHistoryWithNewMembers}
+                  disabled={submitting}
+                  aria-describedby="group-share-history-hint"
+                  onChange={(e) => {
+                    setShareHistoryWithNewMembers(e.target.checked)
+                    if (error) setError(null)
+                  }}
+                />
+                <span className="checkbox-copy">
+                  <span className="checkbox-title">Share prior history with new members</span>
+                  <span id="group-share-history-hint" className="field-hint">
+                    Off: newly added members only see messages sent after they join.
+                  </span>
+                </span>
+              </label>
             </div>
           </div>
 

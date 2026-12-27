@@ -268,6 +268,7 @@ impl MirroredStore {
         let conversations = PostgresStore::list_all_conversations_in_tx(&mut tx).await?;
         let attachment_ids = PostgresStore::list_all_attachment_ids_in_tx(&mut tx).await?;
         let read_cursors = PostgresStore::list_all_read_cursors_in_tx(&mut tx).await?;
+        let member_visibilities = PostgresStore::list_all_member_visibilities_in_tx(&mut tx).await?;
         let first_msg_batch =
             PostgresStore::list_messages_batch_in_tx(&mut tx, None, MESSAGE_BATCH_SIZE).await?;
 
@@ -277,6 +278,7 @@ impl MirroredStore {
             && attachment_ids.is_empty()
             && first_msg_batch.is_empty()
             && read_cursors.is_empty()
+            && member_visibilities.is_empty()
         {
             tx.commit().await?;
             return Ok(BackfillSummary {
@@ -301,6 +303,11 @@ impl MirroredStore {
         }
         for conv in &conversations {
             self.custom_db.put_conversation(conv.clone()).await?;
+        }
+        // Apply per-member visibility cutoffs before messages so per-member unread
+        // sequence indexes never accumulate pre-join messages.
+        for vis in &member_visibilities {
+            self.custom_db.put_member_visibility(vis.clone()).await?;
         }
 
         let mut attachments_count = 0usize;
@@ -602,11 +609,19 @@ impl MirroredStore {
             let t0 = Instant::now();
             let updated = this
                 .postgres
-                .add_conversation_member(conversation_id, actor_id, target_user_id)
+                .add_conversation_member_with_visibility(conversation_id, actor_id, target_user_id)
                 .await?;
             let pg_elapsed = t0.elapsed();
             let pending = match updated.as_ref() {
-                Some(canonical) => {
+                Some((canonical, Some(visible_from_seq))) => {
+                    this.enqueue_mirror_write(MirrorWrite::AddConversationMember {
+                        conversation: canonical.clone(),
+                        added_user_id: target_user_id,
+                        visible_from_seq: *visible_from_seq,
+                    })
+                    .await
+                }
+                Some((canonical, None)) => {
                     this.enqueue_mirror_write(MirrorWrite::PutConversation(canonical.clone()))
                         .await
                 }
@@ -622,7 +637,7 @@ impl MirroredStore {
                 )
                 .await;
             }
-            Ok(updated)
+            Ok(updated.map(|(conv, _)| conv))
         })
         .await
     }
@@ -667,20 +682,26 @@ impl MirroredStore {
         .await
     }
 
-    pub async fn rename_conversation(
+    pub async fn update_conversation(
         &self,
         conversation_id: Uuid,
         actor_id: Uuid,
-        new_name: &str,
+        new_name: Option<&str>,
+        share_history_with_new_members: Option<bool>,
     ) -> StorageResult<Option<Conversation>> {
         let this = self.clone();
-        let new_name = new_name.to_string();
+        let new_name = new_name.map(str::to_string);
         detached(async move {
             let conv_guard = this.lock_conversation(conversation_id).await;
             let t0 = Instant::now();
             let updated = this
                 .postgres
-                .rename_conversation(conversation_id, actor_id, &new_name)
+                .update_conversation(
+                    conversation_id,
+                    actor_id,
+                    new_name.as_deref(),
+                    share_history_with_new_members,
+                )
                 .await?;
             let pg_elapsed = t0.elapsed();
             let pending = match updated.as_ref() {
@@ -693,7 +714,7 @@ impl MirroredStore {
             drop(conv_guard);
             if let Some(pending) = pending {
                 this.finish_mirror_write(
-                    "rename_conversation",
+                    "update_conversation",
                     conversation_id.to_string(),
                     pg_elapsed,
                     pending,
@@ -703,6 +724,16 @@ impl MirroredStore {
             Ok(updated)
         })
         .await
+    }
+
+    pub async fn rename_conversation(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        new_name: &str,
+    ) -> StorageResult<Option<Conversation>> {
+        self.update_conversation(conversation_id, actor_id, Some(new_name), None)
+            .await
     }
 
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
@@ -912,6 +943,104 @@ impl MirroredStore {
         self.decrypt_messages(pg_val)
     }
 
+    /// Lists messages in `conversation_id` visible to `viewer_id` with
+    /// `seq > MAX(after_seq, member.visible_from_seq)`, ordered ascending by `seq`.
+    pub async fn list_messages_for_user(
+        &self,
+        conversation_id: Uuid,
+        viewer_id: Uuid,
+        after_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let t0 = Instant::now();
+        let pg_val = self
+            .postgres
+            .list_messages_for_user(conversation_id, viewer_id, after_seq, limit)
+            .await?;
+        let pg_elapsed = t0.elapsed();
+        self.shadow_read(
+            "list_messages",
+            || format!("{conversation_id}:viewer={viewer_id}:after={after_seq}:limit={limit}"),
+            pg_elapsed,
+            &pg_val,
+            move |e| ops::list_messages_for_user(e, conversation_id, viewer_id, after_seq, limit),
+        )
+        .await;
+        self.decrypt_messages(pg_val)
+    }
+
+    /// Returns up to `limit` of the newest messages visible to `viewer_id` with
+    /// `member.visible_from_seq < seq < before_seq`, ordered ascending by `seq`.
+    pub async fn list_messages_before_for_user(
+        &self,
+        conversation_id: Uuid,
+        viewer_id: Uuid,
+        before_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let t0 = Instant::now();
+        let pg_val = self
+            .postgres
+            .list_messages_before_for_user(conversation_id, viewer_id, before_seq, limit)
+            .await?;
+        let pg_elapsed = t0.elapsed();
+        self.shadow_read(
+            "list_messages_before",
+            || format!("{conversation_id}:viewer={viewer_id}:before={before_seq}:limit={limit}"),
+            pg_elapsed,
+            &pg_val,
+            move |e| {
+                ops::list_messages_before_for_user(e, conversation_id, viewer_id, before_seq, limit)
+            },
+        )
+        .await;
+        self.decrypt_messages(pg_val)
+    }
+
+    pub async fn get_member_visible_from_seq(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> StorageResult<Option<i64>> {
+        let t0 = Instant::now();
+        let pg_val = self
+            .postgres
+            .get_member_visible_from_seq(conversation_id, user_id)
+            .await?;
+        let pg_elapsed = t0.elapsed();
+        self.shadow_read(
+            "get_member_visible_from_seq",
+            || format!("{conversation_id}:{user_id}"),
+            pg_elapsed,
+            &pg_val,
+            move |e| ops::get_member_visible_from_seq(e, conversation_id, user_id),
+        )
+        .await;
+        Ok(pg_val)
+    }
+
+    pub async fn get_attachment_max_message_seq(
+        &self,
+        conversation_id: Uuid,
+        attachment_id: Uuid,
+    ) -> StorageResult<Option<i64>> {
+        let t0 = Instant::now();
+        let pg_val = self
+            .postgres
+            .get_attachment_max_message_seq(conversation_id, attachment_id)
+            .await?;
+        let pg_elapsed = t0.elapsed();
+        self.shadow_read(
+            "get_attachment_max_message_seq",
+            || format!("{conversation_id}:{attachment_id}"),
+            pg_elapsed,
+            &pg_val,
+            move |e| ops::get_attachment_max_message_seq(e, conversation_id, attachment_id),
+        )
+        .await;
+        Ok(pg_val)
+    }
+
     pub async fn list_undelivered_messages(&self, recipient_id: Uuid) -> StorageResult<Vec<Message>> {
         let t0 = Instant::now();
         let pg_val = self.postgres.list_undelivered_messages(recipient_id).await?;
@@ -972,7 +1101,15 @@ impl MirroredStore {
 
     // ---- Attachments ----
 
-    pub async fn create_attachment(&self, mut att: Attachment) -> StorageResult<AttachmentMeta> {
+    pub async fn create_attachment(&self, att: Attachment) -> StorageResult<AttachmentMeta> {
+        self.create_attachment_with_quota(att, 0).await
+    }
+
+    pub async fn create_attachment_with_quota(
+        &self,
+        mut att: Attachment,
+        max_total_bytes: u64,
+    ) -> StorageResult<AttachmentMeta> {
         let this = self.clone();
         if let Some(ref cipher) = this.cipher {
             att.data = cipher
@@ -981,7 +1118,10 @@ impl MirroredStore {
         }
         detached(async move {
             let t0 = Instant::now();
-            let meta = this.postgres.create_attachment(&att).await?;
+            let meta = this
+                .postgres
+                .create_attachment_with_quota(&att, max_total_bytes)
+                .await?;
             let pg_elapsed = t0.elapsed();
 
             this.mirror_write(
@@ -1212,6 +1352,23 @@ impl MirroredStore {
             custom_cursors
                 .iter()
                 .map(|c| (format!("{}:{}", c.conversation_id, c.user_id), c))
+                .collect(),
+            |id| id.to_string(),
+            &mut discrepancies,
+        );
+
+        // 5b. Member history visibility cutoffs (`visible_from_seq`)
+        let pg_visibilities = self.postgres.list_all_member_visibilities().await?;
+        let custom_visibilities = self.custom_db.list_all_member_visibilities().await?;
+        compare_maps(
+            "member_visibility",
+            pg_visibilities
+                .iter()
+                .map(|v| (format!("{}:{}", v.conversation_id, v.user_id), v))
+                .collect(),
+            custom_visibilities
+                .iter()
+                .map(|v| (format!("{}:{}", v.conversation_id, v.user_id), v))
                 .collect(),
             |id| id.to_string(),
             &mut discrepancies,
@@ -1809,6 +1966,7 @@ mod tests {
                 direct_key: Some(format!("{alice}:{bob}")),
                 name: None,
                 creator_id: None,
+                share_history_with_new_members: false,
                 members: vec![alice, bob],
                 last_seq: 1,
                 created_at: utc_now_micros(),

@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use crate::models::{
     Attachment, AttachmentMeta, Conversation, ConversationKind, ConversationSummary,
-    MAX_GROUP_MEMBERS, Message, ReadCursor, Session, User, UserCredentials, utc_now_micros,
+    MAX_GROUP_MEMBERS, MemberVisibility, Message, ReadCursor, Session, User, UserCredentials,
+    utc_now_micros,
 };
 use crate::storage::{
     DeliveryUpdate, NewMessage, ReadCursorUpdate, StorageError, StorageResult,
@@ -14,6 +15,9 @@ use crate::storage::{
 
 /// Name of the UNIQUE constraint PostgreSQL generates for `users.username`.
 const USERS_USERNAME_KEY: &str = "users_username_key";
+/// Fixed PostgreSQL transaction-scoped advisory lock key serializing global
+/// attachment quota checks and inserts (`"msg_att_"`).
+const ATTACHMENT_QUOTA_ADVISORY_LOCK_KEY: i64 = 0x6D73_675F_6174_745F;
 
 #[derive(Debug, Clone)]
 pub struct PostgresStore {
@@ -259,7 +263,7 @@ impl PostgresStore {
         .await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
              FROM conversations
              WHERE direct_key = $1",
         )
@@ -272,8 +276,8 @@ impl PostgresStore {
         if inserted.rows_affected() == 1 {
             for &member_id in &proposed.members {
                 sqlx::query(
-                    "INSERT INTO conversation_members (conversation_id, user_id, joined_at)
-                     VALUES ($1, $2, $3)
+                    "INSERT INTO conversation_members (conversation_id, user_id, joined_at, visible_from_seq)
+                     VALUES ($1, $2, $3, 0)
                      ON CONFLICT (conversation_id, user_id) DO NOTHING",
                 )
                 .bind(conv_id)
@@ -305,6 +309,7 @@ impl PostgresStore {
             direct_key: row.get("direct_key"),
             name: row.get("name"),
             creator_id: row.get("creator_id"),
+            share_history_with_new_members: row.get("share_history_with_new_members"),
             members: member_rows.into_iter().map(|r| r.get("user_id")).collect(),
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
@@ -345,12 +350,13 @@ impl PostgresStore {
         let mut tx = self.pool.begin().await?;
 
         sqlx::query(
-            "INSERT INTO conversations (id, kind, direct_key, name, creator_id, last_seq, created_at)
-             VALUES ($1, 'group', NULL, $2, $3, $4, $5)",
+            "INSERT INTO conversations (id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at)
+             VALUES ($1, 'group', NULL, $2, $3, $4, $5, $6)",
         )
         .bind(conv.id)
         .bind(name)
         .bind(creator_id)
+        .bind(conv.share_history_with_new_members)
         .bind(conv.last_seq)
         .bind(conv.created_at)
         .execute(&mut *tx)
@@ -363,8 +369,8 @@ impl PostgresStore {
                 "member"
             };
             sqlx::query(
-                "INSERT INTO conversation_members (conversation_id, user_id, joined_at, role)
-                 VALUES ($1, $2, $3, $4)
+                "INSERT INTO conversation_members (conversation_id, user_id, joined_at, role, last_read_seq, visible_from_seq)
+                 VALUES ($1, $2, $3, $4, 0, 0)
                  ON CONFLICT (conversation_id, user_id) DO NOTHING",
             )
             .bind(conv.id)
@@ -383,6 +389,7 @@ impl PostgresStore {
             direct_key: None,
             name: Some(name.to_string()),
             creator_id: Some(creator_id),
+            share_history_with_new_members: conv.share_history_with_new_members,
             members,
             last_seq: conv.last_seq,
             created_at: conv.created_at,
@@ -397,10 +404,24 @@ impl PostgresStore {
         actor_id: Uuid,
         target_user_id: Uuid,
     ) -> StorageResult<Option<Conversation>> {
+        Ok(self
+            .add_conversation_member_with_visibility(conversation_id, actor_id, target_user_id)
+            .await?
+            .map(|(conv, _)| conv))
+    }
+
+    /// Same as [`Self::add_conversation_member`], also returning `Some(visible_from_seq)`
+    /// when `target_user_id` was newly inserted (or `None` if already a member).
+    pub async fn add_conversation_member_with_visibility(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        target_user_id: Uuid,
+    ) -> StorageResult<Option<(Conversation, Option<i64>)>> {
         let mut tx = self.pool.begin().await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
              FROM conversations
              WHERE id = $1
              FOR UPDATE",
@@ -451,6 +472,10 @@ impl PostgresStore {
             ));
         }
 
+        let share_history: bool = row.get("share_history_with_new_members");
+        let last_seq: i64 = row.get("last_seq");
+        let mut added_visible_from_seq = None;
+
         if !members.contains(&target_user_id) {
             if members.len() >= MAX_GROUP_MEMBERS {
                 tx.rollback().await?;
@@ -458,32 +483,40 @@ impl PostgresStore {
                     "group conversation cannot exceed {MAX_GROUP_MEMBERS} members"
                 )));
             }
+            let visible_from_seq = if share_history { 0 } else { last_seq };
             sqlx::query(
-                "INSERT INTO conversation_members (conversation_id, user_id, joined_at, role)
-                 VALUES ($1, $2, $3, 'member')
+                "INSERT INTO conversation_members (conversation_id, user_id, joined_at, role, last_read_seq, visible_from_seq)
+                 VALUES ($1, $2, $3, 'member', $4, $5)
                  ON CONFLICT (conversation_id, user_id) DO NOTHING",
             )
             .bind(conversation_id)
             .bind(target_user_id)
             .bind(utc_now_micros())
+            .bind(visible_from_seq)
+            .bind(visible_from_seq)
             .execute(&mut *tx)
             .await?;
             members.push(target_user_id);
             members.sort();
+            added_visible_from_seq = Some(visible_from_seq);
         }
 
         tx.commit().await?;
 
-        Ok(Some(Conversation {
-            id: row.get("id"),
-            kind,
-            direct_key: row.get("direct_key"),
-            name: row.get("name"),
-            creator_id,
-            members,
-            last_seq: row.get("last_seq"),
-            created_at: row.get("created_at"),
-        }))
+        Ok(Some((
+            Conversation {
+                id: row.get("id"),
+                kind,
+                direct_key: row.get("direct_key"),
+                name: row.get("name"),
+                creator_id,
+                share_history_with_new_members: share_history,
+                members,
+                last_seq,
+                created_at: row.get("created_at"),
+            },
+            added_visible_from_seq,
+        )))
     }
 
     /// Removes a member from a group conversation under a row lock, verifying that
@@ -500,7 +533,7 @@ impl PostgresStore {
         let mut tx = self.pool.begin().await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
              FROM conversations
              WHERE id = $1
              FOR UPDATE",
@@ -624,24 +657,32 @@ impl PostgresStore {
             direct_key: row.get("direct_key"),
             name: row.get("name"),
             creator_id,
+            share_history_with_new_members: row.get("share_history_with_new_members"),
             members,
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
         }))
     }
 
-    /// Renames a group conversation under a row lock, verifying that `actor_id` is
-    /// currently a member and the group owner.
-    pub async fn rename_conversation(
+    /// Updates a group conversation's `name` and/or `share_history_with_new_members`
+    /// under a row lock, verifying that `actor_id` is currently a member and the group owner.
+    pub async fn update_conversation(
         &self,
         conversation_id: Uuid,
         actor_id: Uuid,
-        new_name: &str,
+        new_name: Option<&str>,
+        share_history_with_new_members: Option<bool>,
     ) -> StorageResult<Option<Conversation>> {
+        if new_name.is_none() && share_history_with_new_members.is_none() {
+            return Err(StorageError::InvalidInput(
+                "at least one field must be provided to update a conversation".into(),
+            ));
+        }
+
         let mut tx = self.pool.begin().await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
              FROM conversations
              WHERE id = $1
              FOR UPDATE",
@@ -680,7 +721,7 @@ impl PostgresStore {
         if kind != ConversationKind::Group {
             tx.rollback().await?;
             return Err(StorageError::InvalidInput(
-                "cannot rename a direct conversation".into(),
+                "cannot update a direct conversation".into(),
             ));
         }
 
@@ -688,15 +729,25 @@ impl PostgresStore {
         if creator_id != Some(actor_id) {
             tx.rollback().await?;
             return Err(StorageError::Forbidden(
-                "only the group owner can rename this conversation".into(),
+                "only the group owner can update this conversation".into(),
             ));
         }
 
-        sqlx::query("UPDATE conversations SET name = $2 WHERE id = $1")
-            .bind(conversation_id)
-            .bind(new_name)
-            .execute(&mut *tx)
-            .await?;
+        let existing_name: Option<String> = row.get("name");
+        let existing_share: bool = row.get("share_history_with_new_members");
+        let updated_name = new_name.map(str::to_string).or(existing_name);
+        let updated_share = share_history_with_new_members.unwrap_or(existing_share);
+
+        sqlx::query(
+            "UPDATE conversations
+             SET name = $2, share_history_with_new_members = $3
+             WHERE id = $1",
+        )
+        .bind(conversation_id)
+        .bind(&updated_name)
+        .bind(updated_share)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
 
@@ -704,17 +755,30 @@ impl PostgresStore {
             id: row.get("id"),
             kind,
             direct_key: row.get("direct_key"),
-            name: Some(new_name.to_string()),
+            name: updated_name,
             creator_id,
+            share_history_with_new_members: updated_share,
             members,
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
         }))
     }
 
+    /// Renames a group conversation under a row lock, verifying that `actor_id` is
+    /// currently a member and the group owner.
+    pub async fn rename_conversation(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        new_name: &str,
+    ) -> StorageResult<Option<Conversation>> {
+        self.update_conversation(conversation_id, actor_id, Some(new_name), None)
+            .await
+    }
+
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
              FROM conversations
              WHERE id = $1",
         )
@@ -737,6 +801,7 @@ impl PostgresStore {
             direct_key: row.get("direct_key"),
             name: row.get("name"),
             creator_id: row.get("creator_id"),
+            share_history_with_new_members: row.get("share_history_with_new_members"),
             members,
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
@@ -745,7 +810,7 @@ impl PostgresStore {
 
     pub async fn list_user_conversations(&self, user_id: Uuid) -> StorageResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id, c.last_seq, c.created_at
+            "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id, c.share_history_with_new_members, c.last_seq, c.created_at
              FROM conversations c
              INNER JOIN conversation_members cm ON cm.conversation_id = c.id
              WHERE cm.user_id = $1
@@ -760,7 +825,7 @@ impl PostgresStore {
 
     pub async fn list_all_conversations(&self) -> StorageResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
              FROM conversations
              ORDER BY created_at ASC, id ASC",
         )
@@ -959,6 +1024,84 @@ impl PostgresStore {
         Ok(rows.into_iter().map(row_to_message).collect())
     }
 
+    /// Lists messages in `conversation_id` with `seq > MAX(after_seq, member.visible_from_seq)`
+    /// for `viewer_id`, ordered ascending by `seq`.
+    pub async fn list_messages_for_user(
+        &self,
+        conversation_id: Uuid,
+        viewer_id: Uuid,
+        after_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let rows = sqlx::query(
+            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                    m.content_type, m.body, m.created_at, m.delivered_at,
+                    a.id AS att_id, a.conversation_id AS att_conversation_id,
+                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                    a.filename AS att_filename, a.byte_size AS att_byte_size,
+                    a.sha256 AS att_sha256, a.created_at AS att_created_at
+             FROM conversation_members cm
+             INNER JOIN messages m
+                 ON m.conversation_id = cm.conversation_id
+                AND m.seq > GREATEST($3, cm.visible_from_seq)
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             WHERE cm.conversation_id = $1
+               AND cm.user_id = $2
+             ORDER BY m.seq ASC
+             LIMIT $4",
+        )
+        .bind(conversation_id)
+        .bind(viewer_id)
+        .bind(after_seq)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(row_to_message).collect())
+    }
+
+    /// Returns up to `limit` of the newest messages with `member.visible_from_seq < seq < before_seq`
+    /// for `viewer_id`, ordered ascending by `seq`.
+    pub async fn list_messages_before_for_user(
+        &self,
+        conversation_id: Uuid,
+        viewer_id: Uuid,
+        before_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let rows = sqlx::query(
+            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
+                    m.content_type, m.body, m.created_at, m.delivered_at,
+                    a.id AS att_id, a.conversation_id AS att_conversation_id,
+                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
+                    a.filename AS att_filename, a.byte_size AS att_byte_size,
+                    a.sha256 AS att_sha256, a.created_at AS att_created_at
+             FROM (
+                SELECT msg.id, msg.conversation_id, msg.seq, msg.sender_id, msg.recipient_id,
+                       msg.content_type, msg.body, msg.attachment_id, msg.created_at, msg.delivered_at
+                FROM conversation_members cm
+                INNER JOIN messages msg
+                    ON msg.conversation_id = cm.conversation_id
+                   AND msg.seq > cm.visible_from_seq
+                   AND msg.seq < $3
+                WHERE cm.conversation_id = $1
+                  AND cm.user_id = $2
+                ORDER BY msg.seq DESC
+                LIMIT $4
+             ) m
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             ORDER BY m.seq ASC",
+        )
+        .bind(conversation_id)
+        .bind(viewer_id)
+        .bind(before_seq)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(row_to_message).collect())
+    }
+
     pub async fn list_all_messages(&self) -> StorageResult<Vec<Message>> {
         let rows = sqlx::query(
             "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
@@ -1060,7 +1203,8 @@ impl PostgresStore {
             .await?;
 
         let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id, c.last_seq, c.created_at, cm.last_read_seq
+            "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id, c.share_history_with_new_members,
+                    c.last_seq, c.created_at, cm.last_read_seq, cm.visible_from_seq
              FROM conversations c
              INNER JOIN conversation_members cm ON cm.conversation_id = c.id
              WHERE cm.user_id = $1
@@ -1112,6 +1256,7 @@ impl PostgresStore {
                 direct_key: row.get("direct_key"),
                 name: row.get("name"),
                 creator_id: row.get("creator_id"),
+                share_history_with_new_members: row.get("share_history_with_new_members"),
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),
@@ -1123,7 +1268,7 @@ impl PostgresStore {
              FROM conversation_members cm
              INNER JOIN messages m
                  ON m.conversation_id = cm.conversation_id
-                AND m.seq > cm.last_read_seq
+                AND m.seq > GREATEST(cm.last_read_seq, cm.visible_from_seq)
                 AND m.sender_id <> $2
              WHERE cm.conversation_id = ANY($1)
                AND cm.user_id = $2
@@ -1139,7 +1284,8 @@ impl PostgresStore {
             unread_by_conv.insert(row.get("conversation_id"), row.get("unread_count"));
         }
 
-        // Index-backed LATERAL lookup fetches at most 1 row per conversation.
+        // Index-backed LATERAL lookup fetches at most 1 row per conversation, strictly
+        // respecting each member's pre-join visibility cutoff (`seq > visible_from_seq`).
         let last_msg_rows = sqlx::query(
             "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
                     m.content_type, m.body, m.created_at, m.delivered_at,
@@ -1147,18 +1293,22 @@ impl PostgresStore {
                     a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
                     a.filename AS att_filename, a.byte_size AS att_byte_size,
                     a.sha256 AS att_sha256, a.created_at AS att_created_at
-             FROM unnest($1::uuid[]) AS cid(id)
+             FROM conversation_members cm
              JOIN LATERAL (
                  SELECT id, conversation_id, seq, sender_id, recipient_id,
                         content_type, body, attachment_id, created_at, delivered_at
                  FROM messages
-                 WHERE conversation_id = cid.id
+                 WHERE conversation_id = cm.conversation_id
+                   AND seq > cm.visible_from_seq
                  ORDER BY seq DESC
                  LIMIT 1
              ) m ON TRUE
-             LEFT JOIN attachments a ON a.id = m.attachment_id",
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             WHERE cm.conversation_id = ANY($1)
+               AND cm.user_id = $2",
         )
         .bind(&ids)
+        .bind(user_id)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -1325,6 +1475,85 @@ impl PostgresStore {
             .collect())
     }
 
+    pub async fn get_member_visible_from_seq(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> StorageResult<Option<i64>> {
+        let row = sqlx::query(
+            "SELECT visible_from_seq
+             FROM conversation_members
+             WHERE conversation_id = $1 AND user_id = $2",
+        )
+        .bind(conversation_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| r.get("visible_from_seq")))
+    }
+
+    pub async fn list_all_member_visibilities(&self) -> StorageResult<Vec<MemberVisibility>> {
+        let rows = sqlx::query(
+            "SELECT conversation_id, user_id, visible_from_seq
+             FROM conversation_members
+             ORDER BY conversation_id ASC, user_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| MemberVisibility {
+                conversation_id: r.get("conversation_id"),
+                user_id: r.get("user_id"),
+                visible_from_seq: r.get("visible_from_seq"),
+            })
+            .collect())
+    }
+
+    pub async fn list_all_member_visibilities_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> StorageResult<Vec<MemberVisibility>> {
+        let rows = sqlx::query(
+            "SELECT conversation_id, user_id, visible_from_seq
+             FROM conversation_members
+             WHERE visible_from_seq > 0
+             ORDER BY conversation_id ASC, user_id ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| MemberVisibility {
+                conversation_id: r.get("conversation_id"),
+                user_id: r.get("user_id"),
+                visible_from_seq: r.get("visible_from_seq"),
+            })
+            .collect())
+    }
+
+    /// Returns the highest message sequence number in `conversation_id` that references
+    /// `attachment_id`, or `None` if no message in the conversation references it yet.
+    pub async fn get_attachment_max_message_seq(
+        &self,
+        conversation_id: Uuid,
+        attachment_id: Uuid,
+    ) -> StorageResult<Option<i64>> {
+        let row = sqlx::query(
+            "SELECT MAX(seq) AS max_seq
+             FROM messages
+             WHERE conversation_id = $1 AND attachment_id = $2",
+        )
+        .bind(conversation_id)
+        .bind(attachment_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(row.get("max_seq"))
+    }
+
     /// Converts conversation rows into `Conversation`s, loading all members with a
     /// single batched `ANY($1)` query instead of one query per conversation (N+1).
     async fn rows_to_conversations(
@@ -1367,6 +1596,7 @@ impl PostgresStore {
                 direct_key: row.get("direct_key"),
                 name: row.get("name"),
                 creator_id: row.get("creator_id"),
+                share_history_with_new_members: row.get("share_history_with_new_members"),
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),
@@ -1452,7 +1682,7 @@ impl PostgresStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> StorageResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
              FROM conversations
              ORDER BY created_at ASC, id ASC",
         )
@@ -1495,6 +1725,7 @@ impl PostgresStore {
                 direct_key: row.get("direct_key"),
                 name: row.get("name"),
                 creator_id: row.get("creator_id"),
+                share_history_with_new_members: row.get("share_history_with_new_members"),
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),
@@ -1504,6 +1735,61 @@ impl PostgresStore {
     }
 
     pub async fn create_attachment(&self, att: &Attachment) -> StorageResult<AttachmentMeta> {
+        self.create_attachment_with_quota(att, 0).await
+    }
+
+    /// Inserts an attachment into PostgreSQL, optionally enforcing a global total
+    /// `byte_size` quota (`max_total_bytes > 0`) serialized with a transaction-scoped
+    /// advisory lock so concurrent uploads cannot race past the configured cap.
+    pub async fn create_attachment_with_quota(
+        &self,
+        att: &Attachment,
+        max_total_bytes: u64,
+    ) -> StorageResult<AttachmentMeta> {
+        if max_total_bytes > 0 {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(ATTACHMENT_QUOTA_ADVISORY_LOCK_KEY)
+                .execute(&mut *tx)
+                .await?;
+
+            let row = sqlx::query(
+                "SELECT COALESCE(SUM(byte_size), 0)::BIGINT AS total_bytes FROM attachments",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let current_bytes: i64 = row.get("total_bytes");
+            let current_u128 = u128::try_from(current_bytes.max(0)).unwrap_or(0);
+            let incoming_u128 = u128::try_from(att.meta.byte_size.max(0)).unwrap_or(u128::MAX);
+            let limit_u128 = u128::from(max_total_bytes);
+            if current_u128.saturating_add(incoming_u128) > limit_u128 {
+                tx.rollback().await?;
+                return Err(StorageError::InsufficientStorage(format!(
+                    "server attachment storage quota exceeded ({max_total_bytes} bytes limit)"
+                )));
+            }
+
+            sqlx::query(
+                "INSERT INTO attachments (
+                    id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, data, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            )
+            .bind(att.meta.id)
+            .bind(att.meta.conversation_id)
+            .bind(att.meta.uploader_id)
+            .bind(&att.meta.content_type)
+            .bind(&att.meta.filename)
+            .bind(att.meta.byte_size)
+            .bind(&att.meta.sha256)
+            .bind(&att.data)
+            .bind(att.meta.created_at)
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            return Ok(att.meta.clone());
+        }
+
         sqlx::query(
             "INSERT INTO attachments (
                 id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, data, created_at

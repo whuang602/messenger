@@ -95,6 +95,13 @@ struct CliTestServer {
 
 impl CliTestServer {
     async fn start() -> Self {
+        Self::start_with_state(|state| state).await
+    }
+
+    async fn start_with_state<F>(configure: F) -> Self
+    where
+        F: FnOnce(AppState) -> AppState,
+    {
         let base = base_database_url();
         let admin_url = replace_db_name(&base, "postgres");
         let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
@@ -128,7 +135,10 @@ impl CliTestServer {
         let custom_path = db_tempdir.path().join("cli_test.db");
         let custom = CustomDbStore::open(&custom_path).expect("open custom db");
         let store = MirroredStore::new(pg, custom, 100);
-        let state = AppState::with_admin_token(store, Some(ADMIN_TOKEN.to_string()));
+        let state = configure(AppState::with_admin_token(
+            store,
+            Some(ADMIN_TOKEN.to_string()),
+        ));
         let app = build_router(state);
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -154,6 +164,7 @@ impl CliTestServer {
         cmd.env_remove("MESSENGER_SERVER_URL");
         cmd.env_remove("MESSENGER_PROFILE");
         cmd.env_remove("MESSENGER_CA_CERT");
+        cmd.env_remove("MESSENGER_INVITE_CODE");
         cmd.env_remove("ADMIN_TOKEN");
         cmd.env("MESSENGER_PASSWORD", TEST_PASSWORD);
         cmd
@@ -1126,6 +1137,9 @@ async fn cli_group_lifecycle_messaging_images_and_permissions() {
     let _dave_reg = srv
         .run_json(&["--server", &srv.base_url, "--profile", "dave", "register", "dave"])
         .await;
+    let _erin_reg = srv
+        .run_json(&["--server", &srv.base_url, "--profile", "erin", "register", "erin"])
+        .await;
 
     let alice_id = alice_reg["user"]["id"].as_str().unwrap().to_string();
     let bob_id = bob_reg["user"]["id"].as_str().unwrap().to_string();
@@ -1135,7 +1149,7 @@ async fn cli_group_lifecycle_messaging_images_and_permissions() {
     srv.run_ok(&["--profile", "alice", "send", "@bob", "Direct ping"])
         .await;
 
-    // 2. Create a group using both `@username` and bare `username` arguments.
+    // 2. Create a group using both `@username` and bare `username` arguments (defaults share_history_with_new_members=false).
     let created = srv
         .run_json(&[
             "--profile",
@@ -1150,10 +1164,11 @@ async fn cli_group_lifecycle_messaging_images_and_permissions() {
     assert_eq!(created["kind"], "group");
     assert_eq!(created["name"], "Design");
     assert_eq!(created["creator_id"], alice_id);
+    assert_eq!(created["share_history_with_new_members"], false);
     assert_eq!(created["members"].as_array().unwrap().len(), 3);
     let group_id = created["id"].as_str().unwrap().to_string();
 
-    // 3. `group list` shows ONLY group conversations (not the 1-1 DM).
+    // 3. `group list` shows ONLY group conversations (not the 1-1 DM) and displays history visibility.
     let group_list_json = srv
         .run_json(&["--profile", "alice", "group", "list"])
         .await;
@@ -1161,25 +1176,32 @@ async fn cli_group_lifecycle_messaging_images_and_permissions() {
     assert_eq!(groups_arr.len(), 1);
     assert_eq!(groups_arr[0]["id"], group_id);
     assert_eq!(groups_arr[0]["name"], "Design");
+    assert_eq!(groups_arr[0]["share_history_with_new_members"], false);
 
     let group_list_human = srv.run_ok(&["--profile", "alice", "group", "list"]).await;
     assert!(group_list_human.contains("Design"), "got: {group_list_human}");
+    assert!(group_list_human.contains("new-only"), "got: {group_list_human}");
     assert!(group_list_human.contains(&group_id), "got: {group_list_human}");
     assert!(!group_list_human.contains("@bob"), "1-1 DM leaked into group list: {group_list_human}");
 
-    // 4. `group members` resolves case-insensitively and marks the owner.
+    // 4. `group members` resolves case-insensitively, marks the owner, and shows history visibility.
     let members_human = srv
         .run_ok(&["--profile", "bob", "group", "members", "design"])
         .await;
     assert!(members_human.contains("@alice (owner)"), "got: {members_human}");
     assert!(members_human.contains("@bob"), "got: {members_human}");
     assert!(members_human.contains("@carol"), "got: {members_human}");
+    assert!(
+        members_human.contains("History for new members: off"),
+        "got: {members_human}"
+    );
 
     let members_json = srv
         .run_json(&["--profile", "bob", "group", "members", &group_id])
         .await;
     assert_eq!(members_json["conversation_id"], group_id);
     assert_eq!(members_json["creator_id"], alice_id);
+    assert_eq!(members_json["share_history_with_new_members"], false);
     assert_eq!(members_json["members"].as_array().unwrap().len(), 3);
 
     // 5. Send text & lossless image to the group via `--group`.
@@ -1324,7 +1346,9 @@ async fn cli_group_lifecycle_messaging_images_and_permissions() {
         .await;
     assert_eq!(renamed["name"], "Product Design");
 
-    // 9. `group add` & `group remove`: owner adds dave, dave can read, owner removes dave, dave fails cleanly.
+    // 9. `group add`, `group history-visibility`, `--share-history`, and `group remove`:
+    // Under the default (`share_history_with_new_members = false`), newly added `dave` sees 0
+    // pre-join messages (and cannot download pre-join attachments), but DOES see new post-join messages.
     let added = srv
         .run_json(&[
             "--profile",
@@ -1337,10 +1361,51 @@ async fn cli_group_lifecycle_messaging_images_and_permissions() {
         .await;
     assert_eq!(added["members"].as_array().unwrap().len(), 4);
 
-    let dave_hist_ok = srv
+    let dave_hist_pre_join = srv
         .run_json(&["--profile", "dave", "history", "--group", "Product Design"])
         .await;
-    assert_eq!(dave_hist_ok["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        dave_hist_pre_join["messages"].as_array().unwrap().len(),
+        0,
+        "new joiner must not see pre-join messages when share_history_with_new_members=false"
+    );
+
+    // Pre-join image attachment is also blocked for dave.
+    let dave_pre_join_dl = srv
+        .cmd()
+        .args([
+            "--profile",
+            "dave",
+            "download",
+            &att_id,
+            "-o",
+            tmp.path().join("dave_blocked.png").to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!dave_pre_join_dl.status.success());
+
+    // A new message sent after dave joins IS visible to dave.
+    let m4 = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "send",
+            "--group",
+            "Product Design",
+            "Welcome Dave!",
+        ])
+        .await;
+    assert_eq!(m4["seq"], 4);
+
+    let dave_hist_post_join = srv
+        .run_json(&["--profile", "dave", "history", "--group", "Product Design"])
+        .await;
+    let dave_msgs = dave_hist_post_join["messages"].as_array().unwrap();
+    assert_eq!(dave_msgs.len(), 1);
+    assert_eq!(dave_msgs[0]["seq"], 4);
+    assert_eq!(dave_msgs[0]["body"], "Welcome Dave!");
 
     let removed = srv
         .run_json(&[
@@ -1371,6 +1436,138 @@ async fn cli_group_lifecycle_messaging_images_and_permissions() {
             "expected clean error message, got: {stderr}"
         );
     }
+
+    // 9b. `group history-visibility`: non-owner fails cleanly, owner toggles `on`, newly added `erin` sees full history.
+    let non_owner_vis = srv
+        .cmd()
+        .args([
+            "--profile",
+            "bob",
+            "group",
+            "history-visibility",
+            "Product Design",
+            "on",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!non_owner_vis.status.success());
+
+    let vis_on = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "group",
+            "history-visibility",
+            "Product Design",
+            "on",
+        ])
+        .await;
+    assert_eq!(vis_on["share_history_with_new_members"], true);
+
+    let list_after_on = srv.run_ok(&["--profile", "alice", "group", "list"]).await;
+    assert!(list_after_on.contains("shared"), "got: {list_after_on}");
+
+    let members_after_on = srv
+        .run_ok(&["--profile", "alice", "group", "members", "Product Design"])
+        .await;
+    assert!(
+        members_after_on.contains("History for new members: on (shared"),
+        "got: {members_after_on}"
+    );
+
+    // Add erin while history visibility is `on` -> erin sees all 4 prior messages and can download pre-join image.
+    let added_erin = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "group",
+            "add",
+            "Product Design",
+            "@erin",
+        ])
+        .await;
+    assert_eq!(added_erin["members"].as_array().unwrap().len(), 4);
+
+    let erin_hist = srv
+        .run_json(&["--profile", "erin", "history", "--group", "Product Design"])
+        .await;
+    assert_eq!(
+        erin_hist["messages"].as_array().unwrap().len(),
+        4,
+        "new joiner must see full pre-join history when share_history_with_new_members=true"
+    );
+    let erin_dl_path = tmp.path().join("erin_shared.png");
+    let erin_dl = srv
+        .run_json(&[
+            "--profile",
+            "erin",
+            "download",
+            &att_id,
+            "-o",
+            erin_dl_path.to_str().unwrap(),
+        ])
+        .await;
+    assert_eq!(erin_dl["sha256"], expected_sha256);
+
+    // Toggle back `off` and remove erin so remaining members are alice, bob, carol.
+    let vis_off = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "group",
+            "history-visibility",
+            "Product Design",
+            "off",
+        ])
+        .await;
+    assert_eq!(vis_off["share_history_with_new_members"], false);
+    srv.run_json(&[
+        "--profile",
+        "alice",
+        "group",
+        "remove",
+        "Product Design",
+        "@erin",
+    ])
+    .await;
+
+    // 9c. `group create --share-history` creates a group with `share_history_with_new_members = true` from the start.
+    let shared_group = srv
+        .run_json(&[
+            "--profile",
+            "alice",
+            "group",
+            "create",
+            "--share-history",
+            "Open Archive",
+            "@bob",
+        ])
+        .await;
+    assert_eq!(shared_group["share_history_with_new_members"], true);
+    srv.run_json(&[
+        "--profile",
+        "alice",
+        "send",
+        "--group",
+        "Open Archive",
+        "Archive entry 1",
+    ])
+    .await;
+    srv.run_json(&[
+        "--profile",
+        "alice",
+        "group",
+        "add",
+        "Open Archive",
+        "@carol",
+    ])
+    .await;
+    let carol_archive_hist = srv
+        .run_json(&["--profile", "carol", "history", "--group", "Open Archive"])
+        .await;
+    assert_eq!(carol_archive_hist["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(carol_archive_hist["messages"][0]["body"], "Archive entry 1");
 
     // 10. Ambiguous group name resolution fails clearly listing both matching IDs.
     let dup1 = srv
@@ -1599,5 +1796,190 @@ async fn cli_group_interactive_chat_and_live_watch_events() {
 
     let _ = carol_watch.kill().await;
     let _ = carol_watch.wait().await;
+}
+
+#[tokio::test]
+async fn cli_invite_code_registration_env_file_and_secret_hygiene() {
+    const INVITE_CODE: &str = "cli-invite-secret-2026";
+    let srv = CliTestServer::start_with_state(|state| {
+        state.with_registration_invite_code(Some(INVITE_CODE.to_string().into()))
+    })
+    .await;
+
+    // 1. `/health` reports `registration_mode = "invite_only"` in both JSON and human output.
+    let health_json = srv.run_json(&["--server", &srv.base_url, "health"]).await;
+    assert_eq!(health_json["registration_mode"], "invite_only");
+    let health_human = srv.run_ok(&["--server", &srv.base_url, "health"]).await;
+    assert!(
+        health_human.contains("Registration: invite_only"),
+        "got: {health_human}"
+    );
+
+    // 2. Missing invite code (non-TTY, no env, no file) fails cleanly.
+    let missing = srv
+        .cmd()
+        .args([
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "alice",
+            "register",
+            "alice",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!missing.status.success());
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        missing_err.contains("invite code"),
+        "expected invite code error, got: {missing_err}"
+    );
+
+    // 3. Plain `--invite-code` argv flag is rejected and never echoes the secret.
+    let argv_secret = srv
+        .cmd()
+        .args([
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "alice",
+            "register",
+            "alice",
+            "--invite-code",
+            INVITE_CODE,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!argv_secret.status.success());
+    let argv_err = String::from_utf8_lossy(&argv_secret.stderr);
+    assert!(
+        argv_err.contains("--invite-code is disabled") && !argv_err.contains(INVITE_CODE),
+        "expected secret-hygiene rejection without secret echo, got: {argv_err}"
+    );
+
+    // 4. Wrong `MESSENGER_INVITE_CODE` fails cleanly with 403.
+    let wrong_env = srv
+        .cmd()
+        .env("MESSENGER_INVITE_CODE", "wrong-invite-code")
+        .args([
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "alice",
+            "register",
+            "alice",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!wrong_env.status.success());
+    let wrong_env_err = String::from_utf8_lossy(&wrong_env.stderr);
+    assert!(
+        wrong_env_err.contains("403"),
+        "expected 403 for wrong invite code, got: {wrong_env_err}"
+    );
+
+    // 5. Valid `MESSENGER_INVITE_CODE` (with surrounding whitespace trimmed) succeeds.
+    let alice_out = srv
+        .cmd()
+        .env("MESSENGER_INVITE_CODE", format!("  {INVITE_CODE}  "))
+        .args([
+            "--json",
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "alice",
+            "register",
+            "alice",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        alice_out.status.success(),
+        "register with valid MESSENGER_INVITE_CODE failed: {}",
+        String::from_utf8_lossy(&alice_out.stderr)
+    );
+    let alice_reg: Value = serde_json::from_slice(&alice_out.stdout).unwrap();
+    assert_eq!(alice_reg["user"]["username"], "alice");
+
+    // 6. Wrong `--invite-code-file` fails cleanly with 403.
+    let tmp = TempDir::new().expect("tempdir for invite files");
+    let wrong_file = tmp.path().join("wrong_invite.txt");
+    std::fs::write(&wrong_file, "nope-not-valid\n").unwrap();
+    let wrong_file_out = srv
+        .cmd()
+        .args([
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "bob",
+            "register",
+            "bob",
+            "--invite-code-file",
+            wrong_file.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!wrong_file_out.status.success());
+    let wrong_file_err = String::from_utf8_lossy(&wrong_file_out.stderr);
+    assert!(
+        wrong_file_err.contains("403"),
+        "expected 403 for wrong invite code file, got: {wrong_file_err}"
+    );
+
+    // 7. Valid `--invite-code-file` (trimmed) succeeds, and symlink invite file is rejected on Unix.
+    let valid_file = tmp.path().join("valid_invite.txt");
+    std::fs::write(&valid_file, format!("  {INVITE_CODE}\r\n")).unwrap();
+
+    #[cfg(unix)]
+    {
+        let symlink_file = tmp.path().join("invite_link.txt");
+        std::os::unix::fs::symlink(&valid_file, &symlink_file).unwrap();
+        let symlink_out = srv
+            .cmd()
+            .args([
+                "--server",
+                &srv.base_url,
+                "--profile",
+                "bob",
+                "register",
+                "bob",
+                "--invite-code-file",
+                symlink_file.to_str().unwrap(),
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(!symlink_out.status.success());
+        let symlink_err = String::from_utf8_lossy(&symlink_out.stderr);
+        assert!(
+            symlink_err.contains("regular file"),
+            "expected symlink rejection, got: {symlink_err}"
+        );
+    }
+
+    let bob_reg = srv
+        .run_json(&[
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "bob",
+            "register",
+            "bob",
+            "--invite-code-file",
+            valid_file.to_str().unwrap(),
+        ])
+        .await;
+    assert_eq!(bob_reg["user"]["username"], "bob");
+
+    // Both profiles are authenticated and usable.
+    let alice_me = srv.run_json(&["--profile", "alice", "whoami"]).await;
+    assert_eq!(alice_me["user"]["username"], "alice");
+    let bob_me = srv.run_json(&["--profile", "bob", "whoami"]).await;
+    assert_eq!(bob_me["user"]["username"], "bob");
 }
 

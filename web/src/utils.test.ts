@@ -12,6 +12,8 @@ import {
   formatConversationPreview,
   formatDateDivider,
   formatRelativeDate,
+  formatUserError,
+  formatWsError,
   groupNameFor,
   hasOlderMessages,
   initialsFor,
@@ -506,5 +508,44 @@ describe('group conversation helpers', () => {
     assert.deepEqual(merged[1].last_message, lastFromServer)
     assert.equal(merged[1].unread_count, 2)
     assert.equal(merged[1].last_read_seq, 3)
+  })
+
+  it('preserves and updates share_history_with_new_members during conversation upserts', () => {
+    const initial: Conversation[] = [
+      { ...groupConv, share_history_with_new_members: true },
+    ]
+    // Partial update without share_history_with_new_members keeps existing value
+    const afterPartial = upsertConversation(initial, { ...groupConv, name: 'Renamed' })
+    assert.equal(afterPartial[0].share_history_with_new_members, true)
+
+    // Explicit toggle update overrides existing value
+    const afterToggle = upsertConversation(afterPartial, {
+      ...groupConv,
+      name: 'Renamed',
+      share_history_with_new_members: false,
+    })
+    assert.equal(afterToggle[0].share_history_with_new_members, false)
+  })
+})
+
+describe('error formatting helpers', () => {
+  it('formats 429 rate-limit and 507 storage-quota errors into friendly messages', () => {
+    assert.match(
+      formatUserError({ status: 429, code: 'rate_limited', message: 'too fast' }, 'fallback'),
+      /wait a moment/i,
+    )
+    assert.match(
+      formatUserError({ status: 507, code: 'storage_quota_exceeded', message: 'quota' }, 'fallback'),
+      /storage quota/i,
+    )
+    assert.equal(formatUserError(new Error('Custom failure'), 'fallback'), 'Custom failure')
+    assert.equal(formatUserError(null, 'Fallback message'), 'Fallback message')
+  })
+
+  it('formats WebSocket error frames cleanly', () => {
+    assert.match(formatWsError('rate_limited', 'slow down'), /too quickly/i)
+    assert.match(formatWsError('storage_quota_exceeded', 'full'), /storage quota/i)
+    assert.equal(formatWsError('forbidden', 'Not a member'), 'Not a member')
+    assert.equal(formatWsError('unknown', ''), 'Request failed.')
   })
 })

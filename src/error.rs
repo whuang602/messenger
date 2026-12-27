@@ -32,6 +32,9 @@ pub enum AppError {
     #[error("{0}")]
     ServiceUnavailable(String),
 
+    #[error("{0}")]
+    InsufficientStorage(String),
+
     #[error("internal server error")]
     Internal(String),
 }
@@ -43,6 +46,7 @@ impl From<StorageError> for AppError {
             StorageError::NotFound(msg) => AppError::NotFound(msg),
             StorageError::InvalidInput(msg) => AppError::BadRequest(msg),
             StorageError::Forbidden(msg) => AppError::Forbidden(msg),
+            StorageError::InsufficientStorage(msg) => AppError::InsufficientStorage(msg),
             other => {
                 tracing::error!(error = %other, "storage error");
                 AppError::Internal(other.to_string())
@@ -73,6 +77,7 @@ impl AppError {
             AppError::TooManyRequests(_) => "too_many_requests",
             AppError::RequestTimeout(_) => "request_timeout",
             AppError::ServiceUnavailable(_) => "service_unavailable",
+            AppError::InsufficientStorage(_) => "insufficient_storage",
             AppError::Internal(_) => "internal_error",
         }
     }
@@ -87,6 +92,7 @@ impl AppError {
             AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::RequestTimeout(_) => StatusCode::REQUEST_TIMEOUT,
             AppError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            AppError::InsufficientStorage(_) => StatusCode::INSUFFICIENT_STORAGE,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

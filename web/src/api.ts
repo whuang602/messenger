@@ -198,11 +198,20 @@ export class MessengerApi {
   async register(
     username: string,
     password: string,
+    inviteCode?: string,
     signal?: AbortSignal,
   ): Promise<AuthResponse> {
+    const trimmedInvite = inviteCode?.trim()
+    const body: { username: string; password: string; invite_code?: string } = {
+      username,
+      password,
+    }
+    if (trimmedInvite) {
+      body.invite_code = trimmedInvite
+    }
     return this.request<AuthResponse>('/api/v1/users/register', {
       method: 'POST',
-      body: { username, password },
+      body,
       signal,
     })
   }
@@ -270,7 +279,12 @@ export class MessengerApi {
 
   async createGroupConversation(
     token: string,
-    payload: { name: string; member_ids?: string[]; member_usernames?: string[] },
+    payload: {
+      name: string
+      member_ids?: string[]
+      member_usernames?: string[]
+      share_history_with_new_members?: boolean
+    },
     signal?: AbortSignal,
   ): Promise<Conversation> {
     return this.request<Conversation>('/api/v1/conversations/group', {
@@ -281,18 +295,27 @@ export class MessengerApi {
     })
   }
 
+  async updateGroup(
+    token: string,
+    conversationId: string,
+    patch: { name?: string; share_history_with_new_members?: boolean },
+    signal?: AbortSignal,
+  ): Promise<Conversation> {
+    return this.request<Conversation>(`/api/v1/conversations/${encodeURIComponent(conversationId)}`, {
+      method: 'PATCH',
+      token,
+      body: patch,
+      signal,
+    })
+  }
+
   async renameGroup(
     token: string,
     conversationId: string,
     name: string,
     signal?: AbortSignal,
   ): Promise<Conversation> {
-    return this.request<Conversation>(`/api/v1/conversations/${encodeURIComponent(conversationId)}`, {
-      method: 'PATCH',
-      token,
-      body: { name },
-      signal,
-    })
+    return this.updateGroup(token, conversationId, { name }, signal)
   }
 
   async addGroupMember(

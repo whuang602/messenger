@@ -5,6 +5,7 @@ import {
   MAX_GROUP_NAME_BYTES,
   MAX_GROUP_NAME_CHARS,
   avatarTone,
+  formatUserError,
   groupNameFor,
   initialsFor,
   usernameFor,
@@ -21,6 +22,7 @@ interface GroupInfoDrawerProps {
   usersById: Record<string, User>
   onRefreshDirectory: () => Promise<void>
   onRenameGroup: (convId: string, name: string) => Promise<void>
+  onToggleShareHistory: (convId: string, shareHistoryWithNewMembers: boolean) => Promise<void>
   onAddMember: (convId: string, userId: string) => Promise<void>
   onRemoveMember: (convId: string, userId: string) => Promise<void>
   onClose: () => void
@@ -33,6 +35,7 @@ export function GroupInfoDrawer({
   usersById,
   onRefreshDirectory,
   onRenameGroup,
+  onToggleShareHistory,
   onAddMember,
   onRemoveMember,
   onClose,
@@ -41,6 +44,8 @@ export function GroupInfoDrawer({
   const [nameDirty, setNameDirty] = useState(false)
   const [savingName, setSavingName] = useState(false)
   const [nameSaved, setNameSaved] = useState(false)
+  const [savingHistory, setSavingHistory] = useState(false)
+  const [historySaved, setHistorySaved] = useState(false)
 
   const [addSearch, setAddSearch] = useState('')
   const [addingUserId, setAddingUserId] = useState<string | null>(null)
@@ -58,6 +63,7 @@ export function GroupInfoDrawer({
   }, [onClose])
 
   const isOwner = Boolean(conversation.creator_id && conversation.creator_id === me.id)
+  const shareHistory = Boolean(conversation.share_history_with_new_members)
   const currentName = conversation.name ?? ''
   const displayedName = nameDirty ? nameDraft : currentName
   const nameCheck = validateGroupName(displayedName)
@@ -159,9 +165,25 @@ export function GroupInfoDrawer({
       setNameDirty(false)
       setNameSaved(true)
     } catch (err) {
-      setError(err instanceof Error && err.message ? err.message : 'Could not rename group.')
+      setError(formatUserError(err, 'Could not rename group.'))
     } finally {
       setSavingName(false)
+    }
+  }
+
+  async function handleToggleShareHistory() {
+    if (!isOwner || savingHistory) return
+    const nextValue = !shareHistory
+    setSavingHistory(true)
+    setError(null)
+    setHistorySaved(false)
+    try {
+      await onToggleShareHistory(conversation.id, nextValue)
+      setHistorySaved(true)
+    } catch (err) {
+      setError(formatUserError(err, 'Could not update new member history setting.'))
+    } finally {
+      setSavingHistory(false)
     }
   }
 
@@ -172,11 +194,7 @@ export function GroupInfoDrawer({
     try {
       await onAddMember(conversation.id, user.id)
     } catch (err) {
-      setError(
-        err instanceof Error && err.message
-          ? err.message
-          : `Could not add @${user.username} to the group.`,
-      )
+      setError(formatUserError(err, `Could not add @${user.username} to the group.`))
     } finally {
       setAddingUserId(null)
     }
@@ -190,9 +208,7 @@ export function GroupInfoDrawer({
       await onRemoveMember(conversation.id, memberId)
     } catch (err) {
       const uname = usernameFor(memberId, usersById)
-      setError(
-        err instanceof Error && err.message ? err.message : `Could not remove @${uname}.`,
-      )
+      setError(formatUserError(err, `Could not remove @${uname}.`))
     } finally {
       setRemovingUserId(null)
     }
@@ -205,7 +221,7 @@ export function GroupInfoDrawer({
     try {
       await onRemoveMember(conversation.id, me.id)
     } catch (err) {
-      setError(err instanceof Error && err.message ? err.message : 'Could not leave group.')
+      setError(formatUserError(err, 'Could not leave group.'))
       setLeaving(false)
     }
   }
@@ -336,6 +352,62 @@ export function GroupInfoDrawer({
               </form>
             </section>
           )}
+
+          <section className="group-info-section" aria-labelledby="group-history-setting-label">
+            <div className="group-section-head">
+              <h3 id="group-history-setting-label" className="group-section-title">
+                New member history
+              </h3>
+            </div>
+            <div className="group-setting-card">
+              <div className="group-setting-row">
+                <div className="group-setting-copy">
+                  <div className="group-setting-value">
+                    {shareHistory
+                      ? 'New members can see older messages'
+                      : 'New members only see messages after joining'}
+                  </div>
+                  {isOwner && (
+                    <div id="group-history-setting-desc" className="field-hint">
+                      {shareHistory
+                        ? 'On: newly added members receive prior conversation history.'
+                        : 'Off: newly added members only see messages sent after they join.'}
+                    </div>
+                  )}
+                </div>
+                {isOwner ? (
+                  <button
+                    id="group-share-history-toggle"
+                    type="button"
+                    role="switch"
+                    aria-checked={shareHistory}
+                    aria-labelledby="group-history-setting-label"
+                    aria-describedby="group-history-setting-desc"
+                    aria-busy={savingHistory || undefined}
+                    className={`switch-btn ${shareHistory ? 'on' : 'off'}`}
+                    disabled={savingHistory}
+                    onClick={() => void handleToggleShareHistory()}
+                  >
+                    <span className="switch-track" aria-hidden="true">
+                      <span className="switch-thumb" />
+                    </span>
+                    <span className="switch-label">
+                      {savingHistory ? 'Saving…' : shareHistory ? 'On' : 'Off'}
+                    </span>
+                  </button>
+                ) : (
+                  <span className={`group-setting-pill ${shareHistory ? 'on' : 'off'}`}>
+                    {shareHistory ? 'On' : 'Off'}
+                  </span>
+                )}
+              </div>
+              {isOwner && historySaved && (
+                <div className="group-inline-status" role="status">
+                  New member history updated.
+                </div>
+              )}
+            </div>
+          </section>
 
           <section className="group-info-section" aria-label="Group members">
             <div className="group-section-head">

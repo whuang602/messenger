@@ -341,6 +341,8 @@ pub struct Conversation {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_id: Option<Uuid>,
+    #[serde(default)]
+    pub share_history_with_new_members: bool,
     /// Always kept sorted ascending so comparisons across storage engines are deterministic.
     pub members: Vec<Uuid>,
     pub last_seq: i64,
@@ -366,6 +368,13 @@ pub struct ReadCursor {
     pub conversation_id: Uuid,
     pub user_id: Uuid,
     pub last_read_seq: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberVisibility {
+    pub conversation_id: Uuid,
+    pub user_id: Uuid,
+    pub visible_from_seq: i64,
 }
 
 /// API projection of a [`Conversation`] enriched with caller-specific read state

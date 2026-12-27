@@ -17,6 +17,8 @@ import type {
 } from './types'
 import {
   ADMIN_TOKEN_STORAGE_KEY,
+  formatUserError,
+  formatWsError,
   generateClientMsgId,
   groupNameFor,
   hasOlderMessages,
@@ -122,7 +124,7 @@ function isUnauthorized(err: unknown): boolean {
 }
 
 function errorMessage(err: unknown, fallback: string): string {
-  return err instanceof Error && err.message ? err.message : fallback
+  return formatUserError(err, fallback)
 }
 
 function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
@@ -1167,9 +1169,16 @@ export function App() {
           break
         }
         case 'error': {
+          const friendly = formatWsError(frame.code, frame.message)
           if (frame.client_msg_id) {
             clearAckTimer(frame.client_msg_id)
-            markFailed(new Set([frame.client_msg_id]), frame.message)
+            markFailed(new Set([frame.client_msg_id]), friendly)
+          } else if (
+            frame.code === 'rate_limited' ||
+            frame.code === 'too_many_requests' ||
+            frame.code === 'storage_quota_exceeded'
+          ) {
+            showNotice(friendly)
           }
           break
         }
@@ -1189,6 +1198,7 @@ export function App() {
       removeConversationLocally,
       requestNewConversationRefresh,
       resync,
+      showNotice,
     ],
   )
 
@@ -1511,14 +1521,22 @@ export function App() {
     }
   }
 
-  async function handleCreateGroup(name: string, memberIds: string[]) {
+  async function handleCreateGroup(
+    name: string,
+    memberIds: string[],
+    shareHistoryWithNewMembers: boolean,
+  ) {
     const current = sessionRef.current
     if (!current) return
     const epoch = sessionEpochRef.current
     try {
       const conv = await api.createGroupConversation(
         current.token,
-        { name, member_ids: memberIds },
+        {
+          name,
+          member_ids: memberIds,
+          share_history_with_new_members: shareHistoryWithNewMembers,
+        },
         sessionAbortRef.current.signal,
       )
       if (epoch !== sessionEpochRef.current) return
@@ -1547,15 +1565,18 @@ export function App() {
     }
   }
 
-  async function handleRenameGroup(convId: string, name: string) {
+  async function handleUpdateGroup(
+    convId: string,
+    patch: { name?: string; share_history_with_new_members?: boolean },
+  ) {
     const current = sessionRef.current
     if (!current) return
     const epoch = sessionEpochRef.current
     try {
-      const updated = await api.renameGroup(
+      const updated = await api.updateGroup(
         current.token,
         convId,
-        name,
+        patch,
         sessionAbortRef.current.signal,
       )
       if (epoch !== sessionEpochRef.current) return
@@ -1566,6 +1587,19 @@ export function App() {
       if (handleAuthError(err, epoch)) return
       throw err
     }
+  }
+
+  async function handleRenameGroup(convId: string, name: string) {
+    await handleUpdateGroup(convId, { name })
+  }
+
+  async function handleToggleShareHistory(
+    convId: string,
+    shareHistoryWithNewMembers: boolean,
+  ) {
+    await handleUpdateGroup(convId, {
+      share_history_with_new_members: shareHistoryWithNewMembers,
+    })
   }
 
   async function handleAddGroupMember(convId: string, userId: string) {
@@ -2033,6 +2067,7 @@ export function App() {
           usersById={usersById}
           onRefreshDirectory={handleRefreshDirectoryOnly}
           onRenameGroup={handleRenameGroup}
+          onToggleShareHistory={handleToggleShareHistory}
           onAddMember={handleAddGroupMember}
           onRemoveMember={handleRemoveGroupMember}
           onClose={handleCloseGroupInfo}

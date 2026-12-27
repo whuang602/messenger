@@ -327,4 +327,133 @@ describe('MessengerApi', () => {
     assert.equal(headers.Authorization, 'Bearer tok')
     assert.equal(calls[0].init.body, undefined)
   })
+
+  it('includes trimmed invite_code in register only when non-empty', async () => {
+    const authRes = {
+      user: { id: 'u1', username: 'alice', created_at: '2026-01-01T00:00:00Z' },
+      token: 'tok-123',
+    }
+    const calls = mockFetch(200, authRes)
+    const api = new MessengerApi('https://chat.example.com')
+
+    await api.register('alice', 'correct-horse-battery', '  INVITE-42  ')
+    await api.register('bob', 'correct-horse-battery', '   ')
+    await api.register('carol', 'correct-horse-battery')
+
+    assert.equal(
+      calls[0].init.body,
+      JSON.stringify({
+        username: 'alice',
+        password: 'correct-horse-battery',
+        invite_code: 'INVITE-42',
+      }),
+    )
+    assert.equal(
+      calls[1].init.body,
+      JSON.stringify({ username: 'bob', password: 'correct-horse-battery' }),
+    )
+    assert.equal(
+      calls[2].init.body,
+      JSON.stringify({ username: 'carol', password: 'correct-horse-battery' }),
+    )
+  })
+
+  it('passes share_history_with_new_members when creating a group conversation', async () => {
+    const groupConv = {
+      id: 'g2',
+      kind: 'group',
+      name: 'Launch Team',
+      creator_id: 'u1',
+      direct_key: null,
+      members: ['u1', 'u2'],
+      last_seq: 0,
+      created_at: '2026-01-01T00:00:00Z',
+      share_history_with_new_members: true,
+    }
+    const calls = mockFetch(201, groupConv)
+    const api = new MessengerApi('http://h/')
+
+    const resTrue = await api.createGroupConversation('tok', {
+      name: 'Launch Team',
+      member_ids: ['u2'],
+      share_history_with_new_members: true,
+    })
+    assert.equal(resTrue.share_history_with_new_members, true)
+    assert.equal(
+      calls[0].init.body,
+      JSON.stringify({
+        name: 'Launch Team',
+        member_ids: ['u2'],
+        share_history_with_new_members: true,
+      }),
+    )
+
+    await api.createGroupConversation('tok', {
+      name: 'Private Team',
+      member_ids: ['u2'],
+      share_history_with_new_members: false,
+    })
+    assert.equal(
+      calls[1].init.body,
+      JSON.stringify({
+        name: 'Private Team',
+        member_ids: ['u2'],
+        share_history_with_new_members: false,
+      }),
+    )
+  })
+
+  it('updates group name and share_history_with_new_members via updateGroup', async () => {
+    const updated = {
+      id: 'g/1',
+      kind: 'group',
+      name: 'Infra Ops',
+      creator_id: 'u1',
+      direct_key: null,
+      members: ['u1', 'u2'],
+      last_seq: 9,
+      created_at: '2026-01-01T00:00:00Z',
+      share_history_with_new_members: true,
+    }
+    const calls = mockFetch(200, updated)
+    const api = new MessengerApi('http://h')
+
+    const resToggle = await api.updateGroup('tok', 'g/1', {
+      share_history_with_new_members: true,
+    })
+    assert.deepEqual(resToggle, updated)
+    assert.equal(calls[0].url, 'http://h/api/v1/conversations/g%2F1')
+    assert.equal(calls[0].init.method, 'PATCH')
+    assert.equal(calls[0].init.body, JSON.stringify({ share_history_with_new_members: true }))
+
+    await api.updateGroup('tok', 'g/1', {
+      name: 'Infra Ops',
+      share_history_with_new_members: false,
+    })
+    assert.equal(
+      calls[1].init.body,
+      JSON.stringify({ name: 'Infra Ops', share_history_with_new_members: false }),
+    )
+  })
+
+  it('maps 507 storage quota and 429 rate-limit image upload errors to ApiClientError', async () => {
+    const file = new File([new Uint8Array([1, 2, 3])], 'pic.png', { type: 'image/png' })
+    const api = new MessengerApi('http://h')
+
+    mockFetch(507, { error: { code: 'storage_quota_exceeded', message: 'disk full' } })
+    await assert.rejects(api.uploadImage('tok', 'c1', file), (err: unknown) => {
+      assert.ok(err instanceof ApiClientError)
+      assert.equal(err.status, 507)
+      assert.equal(err.code, 'storage_quota_exceeded')
+      return true
+    })
+
+    mockFetch(429, { error: { code: 'rate_limited', message: 'slow down' } })
+    await assert.rejects(api.uploadImage('tok', 'c1', file), (err: unknown) => {
+      assert.ok(err instanceof ApiClientError)
+      assert.equal(err.status, 429)
+      assert.equal(err.code, 'rate_limited')
+      return true
+    })
+  })
 })

@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::models::{
-    Attachment, AttachmentMeta, Conversation, ConversationSummary, Message, ReadCursor, Session,
-    User, UserCredentials,
+    Attachment, AttachmentMeta, Conversation, ConversationSummary, MemberVisibility, Message,
+    ReadCursor, Session, User, UserCredentials,
 };
 use crate::storage::{StorageError, StorageResult};
 
@@ -110,6 +110,12 @@ pub enum MirrorWrite {
     PutSession(Session),
     DeleteSession(String),
     PutConversation(Conversation),
+    AddConversationMember {
+        conversation: Conversation,
+        added_user_id: Uuid,
+        visible_from_seq: i64,
+    },
+    PutMemberVisibility(MemberVisibility),
     RemoveConversationMember {
         conversation: Conversation,
         removed_user_id: Uuid,
@@ -131,6 +137,12 @@ impl MirrorWrite {
             MirrorWrite::PutSession(session) => ops::put_session(engine, &session),
             MirrorWrite::DeleteSession(token) => ops::delete_session(engine, &token),
             MirrorWrite::PutConversation(conv) => ops::put_conversation(engine, conv),
+            MirrorWrite::AddConversationMember {
+                conversation,
+                added_user_id,
+                visible_from_seq,
+            } => ops::add_conversation_member(engine, conversation, added_user_id, visible_from_seq),
+            MirrorWrite::PutMemberVisibility(vis) => ops::put_member_visibility(engine, vis),
             MirrorWrite::RemoveConversationMember {
                 conversation,
                 removed_user_id,
@@ -410,8 +422,29 @@ impl CustomDbStore {
         self.write(MirrorWrite::PutConversation(conv)).await
     }
 
+    /// Updates a conversation after adding a member and initializes their pre-join
+    /// visibility cutoff (`conv_member_visible_from`), read cursor, and unread index.
+    pub async fn add_conversation_member(
+        &self,
+        conversation: Conversation,
+        added_user_id: Uuid,
+        visible_from_seq: i64,
+    ) -> StorageResult<()> {
+        self.write(MirrorWrite::AddConversationMember {
+            conversation,
+            added_user_id,
+            visible_from_seq,
+        })
+        .await
+    }
+
+    /// Persists a member's `visible_from_seq` cutoff (used during startup backfill).
+    pub async fn put_member_visibility(&self, vis: MemberVisibility) -> StorageResult<()> {
+        self.write(MirrorWrite::PutMemberVisibility(vis)).await
+    }
+
     /// Updates a conversation after removing a member and cleans up their secondary
-    /// indexes (`user_convs`, `read_cursor`, and `conv_unread_seqs`).
+    /// indexes (`user_convs`, `read_cursor`, `conv_member_visible_from`, and `conv_unread_seqs`).
     pub async fn remove_conversation_member(
         &self,
         conversation: Conversation,
@@ -470,6 +503,38 @@ impl CustomDbStore {
         .await
     }
 
+    pub async fn list_messages_for_user(
+        &self,
+        conversation_id: Uuid,
+        viewer_id: Uuid,
+        after_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        self.exec(move |engine| {
+            ops::list_messages_for_user(engine, conversation_id, viewer_id, after_seq, limit)
+        })
+        .await
+    }
+
+    pub async fn list_messages_before_for_user(
+        &self,
+        conversation_id: Uuid,
+        viewer_id: Uuid,
+        before_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        self.exec(move |engine| {
+            ops::list_messages_before_for_user(
+                engine,
+                conversation_id,
+                viewer_id,
+                before_seq,
+                limit,
+            )
+        })
+        .await
+    }
+
     pub async fn list_all_messages(&self) -> StorageResult<Vec<Message>> {
         self.exec(ops::list_all_messages).await
     }
@@ -509,6 +574,30 @@ impl CustomDbStore {
 
     pub async fn list_all_read_cursors(&self) -> StorageResult<Vec<ReadCursor>> {
         self.exec(ops::list_all_read_cursors).await
+    }
+
+    pub async fn get_member_visible_from_seq(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> StorageResult<Option<i64>> {
+        self.exec(move |engine| ops::get_member_visible_from_seq(engine, conversation_id, user_id))
+            .await
+    }
+
+    pub async fn list_all_member_visibilities(&self) -> StorageResult<Vec<MemberVisibility>> {
+        self.exec(ops::list_all_member_visibilities).await
+    }
+
+    pub async fn get_attachment_max_message_seq(
+        &self,
+        conversation_id: Uuid,
+        attachment_id: Uuid,
+    ) -> StorageResult<Option<i64>> {
+        self.exec(move |engine| {
+            ops::get_attachment_max_message_seq(engine, conversation_id, attachment_id)
+        })
+        .await
     }
 
     pub async fn list_user_conversation_summaries(
@@ -610,6 +699,18 @@ impl CustomDbStore {
         self.exec(move |engine| {
             engine
                 .delete(key.as_bytes())
+                .map_err(|e| StorageError::CustomDb(e.to_string()))
+        })
+        .await
+    }
+
+    /// Directly reads a raw key — used by storage tests to verify internal index entries.
+    /// Not part of the supported API.
+    #[doc(hidden)]
+    pub async fn debug_get_raw_key(&self, key: String) -> StorageResult<Option<Vec<u8>>> {
+        self.exec(move |engine| {
+            engine
+                .get(key.as_bytes())
                 .map_err(|e| StorageError::CustomDb(e.to_string()))
         })
         .await
@@ -875,6 +976,68 @@ pub(crate) mod ops {
         index_conversation(engine, &conv)
     }
 
+    pub(crate) fn add_conversation_member(
+        engine: &mut Engine,
+        mut conv: Conversation,
+        added_user_id: Uuid,
+        visible_from_seq: i64,
+    ) -> StorageResult<()> {
+        conv.members.sort();
+        if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
+            conv.last_seq = existing.last_seq.max(conv.last_seq);
+        }
+        put_json(engine, &conv_key(conv.id), &conv)?;
+        put_json(
+            engine,
+            &conv_member_visible_from_key(conv.id, added_user_id),
+            &visible_from_seq,
+        )?;
+        put_json(
+            engine,
+            &read_cursor_key(conv.id, added_user_id),
+            &ReadCursor {
+                conversation_id: conv.id,
+                user_id: added_user_id,
+                last_read_seq: visible_from_seq,
+            },
+        )?;
+        let mut unread_seqs = Vec::new();
+        let start_seq = visible_from_seq.max(0).saturating_add(1);
+        for seq in start_seq..=conv.last_seq {
+            if let Some(msg) = message_at_seq(engine, conv.id, seq)?
+                && msg.sender_id != added_user_id
+            {
+                unread_seqs.push(seq);
+            }
+        }
+        put_json(
+            engine,
+            &conv_unread_seqs_key(conv.id, added_user_id),
+            &unread_seqs,
+        )?;
+        index_conversation(engine, &conv)
+    }
+
+    pub(crate) fn put_member_visibility(
+        engine: &mut Engine,
+        vis: MemberVisibility,
+    ) -> StorageResult<()> {
+        put_json(
+            engine,
+            &conv_member_visible_from_key(vis.conversation_id, vis.user_id),
+            &vis.visible_from_seq,
+        )?;
+        let unread_key = conv_unread_seqs_key(vis.conversation_id, vis.user_id);
+        if let Some(mut seqs) = get_json::<Vec<i64>>(engine, &unread_key)? {
+            let before = seqs.len();
+            seqs.retain(|&s| s > vis.visible_from_seq);
+            if seqs.len() != before {
+                put_json(engine, &unread_key, &seqs)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn remove_conversation_member(
         engine: &mut Engine,
         mut conv: Conversation,
@@ -891,6 +1054,12 @@ pub(crate) mod ops {
         if get_bytes(engine, &rc_key)?.is_some() {
             engine
                 .delete(rc_key.as_bytes())
+                .map_err(|e| StorageError::CustomDb(e.to_string()))?;
+        }
+        let vis_key = conv_member_visible_from_key(conv.id, removed_user_id);
+        if get_bytes(engine, &vis_key)?.is_some() {
+            engine
+                .delete(vis_key.as_bytes())
                 .map_err(|e| StorageError::CustomDb(e.to_string()))?;
         }
         let unread_key = conv_unread_seqs_key(conv.id, removed_user_id);
@@ -918,8 +1087,11 @@ pub(crate) mod ops {
                     get_json::<ReadCursor>(engine, &read_cursor_key(conv.id, member_id))?
                         .map(|c| c.last_read_seq)
                         .unwrap_or(0);
+                let visible_from_seq =
+                    get_json::<i64>(engine, &conv_member_visible_from_key(conv.id, member_id))?
+                        .unwrap_or(0);
                 let mut unread_seqs = Vec::new();
-                let start_seq = last_read_seq.max(0).saturating_add(1);
+                let start_seq = last_read_seq.max(visible_from_seq).max(0).saturating_add(1);
                 for seq in start_seq..=conv.last_seq {
                     if let Some(msg) = message_at_seq(engine, conv.id, seq)?
                         && msg.sender_id != member_id
@@ -983,6 +1155,14 @@ pub(crate) mod ops {
             msg.id.to_string().as_bytes(),
         )?;
 
+        if let Some(ref att) = msg.attachment {
+            let max_seq_key = att_msg_max_seq_key(msg.conversation_id, att.id);
+            let cur_max = get_json::<i64>(engine, &max_seq_key)?;
+            if cur_max.is_none_or(|cur| msg.seq > cur) {
+                put_json(engine, &max_seq_key, &msg.seq)?;
+            }
+        }
+
         let conv = get_json::<Conversation>(engine, &conv_key(msg.conversation_id))?;
         if let Some(mut conv_val) = conv.clone()
             && msg.seq > conv_val.last_seq
@@ -1019,7 +1199,12 @@ pub(crate) mod ops {
                 get_json::<ReadCursor>(engine, &read_cursor_key(msg.conversation_id, member_id))?
                     .map(|c| c.last_read_seq)
                     .unwrap_or(0);
-            if msg.seq > last_read_seq {
+            let visible_from_seq = get_json::<i64>(
+                engine,
+                &conv_member_visible_from_key(msg.conversation_id, member_id),
+            )?
+            .unwrap_or(0);
+            if msg.seq > last_read_seq.max(visible_from_seq) {
                 let unread_key = conv_unread_seqs_key(msg.conversation_id, member_id);
                 let mut seqs: Vec<i64> = get_json(engine, &unread_key)?.unwrap_or_default();
                 if let Err(pos) = seqs.binary_search(&msg.seq) {
@@ -1088,6 +1273,65 @@ pub(crate) mod ops {
         let mut messages = Vec::new();
         let mut seq = end_seq;
         while seq >= 1 && messages.len() < limit {
+            if let Some(msg) = message_at_seq(engine, conversation_id, seq)? {
+                messages.push(msg);
+            }
+            seq -= 1;
+        }
+        messages.reverse();
+        Ok(messages)
+    }
+
+    pub(crate) fn list_messages_for_user(
+        engine: &mut Engine,
+        conversation_id: Uuid,
+        viewer_id: Uuid,
+        after_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+            return Ok(Vec::new());
+        };
+        if !conv.has_member(viewer_id) {
+            return Ok(Vec::new());
+        }
+        let visible_from_seq =
+            get_json::<i64>(engine, &conv_member_visible_from_key(conversation_id, viewer_id))?
+                .unwrap_or(0);
+        let start_seq = after_seq.max(visible_from_seq).max(0).saturating_add(1);
+        let mut messages = Vec::new();
+        for seq in start_seq..=conv.last_seq {
+            if messages.len() >= limit {
+                break;
+            }
+            if let Some(msg) = message_at_seq(engine, conversation_id, seq)? {
+                messages.push(msg);
+            }
+        }
+        Ok(messages)
+    }
+
+    pub(crate) fn list_messages_before_for_user(
+        engine: &mut Engine,
+        conversation_id: Uuid,
+        viewer_id: Uuid,
+        before_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<Message>> {
+        let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+            return Ok(Vec::new());
+        };
+        if !conv.has_member(viewer_id) {
+            return Ok(Vec::new());
+        }
+        let min_visible =
+            get_json::<i64>(engine, &conv_member_visible_from_key(conversation_id, viewer_id))?
+                .unwrap_or(0)
+                .max(0);
+        let end_seq = before_seq.saturating_sub(1).min(conv.last_seq);
+        let mut messages = Vec::new();
+        let mut seq = end_seq;
+        while seq > min_visible && messages.len() < limit {
             if let Some(msg) = message_at_seq(engine, conversation_id, seq)? {
                 messages.push(msg);
             }
@@ -1191,10 +1435,16 @@ pub(crate) mod ops {
         }
 
         // Prune newly read sequence numbers from the per-member unread index.
+        let visible_from_seq = get_json::<i64>(
+            engine,
+            &conv_member_visible_from_key(cursor.conversation_id, cursor.user_id),
+        )?
+        .unwrap_or(0);
+        let effective_seq = cursor.last_read_seq.max(visible_from_seq);
         let unread_key = conv_unread_seqs_key(cursor.conversation_id, cursor.user_id);
         if let Some(mut seqs) = get_json::<Vec<i64>>(engine, &unread_key)? {
             let before = seqs.len();
-            seqs.retain(|&s| s > cursor.last_read_seq);
+            seqs.retain(|&s| s > effective_seq);
             if seqs.len() != before {
                 put_json(engine, &unread_key, &seqs)?;
             }
@@ -1247,6 +1497,80 @@ pub(crate) mod ops {
         Ok(cursors)
     }
 
+    pub(crate) fn get_member_visible_from_seq(
+        engine: &mut Engine,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> StorageResult<Option<i64>> {
+        let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+            return Ok(None);
+        };
+        if !conv.has_member(user_id) {
+            return Ok(None);
+        }
+        let visible_from_seq =
+            get_json::<i64>(engine, &conv_member_visible_from_key(conversation_id, user_id))?
+                .unwrap_or(0);
+        Ok(Some(visible_from_seq))
+    }
+
+    pub(crate) fn list_all_member_visibilities(
+        engine: &mut Engine,
+    ) -> StorageResult<Vec<MemberVisibility>> {
+        let convs = list_all_conversations(engine)?;
+        let mut visibilities = Vec::new();
+        for conv in convs {
+            for member_id in conv.members {
+                let visible_from_seq =
+                    get_json::<i64>(engine, &conv_member_visible_from_key(conv.id, member_id))?
+                        .unwrap_or(0);
+                visibilities.push(MemberVisibility {
+                    conversation_id: conv.id,
+                    user_id: member_id,
+                    visible_from_seq,
+                });
+            }
+        }
+        visibilities.sort_by(|a, b| {
+            a.conversation_id
+                .cmp(&b.conversation_id)
+                .then(a.user_id.cmp(&b.user_id))
+        });
+        Ok(visibilities)
+    }
+
+    pub(crate) fn get_attachment_max_message_seq(
+        engine: &mut Engine,
+        conversation_id: Uuid,
+        attachment_id: Uuid,
+    ) -> StorageResult<Option<i64>> {
+        if let Some(seq) = get_json::<i64>(
+            engine,
+            &att_msg_max_seq_key(conversation_id, attachment_id),
+        )? {
+            // Sentinel `0` indicates an uploaded attachment not yet linked to any message;
+            // return `Ok(None)` in O(1) without scanning the conversation.
+            return Ok((seq > 0).then_some(seq));
+        }
+        // Backwards-compatibility fallback for pre-index DB files where the key is absent.
+        let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+            return Ok(None);
+        };
+        let mut seq = conv.last_seq;
+        while seq >= 1 {
+            if let Some(msg) = message_at_seq(engine, conversation_id, seq)?
+                && msg
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|a| a.id == attachment_id)
+            {
+                return Ok(Some(seq));
+            }
+            seq -= 1;
+        }
+        Ok(None)
+    }
+
     pub(crate) fn list_user_conversation_summaries(
         engine: &mut Engine,
         user_id: Uuid,
@@ -1258,22 +1582,27 @@ pub(crate) mod ops {
                 get_json::<ReadCursor>(engine, &read_cursor_key(conv.id, user_id))?
                     .map(|c| c.last_read_seq)
                     .unwrap_or(0);
+            let visible_from_seq =
+                get_json::<i64>(engine, &conv_member_visible_from_key(conv.id, user_id))?
+                    .unwrap_or(0);
 
             let last_message = match get_json::<Message>(engine, &conv_latest_msg_key(conv.id))? {
                 Some(msg) => Some(msg),
                 None if conv.last_seq > 0 => message_at_seq(engine, conv.id, conv.last_seq)?,
                 None => None,
-            };
+            }
+            .filter(|m| m.seq > visible_from_seq);
 
+            let effective_read_seq = last_read_seq.max(visible_from_seq);
             let unread_count = match get_json::<Vec<i64>>(
                 engine,
                 &conv_unread_seqs_key(conv.id, user_id),
             )? {
-                Some(seqs) => seqs.iter().filter(|&&s| s > last_read_seq).count() as i64,
+                Some(seqs) => seqs.iter().filter(|&&s| s > effective_read_seq).count() as i64,
                 None => {
                     // Backwards-compatibility fallback for pre-index DB files.
                     let mut count = 0i64;
-                    let start_seq = last_read_seq.max(0).saturating_add(1);
+                    let start_seq = effective_read_seq.max(0).saturating_add(1);
                     for seq in start_seq..=conv.last_seq {
                         if let Some(msg) = message_at_seq(engine, conv.id, seq)?
                             && msg.sender_id != user_id
@@ -1312,6 +1641,14 @@ pub(crate) mod ops {
         // paired with JSON metadata and an index entry for full parity audits.
         set_bytes(engine, &att_data_key(att.meta.id), &att.data)?;
         put_json(engine, &att_meta_key(att.meta.id), &att.meta)?;
+        // Seed sentinel `0` ("uploaded, not yet linked to any message") if absent so
+        // `get_attachment_max_message_seq` resolves unattached uploads in O(1) without
+        // triggering the pre-index full-conversation scan. `ops::put_message` overwrites
+        // `0` with the positive `msg.seq` once a message references this attachment.
+        let max_seq_key = att_msg_max_seq_key(att.meta.conversation_id, att.meta.id);
+        if get_json::<i64>(engine, &max_seq_key)?.is_none() {
+            put_json(engine, &max_seq_key, &0i64)?;
+        }
         append_unique(engine, ATTACHMENTS_INDEX_KEY, att.meta.id)
     }
 
@@ -1390,6 +1727,14 @@ fn conv_latest_msg_key(conv_id: Uuid) -> String {
 
 fn conv_unread_seqs_key(conv_id: Uuid, user_id: Uuid) -> String {
     format!("conv_unread_seqs:{conv_id}:{user_id}")
+}
+
+fn conv_member_visible_from_key(conv_id: Uuid, user_id: Uuid) -> String {
+    format!("conv_member_visible_from:{conv_id}:{user_id}")
+}
+
+fn att_msg_max_seq_key(conv_id: Uuid, attachment_id: Uuid) -> String {
+    format!("att_msg_max_seq:{conv_id}:{attachment_id}")
 }
 
 fn user_undelivered_key(user_id: Uuid) -> String {

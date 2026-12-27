@@ -15,6 +15,7 @@ import {
   formatBytes,
   formatDateDivider,
   formatTimeShort,
+  formatUserError,
   groupNameFor,
   initialsFor,
   isGroupConversation,
@@ -66,7 +67,7 @@ function AttachmentImage({
       })
       .catch((err) => {
         if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) return
-        setError(err instanceof Error ? err.message : 'Could not load image')
+        setError(formatUserError(err, 'Could not load image'))
       })
 
     return () => {
@@ -327,9 +328,7 @@ export function ChatPane({
         setPendingFile(null)
         if (caption) onDraftChange('')
       } catch (err) {
-        setSendError(
-          err instanceof Error && err.message ? err.message : 'Failed to send image.',
-        )
+        setSendError(formatUserError(err, 'Failed to send image.'))
       } finally {
         setUploadingImage(false)
       }
@@ -343,9 +342,7 @@ export function ChatPane({
       await onSendMessage(body)
     } catch (err) {
       onDraftChange(body)
-      setSendError(
-        err instanceof Error && err.message ? err.message : 'Failed to send message.',
-      )
+      setSendError(formatUserError(err, 'Failed to send message.'))
     }
   }
 
@@ -375,11 +372,7 @@ export function ChatPane({
     try {
       await onLoadOlder()
     } catch (err) {
-      setOlderError(
-        err instanceof Error && err.message
-          ? err.message
-          : 'Could not load older messages.',
-      )
+      setOlderError(formatUserError(err, 'Could not load older messages.'))
       return
     }
     if (el) {
@@ -396,9 +389,7 @@ export function ChatPane({
     try {
       await onRetryMessage(msg)
     } catch (err) {
-      setSendError(
-        err instanceof Error && err.message ? err.message : 'Failed to resend message.',
-      )
+      setSendError(formatUserError(err, 'Failed to resend message.'))
     } finally {
       setRetryingId(null)
     }
