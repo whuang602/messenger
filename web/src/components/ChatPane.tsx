@@ -26,11 +26,16 @@ import {
   usernameFor,
   utf8ByteLength,
 } from '../utils'
+import { ConversationAvatar } from './ConversationAvatar'
 
 const MAX_MESSAGE_BYTES = 16 * 1024
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const ACCEPTED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 const NEAR_BOTTOM_PX = 80
+const EXPAND_SHORTCUT =
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent)
+    ? '⌘\\'
+    : 'Ctrl+\\'
 
 type FetchAttachmentFn = (
   attachmentId: string,
@@ -40,9 +45,11 @@ type FetchAttachmentFn = (
 function AttachmentImage({
   attachment,
   fetchAttachment,
+  onImageLoad,
 }: {
   attachment: AttachmentMeta
   fetchAttachment: FetchAttachmentFn
+  onImageLoad?: () => void
 }) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -89,7 +96,13 @@ function AttachmentImage({
           className="msg-image-link"
           title={`Open ${attachment.filename}`}
         >
-          <img src={blobUrl} alt={attachment.filename} className="msg-image" loading="lazy" />
+          <img
+            src={blobUrl}
+            alt={attachment.filename}
+            className="msg-image"
+            loading="lazy"
+            onLoad={onImageLoad}
+          />
         </a>
       ) : (
         <div className="msg-attachment-loading">Loading {attachment.filename}…</div>
@@ -126,6 +139,8 @@ interface ChatPaneProps {
   loadingOlder: boolean
   historyError: string | null
   groupInfoOpen: boolean
+  sidebarCollapsed: boolean
+  onToggleSidebar: () => void
   onDraftChange: (value: string) => void
   onBackMobile: () => void
   onOpenGroupInfo: () => void
@@ -150,6 +165,8 @@ export function ChatPane({
   loadingOlder,
   historyError,
   groupInfoOpen,
+  sidebarCollapsed,
+  onToggleSidebar,
   onDraftChange,
   onBackMobile,
   onOpenGroupInfo,
@@ -165,6 +182,7 @@ export function ChatPane({
   const [olderError, setOlderError] = useState<string | null>(null)
   const [retryingId, setRetryingId] = useState<string | null>(null)
   const [showJump, setShowJump] = useState(false)
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false)
   const [pendingAttachment, setPendingAttachment] = useState<{
     file: File
     previewUrl: string
@@ -173,6 +191,8 @@ export function ChatPane({
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const attachWrapRef = useRef<HTMLDivElement | null>(null)
+  const plusBtnRef = useRef<HTMLButtonElement | null>(null)
   const pendingPreviewUrlRef = useRef<string | null>(null)
   const prevTailIdRef = useRef<string | null>(null)
   const prevConvIdRef = useRef<string | null>(null)
@@ -204,6 +224,29 @@ export function ChatPane({
       }
     }
   }, [])
+
+  // Close the composer "+" attachment popover on outside click or Escape.
+  useEffect(() => {
+    if (!attachMenuOpen) return
+    function onPointerDown(e: MouseEvent) {
+      if (attachWrapRef.current && !attachWrapRef.current.contains(e.target as Node)) {
+        setAttachMenuOpen(false)
+      }
+    }
+    function onKeyDown(e: globalThis.KeyboardEvent) {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.preventDefault()
+        setAttachMenuOpen(false)
+        plusBtnRef.current?.focus()
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [attachMenuOpen])
 
   function scrollToBottom() {
     const el = scrollRef.current
@@ -259,12 +302,12 @@ export function ChatPane({
     }
   }, [messages, convId, me.id])
 
-  // Auto-resize composer textarea cleanly.
+  // Auto-resize composer textarea cleanly while keeping single-line height symmetric (34px).
   useEffect(() => {
     const ta = textareaRef.current
     if (!ta) return
     ta.style.height = 'auto'
-    ta.style.height = `${Math.min(ta.scrollHeight, 148)}px`
+    ta.style.height = `${Math.min(Math.max(ta.scrollHeight, 34), 148)}px`
   }, [draft])
 
   function selectImageFile(file: File | null) {
@@ -398,17 +441,43 @@ export function ChatPane({
   if (!conversation) {
     return (
       <main className="chat-stage" aria-label="Message panel">
+        {sidebarCollapsed && (
+          <div className="chat-floating-chrome empty-chrome">
+            <div className="float-corner float-corner-left">
+              <button
+                id="expand-sidebar-btn"
+                type="button"
+                className="float-glass-btn desktop-only-btn"
+                aria-label="Show sidebar"
+                title={`Show sidebar (${EXPAND_SHORTCUT})`}
+                onClick={onToggleSidebar}
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.95"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <line x1="9" y1="3" x2="9" y2="21" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        )}
         <div className="chat-empty-state">
-          <img
-            src="./icon.svg"
-            alt=""
-            style={{ width: 48, height: 48, borderRadius: 12, opacity: 0.9 }}
-          />
-          <h1>Pick a conversation</h1>
-          <p>
-            Select a thread on the left, click <strong>+ New</strong> for a 1-1 message, or click{' '}
-            <strong>+ New Group</strong> to start a group chat.
-          </p>
+          <div className="chat-empty-glyph" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M12 3C6.48 3 2 6.86 2 11.6c0 2.55 1.29 4.84 3.35 6.42-.16 1.15-.63 2.15-1.26 2.95a.45.45 0 0 0 .37.73c1.82-.05 3.45-.72 4.62-1.45.93.24 1.91.37 2.92.37 5.52 0 10-3.86 10-8.62C22 6.86 17.52 3 12 3Z" />
+            </svg>
+          </div>
+          <h1>Select a conversation</h1>
+          <p>Choose a thread from the sidebar or start a new direct or group message.</p>
         </div>
       </main>
     )
@@ -416,119 +485,25 @@ export function ChatPane({
 
   const isGroup = isGroupConversation(conversation)
   const peerName = isGroup ? groupNameFor(conversation) : peerNameFor(conversation, me.id, usersById)
-  const displayTitle = isGroup ? peerName : `@${peerName}`
-  const peerTone = avatarTone(isGroup ? `group:${conversation.id}:${peerName}` : peerName)
-  const memberCount = conversation.members.length
-  const totalSeq = Math.max(
-    conversation.last_seq,
-    messages.reduce((m, x) => Math.max(m, x.seq), 0),
-  )
+  const displayTitle = peerName
 
   return (
-    <main className="chat-stage" aria-label={isGroup ? `Group chat ${peerName}` : `Chat with ${peerName}`}>
-      <header className="chat-header">
-        <div className="chat-header-left">
+    <main
+      className="chat-stage"
+      aria-label={isGroup ? `Group chat ${peerName}` : `Chat with ${peerName}`}
+    >
+      <header className="chat-floating-chrome">
+        <div className="float-corner float-corner-left">
           <button
             id="mobile-back-btn"
             type="button"
-            className="icon-btn mobile-back-btn"
+            className="float-glass-btn mobile-back-btn"
             aria-label="Back to conversations"
             onClick={onBackMobile}
           >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M15 18l-6-6 6-6" />
-            </svg>
-          </button>
-
-          <div
-            className={`avatar avatar-md ${isGroup ? 'avatar-group' : ''}`}
-            style={{ background: peerTone.bg, color: peerTone.fg }}
-            aria-hidden="true"
-          >
-            {initialsFor(peerName)}
-            {isGroup && (
-              <span className="avatar-group-pip">
-                <svg
-                  width="9"
-                  height="9"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.6"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                  <circle cx="9" cy="7" r="4" />
-                  <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-                  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                </svg>
-              </span>
-            )}
-          </div>
-          <div style={{ minWidth: 0 }}>
-            <h1 className="chat-peer-title">{displayTitle}</h1>
-            {isGroup ? (
-              <button
-                id="chat-group-subtitle-btn"
-                type="button"
-                className="chat-peer-meta chat-peer-meta-btn"
-                onClick={onOpenGroupInfo}
-              >
-                {memberCount} {memberCount === 1 ? 'member' : 'members'}
-                {totalSeq > 0 ? ` · ${totalSeq} ${totalSeq === 1 ? 'message' : 'messages'}` : ''}
-              </button>
-            ) : (
-              <div className="chat-peer-meta">
-                Direct message
-                {totalSeq > 0 ? ` · ${totalSeq} ${totalSeq === 1 ? 'message' : 'messages'}` : ''}
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="chat-header-actions">
-          {isGroup && (
-            <button
-              id="open-group-info-btn"
-              type="button"
-              className="btn btn-ghost chat-info-btn"
-              aria-label="Open group info"
-              aria-expanded={groupInfoOpen}
-              onClick={onOpenGroupInfo}
-            >
-              <svg
-                width="15"
-                height="15"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.1"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                <circle cx="9" cy="7" r="4" />
-                <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-              </svg>
-              <span>Info</span>
-            </button>
-          )}
-          <button
-            id="refresh-messages-btn"
-            type="button"
-            className="btn btn-ghost chat-refresh-btn"
-            title="Reload latest messages from the server"
-            aria-label={loadingHistory ? 'Refreshing messages' : 'Refresh messages'}
-            disabled={loadingHistory}
-            onClick={() => void onRefresh()}
-          >
             <svg
-              className={loadingHistory ? 'spin' : undefined}
-              width="14"
-              height="14"
+              width="19"
+              height="19"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -537,10 +512,113 @@ export function ChatPane({
               strokeLinejoin="round"
               aria-hidden="true"
             >
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+          </button>
+
+          {sidebarCollapsed && (
+            <button
+              id="expand-sidebar-btn"
+              type="button"
+              className="float-glass-btn desktop-only-btn"
+              aria-label="Show sidebar"
+              title={`Show sidebar (${EXPAND_SHORTCUT})`}
+              onClick={onToggleSidebar}
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.95"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <line x1="9" y1="3" x2="9" y2="21" />
+              </svg>
+            </button>
+          )}
+        </div>
+
+        {isGroup ? (
+          <button
+            id="open-group-info-btn"
+            type="button"
+            className="float-identity interactive"
+            aria-label={`Open group info for ${displayTitle}`}
+            aria-expanded={groupInfoOpen}
+            onClick={onOpenGroupInfo}
+          >
+            <span className="float-emblem">
+              <ConversationAvatar
+                conversation={conversation}
+                meId={me.id}
+                usersById={usersById}
+                size="lg"
+              />
+            </span>
+            <h1 className="float-label-pill">
+              <span className="float-label-text">{displayTitle}</span>
+              <svg
+                className="float-label-chev"
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9 18l6-6-6-6" />
+              </svg>
+            </h1>
+          </button>
+        ) : (
+          <div className="float-identity">
+            <span className="float-emblem">
+              <ConversationAvatar
+                conversation={conversation}
+                meId={me.id}
+                usersById={usersById}
+                size="lg"
+              />
+            </span>
+            <h1 className="float-label-pill">
+              <span className="float-label-text">{displayTitle}</span>
+            </h1>
+          </div>
+        )}
+
+        <div className="float-corner float-corner-right">
+          <button
+            id="refresh-messages-btn"
+            type="button"
+            className="float-glass-btn subtle"
+            title="Reload latest messages"
+            aria-label={loadingHistory ? 'Refreshing messages' : 'Refresh messages'}
+            disabled={loadingHistory}
+            onClick={() => void onRefresh()}
+          >
+            <svg
+              className={loadingHistory ? 'spin' : undefined}
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
               <path d="M21 12a9 9 0 1 1-2.64-6.36" />
               <path d="M21 3v6h-6" />
             </svg>
-            <span>{loadingHistory ? 'Refreshing…' : 'Refresh'}</span>
           </button>
         </div>
       </header>
@@ -555,198 +633,191 @@ export function ChatPane({
           ref={scrollRef}
           onScroll={handleScroll}
           role="region"
-          aria-label={isGroup ? `Messages in ${peerName}` : `Messages with @${peerName}`}
+          aria-label={isGroup ? `Messages in ${peerName}` : `Messages with ${peerName}`}
           tabIndex={0}
         >
-          {hasMore && (
-            <div className="load-older-wrap">
-              <button
-                id="load-older-btn"
-                type="button"
-                className="btn btn-secondary"
-                style={{ fontSize: '12.5px', padding: '7px 12px' }}
-                disabled={loadingOlder}
-                onClick={() => void handleLoadOlderClick()}
-              >
-                {loadingOlder ? 'Loading…' : 'Load older messages'}
-              </button>
-            </div>
-          )}
-
-          {olderError && (
-            <div className="inline-error" role="alert">
-              <span>{olderError}</span>
-            </div>
-          )}
-
-          {historyError && (
-            <div className="inline-error" role="alert">
-              <span>{historyError}</span>
-              <button
-                id="history-retry-btn"
-                type="button"
-                className="link-btn"
-                disabled={loadingHistory}
-                onClick={() => void onRefresh()}
-              >
-                {loadingHistory ? 'Retrying…' : 'Retry'}
-              </button>
-            </div>
-          )}
-
-          {loadingHistory && messages.length === 0 ? (
-            <div className="chat-empty-state">
-              <p>Loading message history…</p>
-            </div>
-          ) : messages.length === 0 ? (
-            historyError ? null : (
-              <div className="chat-empty-state">
-                <p>
-                  No messages yet. Say hello to <strong>{displayTitle}</strong> to start the
-                  conversation.
-                </p>
+          <div className="messages-inner">
+            {hasMore && (
+              <div className="load-older-wrap">
+                <button
+                  id="load-older-btn"
+                  type="button"
+                  className="btn btn-secondary load-older-btn"
+                  disabled={loadingOlder}
+                  onClick={() => void handleLoadOlderClick()}
+                >
+                  {loadingOlder ? 'Loading…' : 'Load older messages'}
+                </button>
               </div>
-            )
-          ) : (
-            messages.map((msg, idx) => {
-              const outgoing = msg.sender_id === me.id
-              const prev = idx > 0 ? (messages[idx - 1] ?? null) : null
-              const next = idx + 1 < messages.length ? (messages[idx + 1] ?? null) : null
-              const currDate = new Date(msg.created_at)
-              const prevDate = prev ? new Date(prev.created_at) : null
-              const showDateDivider =
-                !Number.isNaN(currDate.getTime()) &&
-                (!prevDate ||
-                  Number.isNaN(prevDate.getTime()) ||
-                  !isSameCalendarDay(prevDate, currDate))
-              const dateLabel = showDateDivider ? formatDateDivider(msg.created_at) : ''
+            )}
 
-              const groupedPrev = shouldGroupWithPrevious(prev, msg)
-              const groupedNext = next ? shouldGroupWithPrevious(msg, next) : false
-              const showMeta = shouldShowMessageMeta(msg, next)
-              const groupGap = !showDateDivider && prev !== null && !groupedPrev
-              const failed = msg.local_status === 'failed'
-              const senderName = usernameFor(msg.sender_id, usersById)
-              const showSenderHeader = isGroup && !outgoing && !groupedPrev
-              const senderTone = showSenderHeader ? avatarTone(senderName) : null
+            {olderError && (
+              <div className="inline-error" role="alert">
+                <span>{olderError}</span>
+              </div>
+            )}
 
-              const clusterClass =
-                groupedPrev && groupedNext
-                  ? 'cluster-mid'
-                  : groupedPrev
-                    ? 'cluster-end'
-                    : groupedNext
-                      ? 'cluster-start'
-                      : 'cluster-single'
+            {historyError && (
+              <div className="inline-error" role="alert">
+                <span>{historyError}</span>
+                <button
+                  id="history-retry-btn"
+                  type="button"
+                  className="link-btn"
+                  disabled={loadingHistory}
+                  onClick={() => void onRefresh()}
+                >
+                  {loadingHistory ? 'Retrying…' : 'Retry'}
+                </button>
+              </div>
+            )}
 
-              let receipt: ReactNode = null
-              let receiptClass = 'msg-receipt'
-              if (outgoing) {
-                if (failed) {
-                  receipt = msg.local_error ? `Failed: ${msg.local_error}` : 'Failed'
-                  receiptClass += ' failed'
-                } else if (msg.local_status === 'sending') {
-                  receipt = 'Sending…'
-                } else if (!isGroup && msg.delivered_at) {
-                  receipt = (
-                    <>
-                      <span aria-hidden="true">✓✓ </span>Delivered
-                    </>
-                  )
-                  receiptClass += ' delivered'
-                } else if (!isGroup) {
-                  receipt = (
-                    <>
-                      <span aria-hidden="true">✓ </span>Sent
-                    </>
-                  )
+            {loadingHistory && messages.length === 0 ? (
+              <div className="chat-empty-state">
+                <p>Loading messages…</p>
+              </div>
+            ) : messages.length === 0 ? (
+              historyError ? null : (
+                <div className="chat-empty-state">
+                  <p>
+                    No messages yet. Say hello to <strong>{displayTitle}</strong>.
+                  </p>
+                </div>
+              )
+            ) : (
+              messages.map((msg, idx) => {
+                const outgoing = msg.sender_id === me.id
+                const prev = idx > 0 ? (messages[idx - 1] ?? null) : null
+                const next = idx + 1 < messages.length ? (messages[idx + 1] ?? null) : null
+                const currDate = new Date(msg.created_at)
+                const prevDate = prev ? new Date(prev.created_at) : null
+                const showDateDivider =
+                  !Number.isNaN(currDate.getTime()) &&
+                  (!prevDate ||
+                    Number.isNaN(prevDate.getTime()) ||
+                    !isSameCalendarDay(prevDate, currDate))
+                const dateLabel = showDateDivider ? formatDateDivider(msg.created_at) : ''
+
+                const groupedPrev = shouldGroupWithPrevious(prev, msg)
+                const groupedNext = next ? shouldGroupWithPrevious(msg, next) : false
+                const showMeta = shouldShowMessageMeta(msg, next)
+                const groupGap = !showDateDivider && prev !== null && !groupedPrev
+                const failed = msg.local_status === 'failed'
+                const senderName = usernameFor(msg.sender_id, usersById)
+                const showSenderHeader = isGroup && !outgoing && !groupedPrev
+                const senderTone = showSenderHeader ? avatarTone(senderName) : null
+
+                const clusterClass =
+                  groupedPrev && groupedNext
+                    ? 'cluster-mid'
+                    : groupedPrev
+                      ? 'cluster-end'
+                      : groupedNext
+                        ? 'cluster-start'
+                        : 'cluster-single'
+
+                let receipt: ReactNode = null
+                let receiptClass = 'msg-receipt'
+                if (outgoing) {
+                  if (failed) {
+                    receipt = msg.local_error ? `Failed: ${msg.local_error}` : 'Failed'
+                    receiptClass += ' failed'
+                  } else if (msg.local_status === 'sending') {
+                    receipt = 'Sending…'
+                  } else if (!isGroup && msg.delivered_at) {
+                    receipt = 'Delivered'
+                    receiptClass += ' delivered'
+                  } else if (!isGroup) {
+                    receipt = 'Sent'
+                  }
                 }
-              }
 
-              const timeLabel = formatTimeShort(msg.created_at)
-              const bubbleTitle = msg.seq > 0 ? `${timeLabel} · #${msg.seq}` : timeLabel
+                const timeLabel = formatTimeShort(msg.created_at)
 
-              return (
-                <Fragment key={msg.client_msg_id ?? msg.id}>
-                  {showDateDivider && dateLabel && (
-                    <div className="date-divider" role="separator" aria-label={dateLabel}>
-                      <span>{dateLabel}</span>
-                    </div>
-                  )}
-                  <div
-                    className={[
-                      'msg-row',
-                      outgoing ? 'outgoing' : 'incoming',
-                      clusterClass,
-                      groupGap ? 'group-gap' : '',
-                      groupedPrev ? 'grouped' : '',
-                      msg.local_status === 'sending' ? 'sending' : '',
-                      failed ? 'failed' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' ')}
-                  >
-                    {showSenderHeader && senderTone && (
-                      <div className="msg-sender-header" aria-hidden="true">
-                        <span
-                          className="avatar avatar-xs"
-                          style={{ background: senderTone.bg, color: senderTone.fg }}
-                        >
-                          {initialsFor(senderName)}
-                        </span>
-                        <span className="msg-sender-name">@{senderName}</span>
+                return (
+                  <Fragment key={msg.client_msg_id ?? msg.id}>
+                    {showDateDivider && dateLabel && (
+                      <div className="date-divider" role="separator" aria-label={dateLabel}>
+                        <span>{dateLabel}</span>
                       </div>
                     )}
                     <div
-                      className={`msg-bubble${msg.attachment ? ' has-attachment' : ''}`}
-                      title={bubbleTitle}
+                      className={[
+                        'msg-row',
+                        outgoing ? 'outgoing' : 'incoming',
+                        clusterClass,
+                        groupGap ? 'group-gap' : '',
+                        groupedPrev ? 'grouped' : '',
+                        msg.local_status === 'sending' ? 'sending' : '',
+                        failed ? 'failed' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')}
                     >
-                      <span className="sr-only">
-                        {outgoing ? 'You: ' : `@${senderName}: `}
-                      </span>
-                      {msg.attachment && (
-                        <AttachmentImage
-                          attachment={msg.attachment}
-                          fetchAttachment={fetchAttachment}
-                        />
-                      )}
-                      {msg.body && <div className="msg-text">{msg.body}</div>}
-                      {!showMeta && timeLabel && (
-                        <span className="sr-only"> ({timeLabel})</span>
-                      )}
-                    </div>
-                    {showMeta && (
-                      <div className="msg-meta">
-                        <time dateTime={msg.created_at}>{timeLabel}</time>
-                        {msg.seq > 0 && <span className="mono">#{msg.seq}</span>}
-                        {outgoing && receipt && <span className={receiptClass}>{receipt}</span>}
-                        {outgoing && failed && (
-                          <span className="msg-actions">
-                            <button
-                              type="button"
-                              className="link-btn"
-                              disabled={retryingId === msg.id}
-                              onClick={() => void handleRetry(msg)}
-                            >
-                              {retryingId === msg.id ? 'Retrying…' : 'Retry'}
-                            </button>
-                            <button
-                              type="button"
-                              className="link-btn danger"
-                              disabled={retryingId === msg.id}
-                              onClick={() => onDiscardMessage(msg.id)}
-                            >
-                              Discard
-                            </button>
+                      {showSenderHeader && senderTone && (
+                        <div className="msg-sender-header" aria-hidden="true">
+                          <span
+                            className="avatar avatar-xs"
+                            style={{ background: senderTone.bg, color: senderTone.fg }}
+                          >
+                            {initialsFor(senderName)}
                           </span>
+                          <span className="msg-sender-name">{senderName}</span>
+                        </div>
+                      )}
+                      <div
+                        className={`msg-bubble${msg.attachment ? ' has-attachment' : ''}`}
+                        title={timeLabel}
+                      >
+                        <span className="sr-only">
+                          {outgoing ? 'You: ' : `${senderName}: `}
+                        </span>
+                        {msg.attachment && (
+                          <AttachmentImage
+                            attachment={msg.attachment}
+                            fetchAttachment={fetchAttachment}
+                            onImageLoad={() => {
+                              if (isNearBottomRef.current) scrollToBottom()
+                            }}
+                          />
+                        )}
+                        {msg.body && <div className="msg-text">{msg.body}</div>}
+                        {!showMeta && timeLabel && (
+                          <span className="sr-only"> ({timeLabel})</span>
                         )}
                       </div>
-                    )}
-                  </div>
-                </Fragment>
-              )
-            })
-          )}
+                      {showMeta && (
+                        <div className="msg-meta">
+                          <time dateTime={msg.created_at}>{timeLabel}</time>
+                          {outgoing && receipt && <span className={receiptClass}>{receipt}</span>}
+                          {outgoing && failed && (
+                            <span className="msg-actions">
+                              <button
+                                type="button"
+                                className="link-btn"
+                                disabled={retryingId === msg.id}
+                                onClick={() => void handleRetry(msg)}
+                              >
+                                {retryingId === msg.id ? 'Retrying…' : 'Retry'}
+                              </button>
+                              <button
+                                type="button"
+                                className="link-btn danger"
+                                disabled={retryingId === msg.id}
+                                onClick={() => onDiscardMessage(msg.id)}
+                              >
+                                Discard
+                              </button>
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </Fragment>
+                )
+              })
+            )}
+          </div>
         </div>
 
         {showJump && (
@@ -762,113 +833,171 @@ export function ChatPane({
       </div>
 
       <div className="composer-wrap">
-        {sendError && (
-          <div
-            className="alert alert-error"
-            role="alert"
-            style={{ marginBottom: 10 }}
-          >
-            {sendError}
+        <div className="composer-inner">
+          {sendError && (
+            <div className="alert alert-error composer-alert" role="alert">
+              {sendError}
+            </div>
+          )}
+
+          {pendingAttachment && (
+            <div className="composer-attachment-bar">
+              <img
+                src={pendingAttachment.previewUrl}
+                alt={pendingAttachment.file.name}
+                className="composer-attachment-thumb"
+              />
+              <div className="composer-attachment-info">
+                <span className="composer-attachment-name">{pendingAttachment.file.name}</span>
+                <span className="composer-attachment-size">
+                  {formatBytes(pendingAttachment.file.size)}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="composer-attachment-remove"
+                aria-label="Remove attached image"
+                disabled={uploadingImage}
+                onClick={() => setPendingFile(null)}
+              >
+                ×
+              </button>
+            </div>
+          )}
+
+          <div ref={attachWrapRef} className="composer-shell">
+            {attachMenuOpen && (
+              <div
+                id="composer-attach-menu"
+                className="composer-attach-menu"
+                role="menu"
+                aria-label="Add attachment"
+              >
+                <button
+                  id="attach-image-btn"
+                  type="button"
+                  role="menuitem"
+                  className="composer-attach-item"
+                  disabled={uploadingImage}
+                  onClick={() => {
+                    setAttachMenuOpen(false)
+                    fileInputRef.current?.click()
+                  }}
+                >
+                  <span className="composer-attach-item-icon" aria-hidden="true">
+                    <svg
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                      <circle cx="8.5" cy="8.5" r="1.5" />
+                      <polyline points="21 15 16 10 5 21" />
+                    </svg>
+                  </span>
+                  <span className="composer-attach-item-copy">
+                    <span className="composer-attach-item-title">Upload image</span>
+                    <span className="composer-attach-item-sub">
+                      PNG, JPEG, GIF, WebP · up to 10 MB
+                    </span>
+                  </span>
+                </button>
+              </div>
+            )}
+
+            <form className="composer-box" onSubmit={handleFormSubmit}>
+              <input
+                ref={fileInputRef}
+                id="image-upload-input"
+                type="file"
+                accept="image/png,image/jpeg,image/gif,image/webp"
+                className="sr-only"
+                onChange={handleFileChange}
+              />
+              <button
+                ref={plusBtnRef}
+                id="composer-plus-btn"
+                type="button"
+                className={`composer-plus ${attachMenuOpen ? 'open' : ''}`}
+                aria-label="Add attachment"
+                aria-haspopup="menu"
+                aria-expanded={attachMenuOpen}
+                aria-controls="composer-attach-menu"
+                title="Add attachment"
+                disabled={uploadingImage}
+                onClick={() => setAttachMenuOpen((v) => !v)}
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.3"
+                  strokeLinecap="round"
+                  aria-hidden="true"
+                >
+                  <line x1="12" y1="5" x2="12" y2="19" />
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                </svg>
+              </button>
+              <textarea
+                id="message-composer-input"
+                ref={textareaRef}
+                className="composer-input"
+                rows={1}
+                placeholder={
+                  pendingAttachment
+                    ? `Add a caption for ${displayTitle}…`
+                    : `Message ${displayTitle}`
+                }
+                value={draft}
+                enterKeyHint="send"
+                aria-label={`Message ${displayTitle}`}
+                aria-invalid={overLimit ? true : undefined}
+                onChange={(e) => {
+                  onDraftChange(e.target.value)
+                  if (sendError) setSendError(null)
+                }}
+                onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
+              />
+              <button
+                id="send-message-btn"
+                type="submit"
+                className="composer-send"
+                aria-label={uploadingImage ? 'Sending image' : 'Send message'}
+                disabled={uploadingImage || (!draft.trim() && !pendingAttachment) || overLimit}
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 19V5" />
+                  <path d="M5 12l7-7 7 7" />
+                </svg>
+              </button>
+            </form>
           </div>
-        )}
-        {pendingAttachment && (
-          <div className="composer-attachment-bar">
-            <img
-              src={pendingAttachment.previewUrl}
-              alt={pendingAttachment.file.name}
-              className="composer-attachment-thumb"
-            />
-            <div className="composer-attachment-info">
-              <span className="composer-attachment-name">{pendingAttachment.file.name}</span>
-              <span className="composer-attachment-size">
-                {formatBytes(pendingAttachment.file.size)}
+
+          {byteLen > 12000 && (
+            <div className="composer-limit-row">
+              <span className={`mono ${overLimit ? 'over-limit' : ''}`}>
+                {byteLen} / {MAX_MESSAGE_BYTES} B
               </span>
             </div>
-            <button
-              type="button"
-              className="composer-attachment-remove"
-              aria-label="Remove attached image"
-              disabled={uploadingImage}
-              onClick={() => setPendingFile(null)}
-            >
-              ×
-            </button>
-          </div>
-        )}
-        <form className="composer-box" onSubmit={handleFormSubmit}>
-          <input
-            ref={fileInputRef}
-            id="image-upload-input"
-            type="file"
-            accept="image/png,image/jpeg,image/gif,image/webp"
-            className="sr-only"
-            onChange={handleFileChange}
-          />
-          <button
-            id="attach-image-btn"
-            type="button"
-            className="composer-attach"
-            aria-label="Attach image"
-            title="Attach image (PNG, JPEG, GIF, WebP up to 10 MB)"
-            disabled={uploadingImage}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-              <circle cx="8.5" cy="8.5" r="1.5" />
-              <polyline points="21 15 16 10 5 21" />
-            </svg>
-          </button>
-          <textarea
-            id="message-composer-input"
-            ref={textareaRef}
-            className="composer-input"
-            rows={1}
-            placeholder={
-              pendingAttachment
-                ? `Add a caption for ${displayTitle} (optional)…`
-                : `Message ${displayTitle}…`
-            }
-            value={draft}
-            enterKeyHint="send"
-            aria-label={`Message ${displayTitle}`}
-            aria-invalid={overLimit ? true : undefined}
-            onChange={(e) => {
-              onDraftChange(e.target.value)
-              if (sendError) setSendError(null)
-            }}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-          />
-          <button
-            id="send-message-btn"
-            type="submit"
-            className="composer-send"
-            aria-label={uploadingImage ? 'Sending image' : 'Send message'}
-            disabled={uploadingImage || (!draft.trim() && !pendingAttachment) || overLimit}
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M22 2L11 13" />
-              <path d="M22 2L15 22L11 13L2 9L22 2Z" />
-            </svg>
-          </button>
-        </form>
-        <div className="composer-footer">
-          <span className="kbd-hint">Enter to send · Shift+Enter for new line</span>
-          {byteLen > 12000 && (
-            <span className={`mono ${overLimit ? 'over-limit' : ''}`}>
-              {byteLen} / {MAX_MESSAGE_BYTES} B
-            </span>
           )}
         </div>
       </div>

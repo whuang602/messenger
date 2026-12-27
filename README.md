@@ -1,6 +1,14 @@
 # Messenger
 
-A fast, real-time **1-1 and group chat server** written in Rust (`axum` + `tokio`), paired with a responsive **React/TypeScript web app** and a native **Rust CLI (`messenger`)**.
+**Private messaging you actually own.** A fast, real-time 1-1 and group chat server written in Rust (`axum` + `tokio`), paired with a minimal **Desktop & Mobile web app** and a native **Rust CLI (`messenger`)** — all synced live over one unified API.
+
+![Messenger live demo across Desktop Web, Mobile Web, and Native Rust CLI](docs/surfaces-demo.gif)
+
+### Three Surfaces. One Live Thread.
+
+- **Desktop Web** — Floating canvas layout with a collapsible sidebar (`⌘\`), translucent floating chat header, Light/Dark mode, 7 customizable accent colors, lossless image sharing, and a single Settings gear (`⚙`) keeping developer tools neatly out of the way.
+- **Mobile Web** — Frameless, distraction-free experience tuned for thumbs, software keyboards, and narrow viewports — zero external fonts, zero trackers, installable straight to your home screen.
+- **Native Rust CLI (`messenger`)** — Send text or byte-exact images (`--image`), manage groups, watch live streams, and audit storage right from your terminal.
 
 Every write is persisted to **PostgreSQL** (source of truth) and mirrored **1-for-1** into [`whuang602/database`](https://github.com/whuang602/database) (`db-engine` v0.2, Format v2) for backup and continuous parity validation against our external custom database engine.
 
