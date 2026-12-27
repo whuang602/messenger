@@ -31,12 +31,12 @@ export function safeStorageRemove(storage: Storage, key: string): void {
 }
 
 const AVATAR_PALETTE = [
-  { bg: 'hsl(166, 36%, 90%)', fg: 'hsl(168, 72%, 22%)' },
-  { bg: 'hsl(204, 42%, 91%)', fg: 'hsl(206, 68%, 26%)' },
-  { bg: 'hsl(28, 52%, 91%)', fg: 'hsl(24, 68%, 28%)' },
-  { bg: 'hsl(345, 38%, 92%)', fg: 'hsl(345, 58%, 30%)' },
-  { bg: 'hsl(92, 32%, 90%)', fg: 'hsl(100, 52%, 24%)' },
-  { bg: 'hsl(42, 48%, 90%)', fg: 'hsl(36, 68%, 26%)' },
+  { bg: 'var(--avatar-0-bg)', fg: 'var(--avatar-0-fg)' },
+  { bg: 'var(--avatar-1-bg)', fg: 'var(--avatar-1-fg)' },
+  { bg: 'var(--avatar-2-bg)', fg: 'var(--avatar-2-fg)' },
+  { bg: 'var(--avatar-3-bg)', fg: 'var(--avatar-3-fg)' },
+  { bg: 'var(--avatar-4-bg)', fg: 'var(--avatar-4-fg)' },
+  { bg: 'var(--avatar-5-bg)', fg: 'var(--avatar-5-fg)' },
 ]
 
 export function avatarTone(seed: string): { bg: string; fg: string } {

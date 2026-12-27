@@ -5,6 +5,7 @@ import { GroupInfoDrawer } from './components/GroupInfoDrawer'
 import { GroupModal } from './components/GroupModal'
 import { ParityDrawer } from './components/ParityDrawer'
 import { Sidebar } from './components/Sidebar'
+import { useAppearance } from './hooks/useAppearance'
 import { useConversations } from './hooks/useConversations'
 import type { ConversationsMessagesBridge } from './hooks/useConversations'
 import { useMessages } from './hooks/useMessages'
@@ -16,6 +17,7 @@ import { hasOlderMessages, isGroupConversation } from './utils'
 import type { MessengerSocket } from './ws'
 
 export function App() {
+  const appearance = useAppearance()
   const socketRef = useRef<MessengerSocket | null>(null)
   const sessionTeardownRef = useRef<() => void>(() => {})
   const navCallbacksRef = useRef<MobileNavigationCallbacks>({
@@ -112,6 +114,11 @@ export function App() {
     return (
       <AuthView
         serverUrl={session.serverUrl}
+        themeMode={appearance.themeMode}
+        resolvedTheme={appearance.resolvedTheme}
+        accent={appearance.accent}
+        onThemeModeChange={appearance.setThemeMode}
+        onAccentChange={appearance.setAccent}
         onServerUrlChange={session.handleServerUrlChange}
         onAuthenticated={session.handleAuthenticated}
       />
@@ -123,7 +130,15 @@ export function App() {
   const selectedMessages = selectedConv ? (msgs.messagesByConv[selectedConv.id] ?? []) : []
 
   return (
-    <div className={`workspace ${nav.mobileChatOpen ? 'mobile-chat-open' : ''}`}>
+    <div
+      className={[
+        'workspace',
+        nav.mobileChatOpen ? 'mobile-chat-open' : '',
+        nav.sidebarCollapsed ? 'sidebar-collapsed' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
       <div className="workspace-content" inert={nav.anyOverlayOpen || undefined}>
         <Sidebar
           key={activeSession.user.id}
@@ -136,7 +151,13 @@ export function App() {
           messagesByConv={msgs.messagesByConv}
           draftsByConv={convs.draftsByConv}
           unreadByConv={convs.unreadByConv}
+          themeMode={appearance.themeMode}
+          resolvedTheme={appearance.resolvedTheme}
+          accent={appearance.accent}
           searchInputRef={nav.sidebarSearchRef}
+          onThemeModeChange={appearance.setThemeMode}
+          onAccentChange={appearance.setAccent}
+          onToggleCollapse={nav.toggleSidebarCollapsed}
           onSelectConversation={convs.handleSelectConversation}
           onStartDirectChat={convs.handleStartDirectChat}
           onOpenCreateGroup={nav.handleOpenGroupModal}
@@ -162,6 +183,8 @@ export function App() {
           loadingOlder={selectedConv ? Boolean(msgs.loadingOlderByConv[selectedConv.id]) : false}
           historyError={selectedConv ? (msgs.historyErrorByConv[selectedConv.id] ?? null) : null}
           groupInfoOpen={nav.groupInfoOpen}
+          sidebarCollapsed={nav.sidebarCollapsed}
+          onToggleSidebar={nav.toggleSidebarCollapsed}
           onDraftChange={(val) => {
             if (selectedConv) convs.handleDraftChange(selectedConv.id, val)
           }}

@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
+import { safeStorageGet, safeStorageSet } from '../utils'
 import { isMobileLayout } from './helpers'
+
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'messenger.sidebar_collapsed'
+
+function readStoredSidebarCollapsed(): boolean {
+  if (typeof window === 'undefined') return false
+  return safeStorageGet(window.localStorage, SIDEBAR_COLLAPSED_STORAGE_KEY) === '1'
+}
 
 export interface MobileNavigationCallbacks {
   getSelectedConvId: () => string | null
@@ -16,12 +24,14 @@ export interface UseMobileNavigationOptions {
 
 export interface MobileNavigationController {
   mobileChatOpen: boolean
+  sidebarCollapsed: boolean
   parityOpen: boolean
   groupModalOpen: boolean
   groupInfoOpen: boolean
   anyOverlayOpen: boolean
   sidebarSearchRef: RefObject<HTMLInputElement | null>
   isChatPaneVisible: () => boolean
+  toggleSidebarCollapsed: () => void
   openMobileChatForSelection: (changed: boolean) => void
   closeGroupModalForCreatedGroup: () => void
   closeActiveConversationNavigation: () => void
@@ -40,12 +50,14 @@ export function useMobileNavigation({
   callbacksRef,
 }: UseMobileNavigationOptions): MobileNavigationController {
   const [mobileChatOpen, setMobileChatOpen] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(readStoredSidebarCollapsed)
   const [parityOpen, setParityOpen] = useState(false)
   const [groupModalOpen, setGroupModalOpen] = useState(false)
   const [groupInfoOpen, setGroupInfoOpen] = useState(false)
 
   const sidebarSearchRef = useRef<HTMLInputElement | null>(null)
   const mobileChatOpenRef = useRef(false)
+  const sidebarCollapsedRef = useRef(sidebarCollapsed)
   const parityOpenRef = useRef(false)
   const groupModalOpenRef = useRef(false)
   const groupInfoOpenRef = useRef(false)
@@ -54,6 +66,22 @@ export function useMobileNavigation({
   const pushedGroupModalHistoryRef = useRef(false)
   const pushedGroupInfoHistoryRef = useRef(false)
   const ignoringProgrammaticPopRef = useRef(0)
+
+  useEffect(() => {
+    sidebarCollapsedRef.current = sidebarCollapsed
+  }, [sidebarCollapsed])
+
+  const setSidebarCollapsed = useCallback((next: boolean) => {
+    sidebarCollapsedRef.current = next
+    setSidebarCollapsedState(next)
+    if (typeof window !== 'undefined') {
+      safeStorageSet(window.localStorage, SIDEBAR_COLLAPSED_STORAGE_KEY, next ? '1' : '0')
+    }
+  }, [])
+
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed(!sidebarCollapsedRef.current)
+  }, [setSidebarCollapsed])
 
   useEffect(() => {
     mobileChatOpenRef.current = mobileChatOpen
@@ -342,13 +370,21 @@ export function useMobileNavigation({
     return () => window.removeEventListener('popstate', onPopState)
   }, [callbacksRef, focusConversationInSidebar])
 
-  // Global Cmd/Ctrl+K shortcut focuses conversation search (returning to sidebar on mobile).
+  // Global shortcuts: Cmd/Ctrl+K focuses conversation search (expanding sidebar or returning
+  // on mobile), and Cmd/Ctrl+\ toggles desktop sidebar collapse.
   useEffect(() => {
     if (!sessionToken) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
-      if (e.key.toLowerCase() !== 'k') return
       if (parityOpenRef.current || groupModalOpenRef.current || groupInfoOpenRef.current) return
+      const key = e.key.toLowerCase()
+      if (key === '\\') {
+        if (isMobileLayout()) return
+        e.preventDefault()
+        toggleSidebarCollapsed()
+        return
+      }
+      if (key !== 'k') return
       e.preventDefault()
       if (isMobileLayout() && mobileChatOpenRef.current) {
         mobileChatOpenRef.current = false
@@ -363,22 +399,32 @@ export function useMobileNavigation({
           sidebarSearchRef.current?.select()
         })
       } else {
-        sidebarSearchRef.current?.focus()
-        sidebarSearchRef.current?.select()
+        if (!isMobileLayout() && sidebarCollapsedRef.current) {
+          setSidebarCollapsed(false)
+          requestAnimationFrame(() => {
+            sidebarSearchRef.current?.focus()
+            sidebarSearchRef.current?.select()
+          })
+        } else {
+          sidebarSearchRef.current?.focus()
+          sidebarSearchRef.current?.select()
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [callbacksRef, popHistoryEntries, sessionToken])
+  }, [callbacksRef, popHistoryEntries, sessionToken, setSidebarCollapsed, toggleSidebarCollapsed])
 
   return {
     mobileChatOpen,
+    sidebarCollapsed,
     parityOpen,
     groupModalOpen,
     groupInfoOpen,
     anyOverlayOpen: parityOpen || groupModalOpen || groupInfoOpen,
     sidebarSearchRef,
     isChatPaneVisible,
+    toggleSidebarCollapsed,
     openMobileChatForSelection,
     closeGroupModalForCreatedGroup,
     closeActiveConversationNavigation,
