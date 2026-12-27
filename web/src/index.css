@@ -3003,7 +3003,8 @@ html.keyboard-open .composer-wrap {
     border: none;
   }
 
-  .desktop-only-btn {
+  .desktop-only-btn,
+  .kbd-shortcut {
     display: none !important;
   }
 
