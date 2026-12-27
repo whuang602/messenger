@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::hub::{ConnId, ConnectionHub};
 use crate::models::{ClientWsMessage, ServerWsMessage, User, utc_now_micros};
-use crate::routes::{AppState, SendMessageInput, extract_bearer_token};
+use super::{AppState, SendMessageInput, extract_bearer_token};
 
 const MAX_WS_MESSAGE_BYTES: usize = 32 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 32 * 1024;
