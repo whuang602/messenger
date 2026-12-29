@@ -22,7 +22,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = Config::from_env().map_err(|e| format!("configuration error: {e}"))?;
-    let tls_enabled = config.tls_cert_path.is_some() && config.tls_key_path.is_some();
+    let tls_enabled = config.tls_enabled();
+    let secure_cookies = config.effective_secure_cookies();
     let encryption_at_rest = config.data_cipher.is_some();
 
     let registration_mode = if !config.allow_registration {
@@ -43,11 +44,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         static_dir = ?config.static_dir.as_ref().map(|p| p.display().to_string()),
         backfill_custom_db_on_start = config.backfill_custom_db_on_start,
         tls_enabled,
+        secure_cookies,
         encryption_at_rest,
         registration_mode,
         max_messages_per_minute = config.max_messages_per_minute,
         max_attachments_per_minute = config.max_attachments_per_minute,
         max_total_attachment_bytes = config.max_total_attachment_bytes,
+        session_idle_ttl_days = config.session_idle_ttl_days,
         "starting messenger-server"
     );
 
@@ -90,7 +93,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.max_discrepancy_log,
         config.mirror_mode,
     )
-    .with_cipher(config.data_cipher);
+    .with_cipher(config.data_cipher)
+    .with_session_idle_ttl_days(config.session_idle_ttl_days);
     mirrored.migrate().await?;
 
     if config.backfill_custom_db_on_start {
@@ -117,11 +121,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState::with_admin_token(mirrored.clone(), config.admin_token)
         .with_tls_enabled(tls_enabled)
+        .with_secure_cookies(secure_cookies)
         .with_allow_registration(config.allow_registration)
         .with_registration_invite_code(config.registration_invite_code)
         .with_max_messages_per_minute(config.max_messages_per_minute)
         .with_max_attachments_per_minute(config.max_attachments_per_minute)
-        .with_max_total_attachment_bytes(config.max_total_attachment_bytes);
+        .with_max_total_attachment_bytes(config.max_total_attachment_bytes)
+        .with_session_idle_ttl_days(config.session_idle_ttl_days)
+        .with_allowed_origins(config.allowed_origins.clone());
     let shutdown_hub = state.hub.clone();
     crypto::warm_up_dummy_hash();
     let app = build_router_with_options(

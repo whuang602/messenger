@@ -68,8 +68,10 @@ pub async fn ws_handler(
     Query(query): Query<WsQuery>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
-    let (user, token_hash, expires_at) = if let Some(raw_token) = extract_bearer_token(&headers) {
-        state.authenticate_session(&raw_token).await?
+    let (user, token_hash, expires_at) = if let Some(raw_token) = extract_bearer_token(&headers)? {
+        let (user, _session_id, token_hash, expires_at) =
+            state.authenticate_session(&raw_token).await?;
+        (user, token_hash, expires_at)
     } else if let Some(ticket) = query
         .ticket
         .map(|t| t.trim().to_string())
@@ -126,9 +128,7 @@ async fn handle_socket(
     // Re-verify session existence and expiry AFTER registering in the hub so a logout
     // racing the HTTP 101 upgrade cannot leave a revoked socket open.
     let session_valid = match state.store.get_session(&session_token_hash).await {
-        Ok(Some(session)) => session
-            .expires_at
-            .is_some_and(|exp| exp > utc_now_micros()),
+        Ok(Some(session)) => !state.session_is_expired(&session, utc_now_micros()),
         Ok(None) => false,
         Err(err) => {
             tracing::warn!(

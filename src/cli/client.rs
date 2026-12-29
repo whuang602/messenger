@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderValue, SET_COOKIE};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -14,9 +14,13 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use crate::crypto::ensure_rustls_provider;
-use crate::models::{Conversation, ConversationSummary, Message, ReadCursor, User};
+use crate::models::{
+    Conversation, ConversationSummary, Message, ReadCursor, SessionInfo, User, normalize_username,
+};
 use crate::routes::{
-    AuthResponse, ConversationsListResponse, MessagesListResponse, UsersListResponse,
+    AdminRevokeSessionsResponse, AuthResponse, ChangePasswordResponse, ConversationsListResponse,
+    LogoutAllResponse, MessagesListResponse, SESSION_COOKIE_NAME, SessionsListResponse,
+    UsersListResponse,
 };
 use crate::storage::{AuditReport, ValidationStats};
 
@@ -177,7 +181,8 @@ impl ApiClient {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(format!("messenger-cli/{}", env!("CARGO_PKG_VERSION")));
 
         let ws_tls_config = if let Some(ca_path) = ca_cert {
             let pem_bytes = std::fs::read(ca_path).map_err(|err| {
@@ -319,6 +324,81 @@ impl ApiClient {
         let status = resp.status();
         if status.is_success() {
             return Ok(());
+        }
+        let text = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
+        Err(parse_error_body(status, &text))
+    }
+
+    pub async fn logout_all(
+        &self,
+        token: &str,
+        keep_current: bool,
+    ) -> Result<LogoutAllResponse, ClientError> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/auth/logout-all"))
+            .bearer_auth(token)
+            .json(&json!({ "keep_current": keep_current }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn change_password(
+        &self,
+        token: &str,
+        current_password: &str,
+        new_password: &str,
+        keep_current_session: bool,
+    ) -> Result<ChangePasswordResponse, ClientError> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/auth/change-password"))
+            .bearer_auth(token)
+            .json(&json!({
+                "current_password": current_password,
+                "new_password": new_password,
+                "keep_current_session": keep_current_session,
+            }))
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    pub async fn list_sessions(&self, token: &str) -> Result<Vec<SessionInfo>, ClientError> {
+        let resp = self
+            .http
+            .get(self.url("/api/v1/sessions"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        let list: SessionsListResponse = decode_json(resp).await?;
+        Ok(list.sessions)
+    }
+
+    /// Revokes a single session owned by the caller.
+    /// Returns `Ok(true)` if the server cleared the caller's current session cookie
+    /// (indicating the revoked session was the caller's active session).
+    pub async fn revoke_session(&self, token: &str, session_id: Uuid) -> Result<bool, ClientError> {
+        let resp = self
+            .http
+            .delete(self.url(&format!("/api/v1/sessions/{session_id}")))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        let status = resp.status();
+        if status.is_success() {
+            let cookie_prefix = format!("{SESSION_COOKIE_NAME}=");
+            let revoked_current = resp.headers().get_all(SET_COOKIE).iter().any(|val| {
+                val.to_str()
+                    .ok()
+                    .is_some_and(|s| s.starts_with(&cookie_prefix) && s.contains("Max-Age=0"))
+            });
+            return Ok(revoked_current);
         }
         let text = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
         Err(parse_error_body(status, &text))
@@ -710,6 +790,22 @@ impl ApiClient {
         decode_json(resp).await
     }
 
+    pub async fn admin_revoke_user_sessions(
+        &self,
+        admin_token: &str,
+        target: &str,
+    ) -> Result<AdminRevokeSessionsResponse, ClientError> {
+        let safe_target = normalize_admin_user_target(target)?;
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/admin/users/{safe_target}/revoke-sessions")))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
     /// Connects to `/ws` using `Authorization: Bearer <token>` (never puts the token in a query string).
     pub async fn connect_ws(&self, token: &str) -> Result<WsConnection, ClientError> {
         let ws_url = ws_url_for(&self.base_url)?;
@@ -811,6 +907,33 @@ fn parse_error_body(status: StatusCode, body: &str) -> ClientError {
     }
 }
 
+pub(crate) fn normalize_admin_user_target(raw: &str) -> Result<String, ClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::InvalidUrl("target user cannot be empty".into()));
+    }
+    if let Ok(user_id) = Uuid::parse_str(trimmed) {
+        return Ok(user_id.to_string());
+    }
+    let candidate = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if matches!(candidate, "." | "..") {
+        return Err(ClientError::InvalidUrl(
+            "target user cannot be '.' or '..'".into(),
+        ));
+    }
+    let normalized = normalize_username(candidate).map_err(ClientError::InvalidUrl)?;
+    if matches!(normalized.as_str(), "." | "..")
+        || normalized
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%'))
+    {
+        return Err(ClientError::InvalidUrl(
+            "target user contains disallowed path characters".into(),
+        ));
+    }
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,5 +973,44 @@ mod tests {
         assert!(!is_cleartext_non_loopback("https://chat.example.com"));
         assert!(is_cleartext_non_loopback("http://192.168.1.50:8080"));
         assert!(is_cleartext_non_loopback("http://chat.example.com"));
+    }
+
+    #[test]
+    fn validates_admin_user_targets() {
+        let uid = Uuid::new_v4();
+        assert_eq!(
+            normalize_admin_user_target(&uid.to_string()).unwrap(),
+            uid.to_string()
+        );
+        assert_eq!(normalize_admin_user_target("@Alice").unwrap(), "alice");
+        assert_eq!(normalize_admin_user_target("@username").unwrap(), "username");
+        assert_eq!(normalize_admin_user_target("username").unwrap(), "username");
+        assert_eq!(
+            normalize_admin_user_target("bob_1.2-3").unwrap(),
+            "bob_1.2-3"
+        );
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "@.",
+            "@..",
+            "@ ..",
+            "../foo",
+            "../other",
+            "user/extra",
+            "user\\extra",
+            "alice/revoke",
+            "user?x=1",
+            "alice?foo=bar",
+            "user#frag",
+            "user%2fbar",
+        ] {
+            assert!(
+                normalize_admin_user_target(bad).is_err(),
+                "expected target {bad:?} to be rejected"
+            );
+        }
     }
 }

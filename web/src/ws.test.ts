@@ -317,4 +317,54 @@ describe('MessengerSocket', () => {
     assert.equal(MockWebSocket.instances[0].url, 'ws://h:8080/ws?ticket=tkt-after-timeout')
     sock.close()
   })
+
+  it('mints WS tickets via cookie auth (credentials: include, no Bearer header) when token is null', async () => {
+    const realFetch = globalThis.fetch
+    const realWindow = (globalThis as { window?: unknown }).window
+    const fetchCalls: Array<{ url: string; init: RequestInit }> = []
+    ;(globalThis as { window?: unknown }).window = {
+      location: { protocol: 'https:', host: 'chat.example.com', origin: 'https://chat.example.com' },
+    }
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      fetchCalls.push({ url, init })
+      return {
+        status: 200,
+        ok: true,
+        text: async () => JSON.stringify({ ticket: 'cookie-ticket-42', expires_in_seconds: 30 }),
+      } as unknown as Response
+    }) as typeof fetch
+
+    try {
+      const sock = new MessengerSocket('', null, {
+        onStatus: () => {},
+        onFrame: () => {},
+      })
+      sock.connect()
+      await flushMicrotasks()
+      await flushMicrotasks()
+      await flushMicrotasks()
+
+      assert.equal(fetchCalls.length, 1)
+      assert.equal(fetchCalls[0].url, '/api/v1/auth/ws-ticket')
+      assert.equal(fetchCalls[0].init.method, 'POST')
+      assert.equal(fetchCalls[0].init.credentials, 'include')
+      assert.equal(
+        (fetchCalls[0].init.headers as Record<string, string>).Authorization,
+        undefined,
+      )
+      assert.equal(MockWebSocket.instances.length, 1)
+      assert.equal(
+        MockWebSocket.instances[0].url,
+        'wss://chat.example.com/ws?ticket=cookie-ticket-42',
+      )
+      sock.close()
+    } finally {
+      globalThis.fetch = realFetch
+      if (realWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window
+      } else {
+        ;(globalThis as { window?: unknown }).window = realWindow
+      }
+    }
+  })
 })

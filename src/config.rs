@@ -14,6 +14,10 @@ pub const DEFAULT_MAX_MESSAGES_PER_MINUTE: usize = 120;
 pub const DEFAULT_MAX_ATTACHMENTS_PER_MINUTE: usize = 30;
 /// Default global attachment storage quota in bytes (1 GiB; `0` disables).
 pub const DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES: u64 = 1_073_741_824;
+/// Default sliding idle session lifetime in days (`0` disables idle expiration).
+pub const DEFAULT_SESSION_IDLE_TTL_DAYS: u64 = 7;
+/// Maximum permitted sliding idle session lifetime in days (10 years).
+pub const MAX_SESSION_IDLE_TTL_DAYS: u64 = 3650;
 
 /// Runtime configuration for the messenger server, loaded from environment variables.
 #[derive(Clone)]
@@ -47,6 +51,9 @@ pub struct Config {
     pub tls_cert_path: Option<PathBuf>,
     /// Optional PEM private key path (`TLS_KEY_PATH`) for native HTTPS / WSS.
     pub tls_key_path: Option<PathBuf>,
+    /// Optional override (`SECURE_COOKIES`) for emitting `; Secure` on session cookies
+    /// and expecting `https://` in same-origin CSRF checks behind a TLS-terminating proxy.
+    pub secure_cookies: Option<bool>,
     /// Whether new user registration (`POST /api/v1/users/register`) is allowed.
     pub allow_registration: bool,
     /// Optional invite code required to register when `allow_registration` is `true`.
@@ -57,6 +64,8 @@ pub struct Config {
     pub max_attachments_per_minute: usize,
     /// Maximum total bytes stored across all attachments (`0` disables).
     pub max_total_attachment_bytes: u64,
+    /// Sliding idle session expiry window in days (`0` disables idle expiry).
+    pub session_idle_ttl_days: u64,
 }
 
 impl std::fmt::Debug for Config {
@@ -81,6 +90,7 @@ impl std::fmt::Debug for Config {
             .field("data_cipher", &self.data_cipher)
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
+            .field("secure_cookies", &self.secure_cookies)
             .field("allow_registration", &self.allow_registration)
             .field(
                 "registration_invite_code",
@@ -89,11 +99,29 @@ impl std::fmt::Debug for Config {
             .field("max_messages_per_minute", &self.max_messages_per_minute)
             .field("max_attachments_per_minute", &self.max_attachments_per_minute)
             .field("max_total_attachment_bytes", &self.max_total_attachment_bytes)
+            .field("session_idle_ttl_days", &self.session_idle_ttl_days)
             .finish()
     }
 }
 
 impl Config {
+    /// Returns `true` when native TLS is enabled via `TLS_CERT_PATH` + `TLS_KEY_PATH`.
+    pub fn tls_enabled(&self) -> bool {
+        self.tls_cert_path.is_some() && self.tls_key_path.is_some()
+    }
+
+    /// Returns `true` when session cookies should include `; Secure` and same-origin
+    /// CSRF checks should expect `https://` (native TLS, explicit `SECURE_COOKIES=true`,
+    /// or `SECURE_COOKIES` unset with an HTTPS-only `ALLOWED_ORIGINS` list).
+    pub fn effective_secure_cookies(&self) -> bool {
+        self.tls_enabled()
+            || self.secure_cookies == Some(true)
+            || (self.secure_cookies.is_none()
+                && self.allowed_origins.as_ref().is_some_and(|origins| {
+                    !origins.is_empty() && origins.iter().all(|o| o.starts_with("https://"))
+                }))
+    }
+
     pub fn from_env() -> Result<Self, String> {
         let bind_addr = resolve_bind_addr(
             env::var("MESSENGER_BIND_ADDR").ok().as_deref(),
@@ -124,24 +152,7 @@ impl Config {
             .filter(|v| !v.is_empty());
 
         let allowed_origins = match env::var("ALLOWED_ORIGINS") {
-            Ok(raw) => {
-                let origins: Vec<String> = raw
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                for origin in &origins {
-                    origin
-                        .parse::<HeaderValue>()
-                        .map_err(|e| format!("invalid origin '{origin}' in ALLOWED_ORIGINS: {e}"))?;
-                }
-                if origins.is_empty() {
-                    None
-                } else {
-                    Some(origins)
-                }
-            }
+            Ok(raw) => parse_allowed_origins(&raw)?,
             Err(_) => None,
         };
 
@@ -213,6 +224,11 @@ impl Config {
             (None, None) => {}
         }
 
+        let secure_cookies = match env::var("SECURE_COOKIES") {
+            Ok(raw) if !raw.trim().is_empty() => Some(parse_bool_env("SECURE_COOKIES", &raw)?),
+            _ => None,
+        };
+
         let static_dir = match env::var("STATIC_DIR") {
             Ok(raw) => {
                 let trimmed = raw.trim();
@@ -280,6 +296,22 @@ impl Config {
             Err(_) => DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES,
         };
 
+        let session_idle_ttl_days = match env::var("SESSION_IDLE_TTL_DAYS") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                let days = trimmed
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid SESSION_IDLE_TTL_DAYS '{trimmed}': {e}"))?;
+                if days > MAX_SESSION_IDLE_TTL_DAYS {
+                    return Err(format!(
+                        "SESSION_IDLE_TTL_DAYS must be at most {MAX_SESSION_IDLE_TTL_DAYS}"
+                    ));
+                }
+                days
+            }
+            Err(_) => DEFAULT_SESSION_IDLE_TTL_DAYS,
+        };
+
         Ok(Self {
             bind_addr,
             database_url,
@@ -294,12 +326,193 @@ impl Config {
             data_cipher,
             tls_cert_path,
             tls_key_path,
+            secure_cookies,
             allow_registration,
             registration_invite_code,
             max_messages_per_minute,
             max_attachments_per_minute,
             max_total_attachment_bytes,
+            session_idle_ttl_days,
         })
+    }
+}
+
+/// Strictly validates and normalizes a single HTTP(S) origin (`scheme://host[:port]`).
+///
+/// Rejects wildcards (`*`), `"null"`, non-`http`/`https` schemes, userinfo (`@`),
+/// paths or trailing slashes (`/`), query strings (`?`), fragments (`#`), invalid
+/// hosts or ports, whitespace, and control characters. Lowercases scheme and host.
+pub fn parse_and_normalize_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("origin must not be empty".into());
+    }
+    if trimmed == "*" {
+        return Err("wildcard '*' is not allowed in ALLOWED_ORIGINS".into());
+    }
+    if trimmed.eq_ignore_ascii_case("null") {
+        return Err("'null' is not allowed in ALLOWED_ORIGINS".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "invalid origin '{trimmed}': must not contain whitespace or control characters"
+        ));
+    }
+
+    let Some((scheme, authority)) = trimmed.split_once("://") else {
+        return Err(format!(
+            "invalid origin '{trimmed}': must start with http:// or https://"
+        ));
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return Err(format!(
+            "invalid origin '{trimmed}': scheme must be http or https"
+        ));
+    }
+    if authority.is_empty() {
+        return Err(format!("invalid origin '{trimmed}': missing host"));
+    }
+    if authority.contains('@') {
+        return Err(format!(
+            "invalid origin '{trimmed}': must not contain userinfo"
+        ));
+    }
+    if authority.contains('/') || authority.contains('\\') {
+        return Err(format!(
+            "invalid origin '{trimmed}': must not contain a path or trailing slash"
+        ));
+    }
+    if authority.contains('?') {
+        return Err(format!(
+            "invalid origin '{trimmed}': must not contain a query string"
+        ));
+    }
+    if authority.contains('#') {
+        return Err(format!(
+            "invalid origin '{trimmed}': must not contain a fragment"
+        ));
+    }
+    if authority.contains('*') {
+        return Err(format!(
+            "invalid origin '{trimmed}': wildcard '*' is not allowed"
+        ));
+    }
+
+    let (host_lower, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err(format!(
+                "invalid origin '{trimmed}': unclosed IPv6 bracket"
+            ));
+        };
+        let ipv6_str = &after_open[..close_idx];
+        ipv6_str
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| format!("invalid origin '{trimmed}': invalid IPv6 address"))?;
+        let remainder = &after_open[close_idx + 1..];
+        let port = if remainder.is_empty() {
+            None
+        } else if let Some(port_str) = remainder.strip_prefix(':') {
+            Some(parse_origin_port(trimmed, port_str)?)
+        } else {
+            return Err(format!(
+                "invalid origin '{trimmed}': unexpected characters after IPv6 address"
+            ));
+        };
+        (format!("[{}]", ipv6_str.to_ascii_lowercase()), port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(format!(
+                "invalid origin '{trimmed}': invalid bracket in host"
+            ));
+        }
+        let (host, port) = match authority.split_once(':') {
+            Some((h, port_str)) => {
+                if port_str.contains(':') {
+                    return Err(format!(
+                        "invalid origin '{trimmed}': IPv6 hosts must be enclosed in brackets"
+                    ));
+                }
+                (h, Some(parse_origin_port(trimmed, port_str)?))
+            }
+            None => (authority, None),
+        };
+        let host_lower = validate_origin_host(trimmed, host)?;
+        (host_lower, port)
+    };
+
+    let normalized = match port_opt {
+        Some(port) => format!("{scheme_lower}://{host_lower}:{port}"),
+        None => format!("{scheme_lower}://{host_lower}"),
+    };
+    normalized
+        .parse::<HeaderValue>()
+        .map_err(|e| format!("invalid origin '{trimmed}': {e}"))?;
+    Ok(normalized)
+}
+
+fn parse_origin_port(origin: &str, port_str: &str) -> Result<u16, String> {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("invalid origin '{origin}': invalid port '{port_str}'"));
+    }
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| format!("invalid origin '{origin}': invalid port '{port_str}'"))?;
+    if port == 0 {
+        return Err(format!("invalid origin '{origin}': port must be 1..=65535"));
+    }
+    Ok(port)
+}
+
+fn validate_origin_host(origin: &str, host: &str) -> Result<String, String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err(format!("invalid origin '{origin}': invalid host"));
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower.starts_with('.') || lower.ends_with('.') {
+        return Err(format!("invalid origin '{origin}': invalid host '{host}'"));
+    }
+    if lower
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        lower
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| format!("invalid origin '{origin}': invalid IPv4 address '{host}'"))?;
+        return Ok(lower);
+    }
+    for label in lower.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!("invalid origin '{origin}': invalid host '{host}'"));
+        }
+    }
+    Ok(lower)
+}
+
+/// Parses and validates a comma-separated `ALLOWED_ORIGINS` string.
+pub fn parse_allowed_origins(raw: &str) -> Result<Option<Vec<String>>, String> {
+    let mut origins = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = parse_and_normalize_origin(entry)
+            .map_err(|e| format!("invalid ALLOWED_ORIGINS entry: {e}"))?;
+        if !origins.contains(&normalized) {
+            origins.push(normalized);
+        }
+    }
+    if origins.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(origins))
     }
 }
 
@@ -562,16 +775,116 @@ mod tests {
             data_cipher: None,
             tls_cert_path: None,
             tls_key_path: None,
+            secure_cookies: Some(true),
             allow_registration: true,
             registration_invite_code: Some(Zeroizing::new("super-secret-invite-code".into())),
             max_messages_per_minute: DEFAULT_MAX_MESSAGES_PER_MINUTE,
             max_attachments_per_minute: DEFAULT_MAX_ATTACHMENTS_PER_MINUTE,
             max_total_attachment_bytes: DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES,
+            session_idle_ttl_days: DEFAULT_SESSION_IDLE_TTL_DAYS,
         };
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("super-secret-db-pass"));
         assert!(!dbg.contains("super-secret-admin-tok"));
         assert!(!dbg.contains("super-secret-invite-code"));
         assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("secure_cookies: Some(true)"));
+    }
+
+    #[test]
+    fn parse_allowed_origins_validates_and_normalizes_strictly() {
+        assert_eq!(
+            parse_allowed_origins("HTTPS://App.Example.COM, http://localhost:5173, http://[::1]:8080, https://[2001:DB8::1]")
+                .unwrap(),
+            Some(vec![
+                "https://app.example.com".to_string(),
+                "http://localhost:5173".to_string(),
+                "http://[::1]:8080".to_string(),
+                "https://[2001:db8::1]".to_string(),
+            ])
+        );
+        assert_eq!(parse_allowed_origins("  ,  ").unwrap(), None);
+
+        for invalid in [
+            "*",
+            "https://a.example,*",
+            "null",
+            "NULL",
+            "https://app.example/",
+            "https://app.example/path",
+            "https://app.example?q=1",
+            "https://app.example#frag",
+            "https://user:pass@app.example",
+            "https://user@app.example",
+            "ftp://app.example",
+            "https://*.example.com",
+            "https://app.example:0",
+            "https://app.example:080",
+            "https://app.example:70000",
+            "https://app.example:",
+            "https://999.999.999.999",
+            "https://[::1",
+            "https://::1",
+            "https://-bad.example",
+            "https://bad-.example",
+            "https://a..b.example",
+            "app.example",
+        ] {
+            assert!(
+                parse_allowed_origins(invalid).is_err(),
+                "expected invalid ALLOWED_ORIGINS '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_secure_cookies_follows_tls_override_and_https_origins() {
+        let base = Config {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            database_url: "postgres://localhost/db".into(),
+            custom_db_path: PathBuf::from("./test.db"),
+            max_discrepancy_log: 200,
+            admin_token: None,
+            allowed_origins: None,
+            mirror_mode: MirrorMode::Sync,
+            pg_max_connections: 16,
+            static_dir: None,
+            backfill_custom_db_on_start: true,
+            data_cipher: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            secure_cookies: None,
+            allow_registration: true,
+            registration_invite_code: None,
+            max_messages_per_minute: DEFAULT_MAX_MESSAGES_PER_MINUTE,
+            max_attachments_per_minute: DEFAULT_MAX_ATTACHMENTS_PER_MINUTE,
+            max_total_attachment_bytes: DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES,
+            session_idle_ttl_days: DEFAULT_SESSION_IDLE_TTL_DAYS,
+        };
+        assert!(!base.effective_secure_cookies());
+
+        let mut https_only = base.clone();
+        https_only.allowed_origins = Some(vec!["https://app.example".into()]);
+        assert!(https_only.effective_secure_cookies());
+
+        let mut mixed = base.clone();
+        mixed.allowed_origins = Some(vec![
+            "https://app.example".into(),
+            "http://localhost:5173".into(),
+        ]);
+        assert!(!mixed.effective_secure_cookies());
+
+        let mut explicit_false = https_only.clone();
+        explicit_false.secure_cookies = Some(false);
+        assert!(!explicit_false.effective_secure_cookies());
+
+        let mut explicit_true = base.clone();
+        explicit_true.secure_cookies = Some(true);
+        assert!(explicit_true.effective_secure_cookies());
+
+        let mut native_tls = explicit_false.clone();
+        native_tls.tls_cert_path = Some(PathBuf::from("cert.pem"));
+        native_tls.tls_key_path = Some(PathBuf::from("key.pem"));
+        assert!(native_tls.effective_secure_cookies());
     }
 }

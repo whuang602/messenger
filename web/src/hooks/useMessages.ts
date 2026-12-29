@@ -40,7 +40,7 @@ export interface MessagesController {
   applyDeliveredReceipt: (convId: string, messageId: string, deliveredAt: string) => void
   syncConversation: (
     convId: string,
-    token: string,
+    token: string | null,
     opts?: { signal?: AbortSignal; markLoading?: boolean },
   ) => Promise<void>
   handleLoadOlder: () => Promise<void>
@@ -61,7 +61,7 @@ export function useMessages({
   convs,
   socketRef,
 }: UseMessagesOptions): MessagesController {
-  const { api, sessionToken, sessionRef, sessionEpochRef, sessionAbortRef, handleAuthError } =
+  const { api, sessionKey, sessionRef, sessionEpochRef, sessionAbortRef, handleAuthError } =
     session
   const {
     selectedConvId,
@@ -216,7 +216,13 @@ export function useMessages({
 
   /** Replaces the persisted part of a conversation with its newest page (keeps optimistic rows). */
   const loadLatestPage = useCallback(
-    async (convId: string, token: string, epoch: number, signal: AbortSignal, reset: boolean) => {
+    async (
+      convId: string,
+      token: string | null,
+      epoch: number,
+      signal: AbortSignal,
+      reset: boolean,
+    ) => {
       const res = await api.listMessages(
         token,
         convId,
@@ -259,7 +265,7 @@ export function useMessages({
   const syncConversation = useCallback(
     async (
       convId: string,
-      token: string,
+      token: string | null,
       opts: { signal?: AbortSignal; markLoading?: boolean } = {},
     ) => {
       const epoch = sessionEpochRef.current
@@ -350,19 +356,20 @@ export function useMessages({
 
   // Load / catch up the conversation whenever switching to it.
   useEffect(() => {
-    if (!sessionToken || !selectedConvId) return
+    if (!sessionKey || !selectedConvId) return
     const controller = new AbortController()
+    const token = sessionRef.current?.token ?? null
     // Loading flag is set by selectConversation() (the event that caused this effect); the
     // fetch itself only updates state asynchronously, after its first network round-trip.
     void Promise.resolve().then(() => {
       if (controller.signal.aborted) return
-      return syncConversation(selectedConvId, sessionToken, {
+      return syncConversation(selectedConvId, token, {
         signal: controller.signal,
         markLoading: false,
       })
     })
     return () => controller.abort()
-  }, [selectedConvId, sessionToken, syncConversation])
+  }, [selectedConvId, sessionKey, sessionRef, syncConversation])
 
   // Clear all pending ack timers on unmount.
   useEffect(() => () => clearAckTimers(), [clearAckTimers])

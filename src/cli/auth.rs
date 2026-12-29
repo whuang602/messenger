@@ -1,10 +1,14 @@
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::Path;
 
 use serde_json::json;
+use uuid::Uuid;
 
-use crate::cli::args::{DEFAULT_SERVER_URL, InviteCodeSource, PasswordSource};
+use crate::cli::args::{
+    ChangePasswordSource, DEFAULT_SERVER_URL, InviteCodeSource, PasswordSource, SessionsCommand,
+};
 use crate::cli::client::ApiClient;
-use crate::cli::format::sanitize_terminal_text;
+use crate::cli::format::{format_sessions, sanitize_terminal_text};
 use crate::cli::session::{SavedSession, delete_session, load_session, save_session};
 use crate::crypto;
 use crate::models::normalize_username;
@@ -76,6 +80,7 @@ pub(super) async fn run_login(
         return Err(CliFailure::error("password cannot be empty"));
     }
     let auth = api.login(&normalized, &password).await?;
+    drop(password);
     let saved = SavedSession {
         server_url: api.base_url().to_string(),
         token: auth.token.clone(),
@@ -101,7 +106,51 @@ pub(super) async fn run_login(
     Ok(0)
 }
 
-pub(super) async fn run_logout(ctx: &CliContext) -> Result<u8, CliFailure> {
+pub(super) async fn run_logout(
+    ctx: &CliContext,
+    all: bool,
+    keep_current: bool,
+) -> Result<u8, CliFailure> {
+    if all {
+        let (api, saved) = ctx.require_session()?;
+        let resp = api.logout_all(&saved.token, keep_current).await?;
+        let local_session_removed = if !keep_current {
+            delete_session(&ctx.config_dir, &ctx.profile)?;
+            true
+        } else {
+            false
+        };
+        if ctx.json_output {
+            print_json(&json!({
+                "logged_out": !keep_current,
+                "all": true,
+                "keep_current": keep_current,
+                "revoked_sessions": resp.revoked_sessions,
+                "local_session_removed": local_session_removed,
+                "profile": ctx.profile,
+                "username": saved.user.username,
+                "server_url": saved.server_url,
+            }))?;
+        } else if keep_current {
+            println!(
+                "Revoked {} other session(s) for @{} on {}; kept current session [profile: {}]",
+                resp.revoked_sessions,
+                sanitize_terminal_text(&saved.user.username, false),
+                sanitize_terminal_text(&saved.server_url, false),
+                sanitize_terminal_text(&ctx.profile, false)
+            );
+        } else {
+            println!(
+                "Signed out @{} from all sessions ({} revoked) on {} [profile: {}]",
+                sanitize_terminal_text(&saved.user.username, false),
+                resp.revoked_sessions,
+                sanitize_terminal_text(&saved.server_url, false),
+                sanitize_terminal_text(&ctx.profile, false)
+            );
+        }
+        return Ok(0);
+    }
+
     let Some(saved) = load_session(&ctx.config_dir, &ctx.profile)? else {
         if ctx.json_output {
             print_json(&json!({ "logged_out": false, "profile": ctx.profile }))?;
@@ -149,6 +198,132 @@ pub(super) async fn run_logout(ctx: &CliContext) -> Result<u8, CliFailure> {
     Ok(0)
 }
 
+pub(super) async fn run_sessions(
+    ctx: &CliContext,
+    cmd: SessionsCommand,
+) -> Result<u8, CliFailure> {
+    let (api, saved) = ctx.require_session()?;
+    match cmd {
+        SessionsCommand::List => {
+            let sessions = api.list_sessions(&saved.token).await?;
+            if ctx.json_output {
+                print_json(&json!({ "sessions": sessions }))?;
+            } else {
+                println!("{}", format_sessions(&sessions));
+            }
+            Ok(0)
+        }
+        SessionsCommand::Revoke { session_id } => {
+            let parsed_id = Uuid::parse_str(session_id.trim()).map_err(|_| {
+                CliFailure::error(format!(
+                    "invalid session ID '{}': expected a UUID",
+                    sanitize_terminal_text(&session_id, false)
+                ))
+            })?;
+            let revoked_current = api.revoke_session(&saved.token, parsed_id).await?;
+            if revoked_current {
+                delete_session(&ctx.config_dir, &ctx.profile)?;
+            }
+            if ctx.json_output {
+                print_json(&json!({
+                    "revoked": true,
+                    "session_id": parsed_id,
+                    "revoked_current": revoked_current,
+                    "local_session_removed": revoked_current,
+                    "profile": ctx.profile,
+                }))?;
+            } else if revoked_current {
+                println!(
+                    "Revoked current session {parsed_id} and removed local profile '{}'.",
+                    sanitize_terminal_text(&ctx.profile, false)
+                );
+            } else {
+                println!("Revoked session {parsed_id}.");
+            }
+            Ok(0)
+        }
+    }
+}
+
+pub(super) async fn run_change_password(
+    ctx: &CliContext,
+    password_source: ChangePasswordSource,
+    logout_all: bool,
+) -> Result<u8, CliFailure> {
+    let (api, saved) = ctx.require_session()?;
+    let (current_password, new_password) = resolve_change_passwords(password_source).await?;
+    if current_password.is_empty() {
+        return Err(CliFailure::error("current password cannot be empty"));
+    }
+    if current_password.len() > crypto::MAX_PASSWORD_LEN {
+        return Err(CliFailure::error(format!(
+            "current password must be at most {} bytes",
+            crypto::MAX_PASSWORD_LEN
+        )));
+    }
+    crypto::validate_password(&new_password).map_err(CliFailure::error)?;
+
+    let keep_current_session = !logout_all;
+    let resp = api
+        .change_password(
+            &saved.token,
+            &current_password,
+            &new_password,
+            keep_current_session,
+        )
+        .await?;
+    drop(current_password);
+    drop(new_password);
+
+    let local_session_removed = if keep_current_session {
+        let Some(new_token) = resp.token else {
+            let _ = delete_session(&ctx.config_dir, &ctx.profile);
+            return Err(CliFailure::error(
+                "password was updated, but server did not return a rotated session token; local session removed — please sign in again",
+            ));
+        };
+        let updated = SavedSession {
+            server_url: saved.server_url.clone(),
+            token: new_token,
+            user: saved.user.clone(),
+        };
+        save_session(&ctx.config_dir, &ctx.profile, &updated)?;
+        false
+    } else {
+        delete_session(&ctx.config_dir, &ctx.profile)?;
+        true
+    };
+
+    if ctx.json_output {
+        print_json(&json!({
+            "password_changed": true,
+            "revoked_sessions": resp.revoked_sessions,
+            "session_rotated": resp.session_rotated,
+            "local_session_removed": local_session_removed,
+            "profile": ctx.profile,
+            "username": saved.user.username,
+            "server_url": saved.server_url,
+        }))?;
+    } else if keep_current_session {
+        println!(
+            "Password changed for @{} on {} [profile: {}] (session rotated; {} previous session(s) revoked).",
+            sanitize_terminal_text(&saved.user.username, false),
+            sanitize_terminal_text(&saved.server_url, false),
+            sanitize_terminal_text(&ctx.profile, false),
+            resp.revoked_sessions
+        );
+    } else {
+        println!(
+            "Password changed for @{} on {} [profile: {}] ({} session(s) revoked; local profile removed).",
+            sanitize_terminal_text(&saved.user.username, false),
+            sanitize_terminal_text(&saved.server_url, false),
+            sanitize_terminal_text(&ctx.profile, false),
+            resp.revoked_sessions
+        );
+    }
+    Ok(0)
+}
+
 pub(super) async fn run_whoami(ctx: &CliContext) -> Result<u8, CliFailure> {
     let (api, saved) = ctx.require_session()?;
     let me = api.get_me(&saved.token).await?;
@@ -170,6 +345,121 @@ pub(super) async fn run_whoami(ctx: &CliContext) -> Result<u8, CliFailure> {
     Ok(0)
 }
 
+fn read_password_file(path: &Path, secret_name: &str) -> Result<zeroize::Zeroizing<String>, CliFailure> {
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        CliFailure::error(format!(
+            "failed to inspect {secret_name} file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CliFailure::error(format!(
+            "{secret_name} path '{}' must be a regular file (not a symlink)",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path).map_err(|err| {
+        CliFailure::error(format!(
+            "failed to open {secret_name} file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let raw = read_bounded_secret(file, &path.display().to_string(), secret_name)?;
+    Ok(zeroize::Zeroizing::new(
+        strip_trailing_newline(&raw).to_string(),
+    ))
+}
+
+fn parse_two_passwords_stdin(
+    raw: &str,
+) -> Result<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>), CliFailure> {
+    let trimmed = strip_trailing_newline(raw);
+    let mut parts = trimmed.split('\n');
+    let first = parts.next();
+    let second = parts.next();
+    let third = parts.next();
+    match (first, second, third) {
+        (Some(cur), Some(new), None) => Ok((
+            zeroize::Zeroizing::new(cur.strip_suffix('\r').unwrap_or(cur).to_string()),
+            zeroize::Zeroizing::new(new.strip_suffix('\r').unwrap_or(new).to_string()),
+        )),
+        _ => Err(CliFailure::error(
+            "--password-stdin for `change-password` expects exactly two lines: current password on line 1, new password on line 2",
+        )),
+    }
+}
+
+async fn resolve_change_passwords(
+    source: ChangePasswordSource,
+) -> Result<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>), CliFailure> {
+    match source {
+        ChangePasswordSource::Stdin => {
+            let raw = read_bounded_secret(io::stdin(), "stdin", "password")?;
+            parse_two_passwords_stdin(&raw)
+        }
+        ChangePasswordSource::Separate {
+            current_file,
+            new_file,
+        } => {
+            let current = match current_file {
+                Some(path) => read_password_file(&path, "current password")?,
+                None => {
+                    if let Ok(env_pw) = std::env::var("MESSENGER_CURRENT_PASSWORD")
+                        && !env_pw.is_empty()
+                    {
+                        zeroize::Zeroizing::new(env_pw)
+                    } else if io::stdin().is_terminal() {
+                        prompt_hidden_secret(
+                            "Current password: ",
+                            "current password",
+                            "set MESSENGER_CURRENT_PASSWORD or pass --password-stdin / --current-password-file <PATH>",
+                        )
+                        .await?
+                    } else {
+                        return Err(CliFailure::error(
+                            "missing current password: set MESSENGER_CURRENT_PASSWORD, pass --password-stdin / --current-password-file <PATH>, or run interactively in a terminal",
+                        ));
+                    }
+                }
+            };
+
+            let new = match new_file {
+                Some(path) => read_password_file(&path, "new password")?,
+                None => {
+                    if let Ok(env_pw) = std::env::var("MESSENGER_NEW_PASSWORD")
+                        && !env_pw.is_empty()
+                    {
+                        zeroize::Zeroizing::new(env_pw)
+                    } else if io::stdin().is_terminal() {
+                        let first = prompt_hidden_secret(
+                            "New password: ",
+                            "new password",
+                            "set MESSENGER_NEW_PASSWORD or pass --password-stdin / --new-password-file <PATH>",
+                        )
+                        .await?;
+                        let second = prompt_hidden_secret(
+                            "Confirm new password: ",
+                            "new password",
+                            "set MESSENGER_NEW_PASSWORD or pass --password-stdin / --new-password-file <PATH>",
+                        )
+                        .await?;
+                        if *first != *second {
+                            return Err(CliFailure::error("new passwords do not match"));
+                        }
+                        first
+                    } else {
+                        return Err(CliFailure::error(
+                            "missing new password: set MESSENGER_NEW_PASSWORD, pass --password-stdin / --new-password-file <PATH>, or run interactively in a terminal",
+                        ));
+                    }
+                }
+            };
+
+            Ok((current, new))
+        }
+    }
+}
+
 async fn resolve_password(
     source: PasswordSource,
     confirm: bool,
@@ -181,30 +471,7 @@ async fn resolve_password(
                 strip_trailing_newline(&raw).to_string(),
             ))
         }
-        PasswordSource::File(path) => {
-            let meta = std::fs::symlink_metadata(&path).map_err(|err| {
-                CliFailure::error(format!(
-                    "failed to inspect password file '{}': {err}",
-                    path.display()
-                ))
-            })?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(CliFailure::error(format!(
-                    "password path '{}' must be a regular file (not a symlink)",
-                    path.display()
-                )));
-            }
-            let file = std::fs::File::open(&path).map_err(|err| {
-                CliFailure::error(format!(
-                    "failed to open password file '{}': {err}",
-                    path.display()
-                ))
-            })?;
-            let raw = read_bounded_secret(file, &path.display().to_string(), "password")?;
-            Ok(zeroize::Zeroizing::new(
-                strip_trailing_newline(&raw).to_string(),
-            ))
-        }
+        PasswordSource::File(path) => read_password_file(&path, "password"),
         PasswordSource::EnvOrPrompt => {
             if let Ok(env_pw) = std::env::var("MESSENGER_PASSWORD")
                 && !env_pw.is_empty()
@@ -482,5 +749,33 @@ pub(super) fn read_bounded_secret<R: io::Read>(
             zeroize::Zeroize::zeroize(&mut raw);
             Err(CliFailure::error(msg))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_two_passwords_from_stdin_and_rejects_malformed() {
+        let (cur, new) = parse_two_passwords_stdin("old-pass-123\nnew-pass-456\n").unwrap();
+        assert_eq!(&*cur, "old-pass-123");
+        assert_eq!(&*new, "new-pass-456");
+
+        let (cur, new) = parse_two_passwords_stdin("old-pass-123\r\nnew-pass-456\r\n").unwrap();
+        assert_eq!(&*cur, "old-pass-123");
+        assert_eq!(&*new, "new-pass-456");
+
+        let (cur, new) = parse_two_passwords_stdin("old-pass-123\nnew-pass-456").unwrap();
+        assert_eq!(&*cur, "old-pass-123");
+        assert_eq!(&*new, "new-pass-456");
+
+        let one_line = parse_two_passwords_stdin("only-one-secret\n").unwrap_err();
+        assert!(!one_line.message.contains("only-one-secret"));
+
+        let three_lines = parse_two_passwords_stdin("s1\ns2\ns3\n").unwrap_err();
+        assert!(!three_lines.message.contains("s1"));
+        assert!(!three_lines.message.contains("s2"));
+        assert!(!three_lines.message.contains("s3"));
     }
 }

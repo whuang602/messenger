@@ -21,6 +21,7 @@ use crate::storage::{StorageError, StorageResult};
 
 const BACKFILL_STATE_KEY: &str = "meta:backfill_state";
 const AUTH_V4_MIGRATED_KEY: &str = "meta:auth_v4_migrated";
+const SESSION_V7_MIGRATED_KEY: &str = "meta:session_v7_migrated";
 
 /// Maximum number of pending write operations queued for the `db-engine` worker thread.
 ///
@@ -205,12 +206,23 @@ impl std::fmt::Debug for CustomDbStore {
 
 /// A mirrored write operation, applied atomically in a single `WriteBatch` (and
 /// serialized in FIFO order with other queued operations) on the `db-engine` worker thread.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum MirrorWrite {
     PutUser(User),
     PutUserCredentials(UserCredentials),
+    ChangePassword {
+        user_id: Uuid,
+        password_hash: String,
+        deleted_tokens: Vec<String>,
+        new_session: Option<Session>,
+    },
     PutSession(Session),
     DeleteSession(String),
+    DeleteSessions(Vec<String>),
+    TouchSession {
+        token: String,
+        last_seen_at: OffsetDateTime,
+    },
     PutConversation(Conversation),
     AddConversationMember {
         conversation: Conversation,
@@ -231,13 +243,110 @@ pub enum MirrorWrite {
     PutAttachment(Attachment),
 }
 
+impl std::fmt::Debug for MirrorWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MirrorWrite::PutUser(user) => f.debug_tuple("PutUser").field(user).finish(),
+            MirrorWrite::PutUserCredentials(creds) => {
+                f.debug_tuple("PutUserCredentials").field(creds).finish()
+            }
+            MirrorWrite::ChangePassword {
+                user_id,
+                password_hash: _,
+                deleted_tokens,
+                new_session,
+            } => f
+                .debug_struct("ChangePassword")
+                .field("user_id", user_id)
+                .field("password_hash", &"[REDACTED]")
+                .field("deleted_tokens_count", &deleted_tokens.len())
+                .field("new_session", new_session)
+                .finish(),
+            MirrorWrite::PutSession(session) => f.debug_tuple("PutSession").field(session).finish(),
+            MirrorWrite::DeleteSession(_) => {
+                f.debug_tuple("DeleteSession").field(&"[REDACTED]").finish()
+            }
+            MirrorWrite::DeleteSessions(tokens) => f
+                .debug_struct("DeleteSessions")
+                .field("count", &tokens.len())
+                .finish(),
+            MirrorWrite::TouchSession {
+                token: _,
+                last_seen_at,
+            } => f
+                .debug_struct("TouchSession")
+                .field("token", &"[REDACTED]")
+                .field("last_seen_at", last_seen_at)
+                .finish(),
+            MirrorWrite::PutConversation(conv) => {
+                f.debug_tuple("PutConversation").field(conv).finish()
+            }
+            MirrorWrite::AddConversationMember {
+                conversation,
+                added_user_id,
+                visible_from_seq,
+            } => f
+                .debug_struct("AddConversationMember")
+                .field("conversation", conversation)
+                .field("added_user_id", added_user_id)
+                .field("visible_from_seq", visible_from_seq)
+                .finish(),
+            MirrorWrite::PutMemberVisibility(vis) => {
+                f.debug_tuple("PutMemberVisibility").field(vis).finish()
+            }
+            MirrorWrite::RemoveConversationMember {
+                conversation,
+                removed_user_id,
+            } => f
+                .debug_struct("RemoveConversationMember")
+                .field("conversation", conversation)
+                .field("removed_user_id", removed_user_id)
+                .finish(),
+            MirrorWrite::PutMessage(msg) => f.debug_tuple("PutMessage").field(msg).finish(),
+            MirrorWrite::MarkDelivered {
+                message_id,
+                delivered_at,
+            } => f
+                .debug_struct("MarkDelivered")
+                .field("message_id", message_id)
+                .field("delivered_at", delivered_at)
+                .finish(),
+            MirrorWrite::PutReadCursor(cursor) => {
+                f.debug_tuple("PutReadCursor").field(cursor).finish()
+            }
+            MirrorWrite::PutAttachment(att) => f
+                .debug_struct("PutAttachment")
+                .field("meta", &att.meta)
+                .field("bytes", &att.data.len())
+                .finish(),
+        }
+    }
+}
+
 impl MirrorWrite {
     fn apply(self, engine: &Engine) -> StorageResult<()> {
         match self {
             MirrorWrite::PutUser(user) => ops::put_user(engine, &user),
             MirrorWrite::PutUserCredentials(creds) => ops::put_user_credentials(engine, &creds),
+            MirrorWrite::ChangePassword {
+                user_id,
+                password_hash,
+                deleted_tokens,
+                new_session,
+            } => ops::change_password(
+                engine,
+                user_id,
+                &password_hash,
+                &deleted_tokens,
+                new_session.as_ref(),
+            ),
             MirrorWrite::PutSession(session) => ops::put_session(engine, &session),
             MirrorWrite::DeleteSession(token) => ops::delete_session(engine, &token),
+            MirrorWrite::DeleteSessions(tokens) => ops::delete_sessions(engine, &tokens),
+            MirrorWrite::TouchSession {
+                token,
+                last_seen_at,
+            } => ops::touch_session(engine, &token, last_seen_at).map(|_| ()),
             MirrorWrite::PutConversation(conv) => ops::put_conversation(engine, conv),
             MirrorWrite::AddConversationMember {
                 conversation,
@@ -629,8 +738,29 @@ impl CustomDbStore {
         self.write(MirrorWrite::DeleteSession(token)).await
     }
 
+    pub async fn delete_sessions(&self, tokens: Vec<String>) -> StorageResult<()> {
+        self.write(MirrorWrite::DeleteSessions(tokens)).await
+    }
+
+    pub async fn touch_session(
+        &self,
+        token: String,
+        last_seen_at: OffsetDateTime,
+    ) -> StorageResult<()> {
+        self.write(MirrorWrite::TouchSession {
+            token,
+            last_seen_at,
+        })
+        .await
+    }
+
     pub async fn list_sessions(&self) -> StorageResult<Vec<Session>> {
         self.read(ops::list_sessions).await
+    }
+
+    pub async fn list_user_sessions(&self, user_id: Uuid) -> StorageResult<Vec<Session>> {
+        self.read(move |engine| ops::list_user_sessions(engine, user_id))
+            .await
     }
 
     /// Idempotently purges all pre-v4 sessions from `db-engine` once (gated on
@@ -640,10 +770,51 @@ impl CustomDbStore {
         self.exec_write(ops::purge_sessions_for_migration_v4).await
     }
 
-    /// Removes all sessions whose `expires_at` is missing or at/before `now`,
+    /// Returns `true` if the one-time v7 session migration marker (`meta:session_v7_migrated`)
+    /// has already been recorded in `db-engine`.
+    pub async fn is_session_v7_migrated(&self) -> StorageResult<bool> {
+        self.read(|engine| Ok(engine.contains_key(SESSION_V7_MIGRATED_KEY.as_bytes())))
+            .await
+    }
+
+    /// Atomically updates `user_id`'s `password_hash`, deletes `deleted_tokens`, and
+    /// optionally inserts `new_session` in a single `WriteBatch`.
+    pub async fn change_password(
+        &self,
+        user_id: Uuid,
+        password_hash: String,
+        deleted_tokens: Vec<String>,
+        new_session: Option<Session>,
+    ) -> StorageResult<()> {
+        self.write(MirrorWrite::ChangePassword {
+            user_id,
+            password_hash,
+            deleted_tokens,
+            new_session,
+        })
+        .await
+    }
+
+    /// Idempotently syncs existing sessions from PostgreSQL once after migration
+    /// `0007_session_management.sql` (gated on `meta:session_v7_migrated`) so
+    /// upgraded `db-engine` files match Postgres-generated `id` and `last_seen_at`.
+    pub async fn sync_sessions_for_migration_v7(
+        &self,
+        pg_sessions: Vec<Session>,
+    ) -> StorageResult<usize> {
+        self.exec_write(move |engine| ops::sync_sessions_for_migration_v7(engine, &pg_sessions))
+            .await
+    }
+
+    /// Removes all sessions whose `expires_at` is missing or at/before `now`
+    /// (or whose `last_seen_at` is at/before `idle_cutoff` when set),
     /// returning the number of session records deleted.
-    pub async fn delete_expired_sessions(&self, now: OffsetDateTime) -> StorageResult<usize> {
-        self.exec_write(move |engine| ops::delete_expired_sessions(engine, now))
+    pub async fn delete_expired_sessions(
+        &self,
+        now: OffsetDateTime,
+        idle_cutoff: Option<OffsetDateTime>,
+    ) -> StorageResult<usize> {
+        self.exec_write(move |engine| ops::delete_expired_sessions(engine, now, idle_cutoff))
             .await
     }
 
@@ -1254,6 +1425,78 @@ pub(crate) mod ops {
         commit_batch(engine, &batch)
     }
 
+    pub(crate) fn delete_sessions(engine: &Engine, tokens: &[String]) -> StorageResult<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        let mut any = false;
+        for token in tokens {
+            let key = session_key(token);
+            if engine.contains_key(key.as_bytes()) {
+                batch.delete(key.into_bytes());
+                any = true;
+            }
+        }
+        if !any {
+            return Ok(());
+        }
+        commit_batch(engine, &batch)
+    }
+
+    pub(crate) fn change_password(
+        engine: &Engine,
+        user_id: Uuid,
+        password_hash: &str,
+        deleted_tokens: &[String],
+        new_session: Option<&Session>,
+    ) -> StorageResult<()> {
+        let Some(mut creds) = get_json::<UserCredentials>(engine, &user_key(user_id))? else {
+            return Err(StorageError::NotFound(format!(
+                "user {user_id} missing in custom db during change_password"
+            )));
+        };
+        creds.password_hash = Some(password_hash.to_string());
+
+        let mut batch = WriteBatch::new();
+        batch_put_json(&mut batch, &user_key(creds.user.id), &creds)?;
+        batch.set(
+            user_by_name_key(&creds.user.username).into_bytes(),
+            creds.user.id.to_string().into_bytes(),
+        );
+        for token in deleted_tokens {
+            let key = session_key(token);
+            if engine.contains_key(key.as_bytes()) {
+                batch.delete(key.into_bytes());
+            }
+        }
+        if let Some(session) = new_session {
+            batch_put_json(&mut batch, &session_key(&session.token), session)?;
+        }
+        commit_batch(engine, &batch)
+    }
+
+    pub(crate) fn touch_session(
+        engine: &Engine,
+        token: &str,
+        last_seen_at: OffsetDateTime,
+    ) -> StorageResult<bool> {
+        let key = session_key(token);
+        let Some(mut session) = get_json::<Session>(engine, &key)? else {
+            return Err(StorageError::NotFound(
+                "session missing in custom db during touch_session".into(),
+            ));
+        };
+        if session.last_seen_at >= last_seen_at {
+            return Ok(false);
+        }
+        session.last_seen_at = last_seen_at;
+        let mut batch = WriteBatch::new();
+        batch_put_json(&mut batch, &key, &session)?;
+        commit_batch(engine, &batch)?;
+        Ok(true)
+    }
+
     pub(crate) fn list_sessions(engine: &Engine) -> StorageResult<Vec<Session>> {
         let entries = scan_prefix(engine, b"session:")?;
         let mut sessions = Vec::with_capacity(entries.len());
@@ -1261,6 +1504,26 @@ pub(crate) mod ops {
             sessions.push(serde_json::from_slice::<Session>(&bytes)?);
         }
         sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.token.cmp(&b.token)));
+        Ok(sessions)
+    }
+
+    pub(crate) fn list_user_sessions(
+        engine: &Engine,
+        user_id: Uuid,
+    ) -> StorageResult<Vec<Session>> {
+        let entries = scan_prefix(engine, b"session:")?;
+        let mut sessions = Vec::new();
+        for (_, bytes) in entries {
+            let session: Session = serde_json::from_slice(&bytes)?;
+            if session.user_id == user_id {
+                sessions.push(session);
+            }
+        }
+        sessions.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then(b.id.cmp(&a.id))
+        });
         Ok(sessions)
     }
 
@@ -1279,9 +1542,30 @@ pub(crate) mod ops {
         Ok(purged)
     }
 
+    pub(crate) fn sync_sessions_for_migration_v7(
+        engine: &Engine,
+        pg_sessions: &[Session],
+    ) -> StorageResult<usize> {
+        if engine.contains_key(SESSION_V7_MIGRATED_KEY.as_bytes()) {
+            return Ok(0);
+        }
+        let existing_keys = engine.keys_with_prefix(b"session:");
+        let mut batch = WriteBatch::new();
+        for key in existing_keys {
+            batch.delete(key);
+        }
+        for session in pg_sessions {
+            batch_put_json(&mut batch, &session_key(&session.token), session)?;
+        }
+        batch.set(SESSION_V7_MIGRATED_KEY.as_bytes(), b"1");
+        commit_batch(engine, &batch)?;
+        Ok(pg_sessions.len())
+    }
+
     pub(crate) fn delete_expired_sessions(
         engine: &Engine,
         now: OffsetDateTime,
+        idle_cutoff: Option<OffsetDateTime>,
     ) -> StorageResult<usize> {
         let entries = scan_prefix(engine, b"session:")?;
         if entries.is_empty() {
@@ -1291,7 +1575,9 @@ pub(crate) mod ops {
         let mut removed = 0usize;
         for (key, bytes) in entries {
             let session: Session = serde_json::from_slice(&bytes)?;
-            if session.expires_at.is_none_or(|exp| exp <= now) {
+            let abs_expired = session.expires_at.is_none_or(|exp| exp <= now);
+            let idle_expired = idle_cutoff.is_some_and(|cutoff| session.last_seen_at <= cutoff);
+            if abs_expired || idle_expired {
                 batch.delete(key);
                 removed += 1;
             }

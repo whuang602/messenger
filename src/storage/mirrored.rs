@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::crypto::{DataCipher, decrypt_attachment_bytes_opt, decrypt_message_body_opt};
 use crate::models::{
     Attachment, AttachmentMeta, Conversation, ConversationSummary, Message, ReadCursor, Session,
-    User, UserCredentials, sha256_hex, utc_now_micros,
+    User, UserCredentials, sha256_hex, truncate_to_utc_micros, utc_now_micros,
 };
 use crate::storage::custom_db::{CustomDbStore, MirrorWrite, PendingWrite, ops};
 use crate::storage::postgres::PostgresStore;
@@ -147,9 +147,11 @@ pub struct MirroredStore {
     custom_db: CustomDbStore,
     mode: MirrorMode,
     cipher: Option<DataCipher>,
+    session_idle_ttl_days: u64,
     telemetry: Telemetry,
     audit_permit: Arc<Semaphore>,
     conv_locks: ConvLockMap,
+    user_locks: ConvLockMap,
 }
 
 impl MirroredStore {
@@ -173,9 +175,11 @@ impl MirroredStore {
             custom_db,
             mode,
             cipher: None,
+            session_idle_ttl_days: crate::config::DEFAULT_SESSION_IDLE_TTL_DAYS,
             telemetry: Arc::new(Mutex::new(TelemetryState::new(max_discrepancies))),
             audit_permit: Arc::new(Semaphore::new(1)),
             conv_locks: Arc::new(Mutex::new(HashMap::new())),
+            user_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -183,6 +187,17 @@ impl MirroredStore {
     pub fn with_cipher(mut self, cipher: Option<DataCipher>) -> Self {
         self.cipher = cipher;
         self
+    }
+
+    /// Configures sliding idle session expiration in days (`0` disables idle expiry;
+    /// clamped to `MAX_SESSION_IDLE_TTL_DAYS`).
+    pub fn with_session_idle_ttl_days(mut self, days: u64) -> Self {
+        self.session_idle_ttl_days = days.min(crate::config::MAX_SESSION_IDLE_TTL_DAYS);
+        self
+    }
+
+    pub fn session_idle_ttl_days(&self) -> u64 {
+        self.session_idle_ttl_days
     }
 
     pub fn encryption_enabled(&self) -> bool {
@@ -204,7 +219,19 @@ impl MirroredStore {
     pub async fn migrate(&self) -> StorageResult<()> {
         self.postgres.migrate().await?;
         let now = utc_now_micros();
-        let pg_deleted = self.postgres.delete_expired_sessions(now).await?;
+        let idle_days = self
+            .session_idle_ttl_days
+            .min(crate::config::MAX_SESSION_IDLE_TTL_DAYS);
+        let idle_cutoff = if idle_days > 0 {
+            now.checked_sub(time::Duration::days(idle_days as i64))
+        } else {
+            None
+        };
+        let pg_deleted_tokens = self
+            .postgres
+            .delete_expired_sessions(now, idle_cutoff)
+            .await?;
+        let pg_deleted = pg_deleted_tokens.len();
         if self.mode.mirrors_writes() {
             let purged = self.custom_db.purge_sessions_for_migration_v4().await?;
             if purged > 0 {
@@ -213,11 +240,25 @@ impl MirroredStore {
                     "purged legacy sessions from custom db for auth v4 migration"
                 );
             }
-            let custom_deleted = self.custom_db.delete_expired_sessions(now).await?;
-            if pg_deleted > 0 || custom_deleted > 0 {
+            if !self.custom_db.is_session_v7_migrated().await? {
+                let pg_live_sessions = self.postgres.list_sessions().await?;
+                let synced_v7 = self
+                    .custom_db
+                    .sync_sessions_for_migration_v7(pg_live_sessions)
+                    .await?;
+                if synced_v7 > 0 {
+                    tracing::info!(
+                        synced_v7,
+                        "synced sessions into custom db for session management v7 migration"
+                    );
+                }
+            }
+            if !pg_deleted_tokens.is_empty() {
+                self.custom_db
+                    .write(MirrorWrite::DeleteSessions(pg_deleted_tokens))
+                    .await?;
                 tracing::info!(
-                    postgres_deleted = pg_deleted,
-                    custom_db_deleted = custom_deleted,
+                    deleted = pg_deleted,
                     "cleaned up expired sessions on startup"
                 );
             }
@@ -508,22 +549,161 @@ impl MirroredStore {
         Ok(pg_val)
     }
 
+    pub async fn update_user_password(
+        &self,
+        user_id: Uuid,
+        password_hash: String,
+    ) -> StorageResult<bool> {
+        let this = self.clone();
+        detached(async move {
+            let _lock = this.lock_user(user_id).await;
+            let t0 = Instant::now();
+            let updated = this
+                .postgres
+                .update_user_password(user_id, &password_hash)
+                .await?;
+            let pg_elapsed = t0.elapsed();
+            let Some(creds) = updated else {
+                return Ok(false);
+            };
+            let pending = this
+                .enqueue_mirror_write(MirrorWrite::PutUserCredentials(creds))
+                .await;
+            drop(_lock);
+            if let Some(pending) = pending {
+                this.finish_mirror_write(
+                    "update_user_password",
+                    user_id.to_string(),
+                    pg_elapsed,
+                    pending,
+                )
+                .await;
+            }
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Atomically updates `user_id`'s password hash, deletes all existing sessions
+    /// for `user_id`, and optionally inserts `new_session` in a single PostgreSQL
+    /// transaction and a single `db-engine` `WriteBatch` under `lock_user(user_id)`.
+    ///
+    /// Returns the number of previously active sessions revoked, or
+    /// `Err(StorageError::NotFound)` if the user does not exist.
+    pub async fn change_password_and_rotate_sessions(
+        &self,
+        user_id: Uuid,
+        new_password_hash: String,
+        new_session: Option<&Session>,
+    ) -> StorageResult<u64> {
+        let this = self.clone();
+        let new_session = new_session.map(normalize_session_for_storage);
+        if let Some(ref s) = new_session
+            && s.user_id != user_id
+        {
+            return Err(StorageError::InvalidInput(
+                "rotated session user_id must match target user".into(),
+            ));
+        }
+        detached(async move {
+            let _lock = this.lock_user(user_id).await;
+            let t0 = Instant::now();
+            let Some((_creds, deleted_tokens)) = this
+                .postgres
+                .change_password_and_rotate_sessions(
+                    user_id,
+                    &new_password_hash,
+                    new_session.as_ref(),
+                )
+                .await?
+            else {
+                return Err(StorageError::NotFound("user not found".into()));
+            };
+            let pg_elapsed = t0.elapsed();
+            let revoked_count = deleted_tokens.len() as u64;
+            let pending = this
+                .enqueue_mirror_write(MirrorWrite::ChangePassword {
+                    user_id,
+                    password_hash: new_password_hash,
+                    deleted_tokens,
+                    new_session,
+                })
+                .await;
+            drop(_lock);
+            if let Some(pending) = pending {
+                this.finish_mirror_write(
+                    "change_password_and_rotate_sessions",
+                    user_id.to_string(),
+                    pg_elapsed,
+                    pending,
+                )
+                .await;
+            }
+            Ok(revoked_count)
+        })
+        .await
+    }
+
     // ---- Sessions ----
 
     pub async fn create_session(&self, session: &Session) -> StorageResult<()> {
         let this = self.clone();
-        let mut session = session.clone();
-        if session.expires_at.is_none() {
-            session.expires_at = Some(session.created_at + time::Duration::days(30));
-        }
+        let session = normalize_session_for_storage(session);
         detached(async move {
+            let _lock = this.lock_user(session.user_id).await;
             let t0 = Instant::now();
             this.postgres.create_session(&session).await?;
             let pg_elapsed = t0.elapsed();
             let key = redact_token(&session.token);
-            this.mirror_write("create_session", key, pg_elapsed, MirrorWrite::PutSession(session))
+            let pending = this
+                .enqueue_mirror_write(MirrorWrite::PutSession(session))
                 .await;
+            drop(_lock);
+            if let Some(pending) = pending {
+                this.finish_mirror_write("create_session", key, pg_elapsed, pending)
+                    .await;
+            }
             Ok(())
+        })
+        .await
+    }
+
+    /// Inserts `session` only if `session.user_id`'s stored `password_hash` still
+    /// equals `expected_password_hash`, preventing a concurrent login from minting
+    /// a session after a password change.
+    pub async fn create_session_if_password_hash_matches(
+        &self,
+        session: &Session,
+        expected_password_hash: &str,
+    ) -> StorageResult<bool> {
+        let this = self.clone();
+        let session = normalize_session_for_storage(session);
+        let expected_password_hash = expected_password_hash.to_string();
+        detached(async move {
+            let _lock = this.lock_user(session.user_id).await;
+            let t0 = Instant::now();
+            let inserted = this
+                .postgres
+                .create_session_if_password_hash_matches(&session, &expected_password_hash)
+                .await?;
+            let pg_elapsed = t0.elapsed();
+            if inserted {
+                let key = redact_token(&session.token);
+                let pending = this
+                    .enqueue_mirror_write(MirrorWrite::PutSession(session))
+                    .await;
+                drop(_lock);
+                if let Some(pending) = pending {
+                    this.finish_mirror_write(
+                        "create_session_if_password_hash_matches",
+                        key,
+                        pg_elapsed,
+                        pending,
+                    )
+                    .await;
+                }
+            }
+            Ok(inserted)
         })
         .await
     }
@@ -544,17 +724,137 @@ impl MirroredStore {
         Ok(pg_val)
     }
 
-    pub async fn delete_session(&self, token: &str) -> StorageResult<()> {
+    pub async fn list_user_sessions(&self, user_id: Uuid) -> StorageResult<Vec<Session>> {
+        let t0 = Instant::now();
+        let pg_val = self.postgres.list_user_sessions(user_id).await?;
+        let pg_elapsed = t0.elapsed();
+        self.shadow_read(
+            "list_user_sessions",
+            || user_id.to_string(),
+            pg_elapsed,
+            &pg_val,
+            move |e| ops::list_user_sessions(e, user_id),
+        )
+        .await;
+        Ok(pg_val)
+    }
+
+    pub async fn delete_session(&self, user_id: Uuid, token: &str) -> StorageResult<()> {
         let this = self.clone();
         let token = token.to_string();
         detached(async move {
+            let _lock = this.lock_user(user_id).await;
             let t0 = Instant::now();
             this.postgres.delete_session(&token).await?;
             let pg_elapsed = t0.elapsed();
             let key = redact_token(&token);
-            this.mirror_write("delete_session", key, pg_elapsed, MirrorWrite::DeleteSession(token))
+            let pending = this
+                .enqueue_mirror_write(MirrorWrite::DeleteSession(token))
                 .await;
+            drop(_lock);
+            if let Some(pending) = pending {
+                this.finish_mirror_write("delete_session", key, pg_elapsed, pending)
+                    .await;
+            }
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_session_by_id(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+    ) -> StorageResult<Option<String>> {
+        let this = self.clone();
+        detached(async move {
+            let _lock = this.lock_user(user_id).await;
+            let t0 = Instant::now();
+            let deleted_token = this
+                .postgres
+                .delete_session_by_id(user_id, session_id)
+                .await?;
+            let pg_elapsed = t0.elapsed();
+            if let Some(ref token) = deleted_token {
+                let key = redact_token(token);
+                let pending = this
+                    .enqueue_mirror_write(MirrorWrite::DeleteSession(token.clone()))
+                    .await;
+                drop(_lock);
+                if let Some(pending) = pending {
+                    this.finish_mirror_write("delete_session_by_id", key, pg_elapsed, pending)
+                        .await;
+                }
+            }
+            Ok(deleted_token)
+        })
+        .await
+    }
+
+    pub async fn delete_user_sessions(
+        &self,
+        user_id: Uuid,
+        except_token_hash: Option<&str>,
+    ) -> StorageResult<Vec<String>> {
+        let this = self.clone();
+        let except = except_token_hash.map(str::to_string);
+        detached(async move {
+            let _lock = this.lock_user(user_id).await;
+            let t0 = Instant::now();
+            let deleted_tokens = this
+                .postgres
+                .delete_user_sessions(user_id, except.as_deref())
+                .await?;
+            let pg_elapsed = t0.elapsed();
+            if !deleted_tokens.is_empty() {
+                let pending = this
+                    .enqueue_mirror_write(MirrorWrite::DeleteSessions(deleted_tokens.clone()))
+                    .await;
+                drop(_lock);
+                if let Some(pending) = pending {
+                    this.finish_mirror_write(
+                        "delete_user_sessions",
+                        user_id.to_string(),
+                        pg_elapsed,
+                        pending,
+                    )
+                    .await;
+                }
+            }
+            Ok(deleted_tokens)
+        })
+        .await
+    }
+
+    pub async fn touch_session(
+        &self,
+        user_id: Uuid,
+        token: &str,
+        last_seen_at: OffsetDateTime,
+    ) -> StorageResult<bool> {
+        let this = self.clone();
+        let token = token.to_string();
+        let last_seen_at = truncate_to_utc_micros(last_seen_at);
+        detached(async move {
+            let _lock = this.lock_user(user_id).await;
+            let t0 = Instant::now();
+            let updated = this.postgres.touch_session(&token, last_seen_at).await?;
+            let pg_elapsed = t0.elapsed();
+            if updated {
+                let key = redact_token(&token);
+                let pending = this
+                    .enqueue_mirror_write(MirrorWrite::TouchSession {
+                        token,
+                        last_seen_at,
+                    })
+                    .await;
+                drop(_lock);
+                if let Some(pending) = pending {
+                    this.finish_mirror_write("touch_session", key, pg_elapsed, pending)
+                        .await;
+                }
+            }
+            Ok(updated)
         })
         .await
     }
@@ -1593,6 +1893,30 @@ impl MirroredStore {
         }
     }
 
+    /// Serializes per-user session and credential mutations so PostgreSQL commit
+    /// order and `db-engine` FIFO enqueue order stay identical for every user.
+    async fn lock_user(&self, user_id: Uuid) -> ConvLockGuard {
+        let mutex = {
+            let mut map = self.user_locks.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 1024 {
+                map.retain(|_, weak| weak.strong_count() > 0);
+            }
+            if let Some(existing) = map.get(&user_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(user_id, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        let guard = mutex.lock_owned().await;
+        ConvLockGuard {
+            conversation_id: user_id,
+            locks: Arc::clone(&self.user_locks),
+            guard: Some(guard),
+        }
+    }
+
     /// Enqueues a mirrored write onto the `db-engine` FIFO channel without waiting
     /// for disk fsync. Returns `None` when mirroring is disabled.
     async fn enqueue_mirror_write(&self, write: MirrorWrite) -> Option<PendingWrite> {
@@ -1688,6 +2012,28 @@ impl MirroredStore {
             custom_elapsed,
             custom_res,
         );
+    }
+}
+
+/// Normalizes a `Session`'s timestamps to UTC microsecond precision and ensures
+/// `expires_at` is populated so PostgreSQL and `db-engine` always store identical values.
+fn normalize_session_for_storage(session: &Session) -> Session {
+    let created_at = truncate_to_utc_micros(session.created_at);
+    let last_seen_at = truncate_to_utc_micros(session.last_seen_at);
+    let expires_at = Some(
+        session
+            .expires_at
+            .map(truncate_to_utc_micros)
+            .unwrap_or_else(|| created_at + time::Duration::days(30)),
+    );
+    Session {
+        id: session.id,
+        token: session.token.clone(),
+        user_id: session.user_id,
+        user_agent: session.user_agent.clone(),
+        created_at,
+        last_seen_at,
+        expires_at,
     }
 }
 

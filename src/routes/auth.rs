@@ -1,17 +1,53 @@
 use axum::Json;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Path, State};
+use axum::http::header::{SET_COOKIE, USER_AGENT};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::crypto;
 use crate::error::AppError;
-use crate::models::{Session, User, normalize_username, utc_now_micros};
+use crate::models::{
+    Session, SessionInfo, User, normalize_username, sanitize_user_agent, utc_now_micros,
+};
 
-use super::state::{AppState, AuthContext, ClientIp, WS_TICKET_TTL, constant_time_token_eq};
+use super::state::{
+    AppState, AuthContext, ClientIp, HEADER_X_AUTH_MODE, SESSION_COOKIE_NAME, WS_TICKET_TTL,
+    constant_time_token_eq,
+};
 
-/// Default session lifetime in days.
+/// Default absolute session lifetime in days.
 pub const SESSION_TTL_DAYS: i64 = 30;
+const SESSION_COOKIE_MAX_AGE_SECS: i64 = SESSION_TTL_DAYS * 86_400;
+
+fn build_session_cookie(raw_token: &str, secure_cookies: bool) -> HeaderValue {
+    let secure = if secure_cookies { "; Secure" } else { "" };
+    let val = format!(
+        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}{secure}"
+    );
+    HeaderValue::from_str(&val).expect("valid session Set-Cookie header")
+}
+
+fn build_clear_session_cookie(secure_cookies: bool) -> HeaderValue {
+    let secure = if secure_cookies { "; Secure" } else { "" };
+    let val = format!(
+        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure}"
+    );
+    HeaderValue::from_str(&val).expect("valid clear Set-Cookie header")
+}
+
+fn wants_cookie_only_response(headers: &HeaderMap) -> bool {
+    headers
+        .get(&HEADER_X_AUTH_MODE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cookie"))
+}
+
+fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
+    sanitize_user_agent(raw)
+}
 
 #[derive(Debug, Serialize)]
 pub(super) struct HealthResponse {
@@ -116,11 +152,96 @@ impl std::fmt::Debug for AuthResponse {
     }
 }
 
+/// Cookie-mode auth response omitting the raw session token from the JSON body.
+#[derive(Debug, Serialize)]
+struct CookieAuthResponse {
+    user: User,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionsListResponse {
+    pub sessions: Vec<SessionInfo>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct LogoutAllRequest {
+    #[serde(default)]
+    keep_current: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LogoutAllResponse {
+    pub revoked_sessions: usize,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ChangePasswordRequest {
+    #[serde(deserialize_with = "deserialize_zeroizing_string")]
+    current_password: zeroize::Zeroizing<String>,
+    #[serde(deserialize_with = "deserialize_zeroizing_string")]
+    new_password: zeroize::Zeroizing<String>,
+    #[serde(default)]
+    keep_current_session: Option<bool>,
+}
+
+impl std::fmt::Debug for ChangePasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangePasswordRequest")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .field("keep_current_session", &self.keep_current_session)
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ChangePasswordResponse {
+    pub revoked_sessions: usize,
+    pub session_rotated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for ChangePasswordResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangePasswordResponse")
+            .field("revoked_sessions", &self.revoked_sessions)
+            .field("session_rotated", &self.session_rotated)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+fn auth_response_with_cookie(
+    status: StatusCode,
+    user: User,
+    raw_token: String,
+    secure_cookies: bool,
+    cookie_only: bool,
+) -> Response {
+    let cookie = build_session_cookie(&raw_token, secure_cookies);
+    let mut resp = if cookie_only {
+        (status, Json(CookieAuthResponse { user })).into_response()
+    } else {
+        (
+            status,
+            Json(AuthResponse {
+                user,
+                token: raw_token,
+            }),
+        )
+            .into_response()
+    };
+    resp.headers_mut().append(SET_COOKIE, cookie);
+    resp
+}
+
 pub(super) async fn register_user(
     State(state): State<AppState>,
     ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
-) -> Result<(StatusCode, Json<AuthResponse>), AppError> {
+) -> Result<Response, AppError> {
     if !state.allow_registration {
         return Err(AppError::Forbidden(
             "registration is disabled on this server".into(),
@@ -178,27 +299,31 @@ pub(super) async fn register_user(
 
     let raw_token = crypto::generate_session_token();
     let session = Session {
+        id: Uuid::new_v4(),
         token: crypto::hash_session_token(&raw_token),
         user_id: user.id,
+        user_agent: extract_user_agent(&headers),
         created_at: now,
+        last_seen_at: now,
         expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
     };
     state.store.create_session(&session).await?;
 
-    Ok((
+    Ok(auth_response_with_cookie(
         StatusCode::CREATED,
-        Json(AuthResponse {
-            user,
-            token: raw_token,
-        }),
+        user,
+        raw_token,
+        state.secure_cookies,
+        wants_cookie_only_response(&headers),
     ))
 }
 
 pub(super) async fn login_user(
     State(state): State<AppState>,
     ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
     Json(req): Json<AuthRequest>,
-) -> Result<Json<AuthResponse>, AppError> {
+) -> Result<Response, AppError> {
     let username = normalize_username(&req.username).map_err(AppError::BadRequest)?;
     if req.password.is_empty() {
         return Err(AppError::BadRequest("password is required".into()));
@@ -249,35 +374,306 @@ pub(super) async fn login_user(
         ));
     }
 
-    attempt_guard.mark_succeeded();
-
-    let user = maybe_creds
-        .expect("verified login implies user credentials exist")
-        .user;
+    let creds = maybe_creds.expect("verified login implies user credentials exist");
+    let expected_password_hash = creds
+        .password_hash
+        .expect("verified login implies password hash exists");
+    let user = creds.user;
 
     let now = utc_now_micros();
     let raw_token = crypto::generate_session_token();
     let session = Session {
+        id: Uuid::new_v4(),
         token: crypto::hash_session_token(&raw_token),
         user_id: user.id,
+        user_agent: extract_user_agent(&headers),
         created_at: now,
+        last_seen_at: now,
         expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
     };
-    state.store.create_session(&session).await?;
+    let inserted = match state
+        .store
+        .create_session_if_password_hash_matches(&session, &expected_password_hash)
+        .await
+    {
+        Ok(inserted) => inserted,
+        Err(err) => {
+            attempt_guard.cancel();
+            return Err(err.into());
+        }
+    };
+    if !inserted {
+        drop(attempt_guard);
+        return Err(AppError::Unauthorized(
+            "invalid username or password".into(),
+        ));
+    }
 
-    Ok(Json(AuthResponse {
+    attempt_guard.mark_succeeded();
+
+    Ok(auth_response_with_cookie(
+        StatusCode::OK,
         user,
-        token: raw_token,
-    }))
+        raw_token,
+        state.secure_cookies,
+        wants_cookie_only_response(&headers),
+    ))
 }
 
 pub(super) async fn logout_user(
     State(state): State<AppState>,
     auth: AuthContext,
-) -> Result<StatusCode, AppError> {
-    state.store.delete_session(&auth.token_hash).await?;
+) -> Result<Response, AppError> {
+    state
+        .store
+        .delete_session(auth.user.id, &auth.token_hash)
+        .await?;
     state.hub.disconnect_session(auth.user.id, &auth.token_hash);
-    Ok(StatusCode::NO_CONTENT)
+    state.prune_ws_tickets_for_session(&auth.token_hash);
+
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    resp.headers_mut()
+        .append(SET_COOKIE, build_clear_session_cookie(state.secure_cookies));
+    Ok(resp)
+}
+
+pub(super) async fn list_sessions(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<SessionsListResponse>, AppError> {
+    let now = utc_now_micros();
+    let sessions = state
+        .store
+        .list_user_sessions(auth.user.id)
+        .await?
+        .into_iter()
+        .filter(|s| !state.session_is_expired(s, now))
+        .map(|s| s.to_info(&auth.token_hash))
+        .collect();
+    Ok(Json(SessionsListResponse { sessions }))
+}
+
+pub(super) async fn revoke_session(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(session_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let Some(revoked_token_hash) = state
+        .store
+        .delete_session_by_id(auth.user.id, session_id)
+        .await?
+    else {
+        return Err(AppError::NotFound("session not found".into()));
+    };
+
+    state
+        .hub
+        .disconnect_session(auth.user.id, &revoked_token_hash);
+    state.prune_ws_tickets_for_session(&revoked_token_hash);
+
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if session_id == auth.session_id || revoked_token_hash == auth.token_hash {
+        resp.headers_mut()
+            .append(SET_COOKIE, build_clear_session_cookie(state.secure_cookies));
+    }
+    Ok(resp)
+}
+
+pub(super) async fn logout_all(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    body: Option<Json<LogoutAllRequest>>,
+) -> Result<Response, AppError> {
+    let keep_current = body.map(|Json(r)| r.keep_current).unwrap_or(false);
+    let except_hash = if keep_current {
+        Some(auth.token_hash.as_str())
+    } else {
+        None
+    };
+
+    let deleted_tokens = state
+        .store
+        .delete_user_sessions(auth.user.id, except_hash)
+        .await?;
+
+    if keep_current {
+        state
+            .hub
+            .disconnect_user_except_session(auth.user.id, &auth.token_hash);
+        state
+            .prune_ws_tickets_for_user(auth.user.id, Some(&auth.token_hash));
+        Ok(Json(LogoutAllResponse {
+            revoked_sessions: deleted_tokens.len(),
+        })
+        .into_response())
+    } else {
+        state.hub.disconnect_user(auth.user.id);
+        state.prune_ws_tickets_for_user(auth.user.id, None);
+        let mut resp = Json(LogoutAllResponse {
+            revoked_sessions: deleted_tokens.len(),
+        })
+        .into_response();
+        resp.headers_mut()
+            .append(SET_COOKIE, build_clear_session_cookie(state.secure_cookies));
+        Ok(resp)
+    }
+}
+
+pub(super) async fn change_password(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    auth: AuthContext,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Result<Response, AppError> {
+    if req.current_password.is_empty() {
+        return Err(AppError::BadRequest("current password is required".into()));
+    }
+    if req.current_password.len() > crypto::MAX_PASSWORD_LEN {
+        return Err(AppError::BadRequest(format!(
+            "current password must be at most {} bytes",
+            crypto::MAX_PASSWORD_LEN
+        )));
+    }
+    crypto::validate_password(&req.new_password).map_err(AppError::BadRequest)?;
+    if *req.new_password == *req.current_password {
+        return Err(AppError::BadRequest(
+            "new password must be different from current password".into(),
+        ));
+    }
+
+    let keep_current_session = req.keep_current_session.unwrap_or(true);
+    let attempt_guard = state.reserve_login_attempt(client_ip, &auth.user.username)?;
+
+    let maybe_creds = match state
+        .store
+        .get_user_credentials_by_username(&auth.user.username)
+        .await
+    {
+        Ok(creds) => creds,
+        Err(err) => {
+            attempt_guard.cancel();
+            return Err(err.into());
+        }
+    };
+    let verify_permit = match state.acquire_argon2_login_permit().await {
+        Ok(permit) => permit,
+        Err(err) => {
+            attempt_guard.cancel();
+            return Err(err);
+        }
+    };
+
+    let current_password = req.current_password;
+    let hash_opt = maybe_creds.as_ref().and_then(|c| c.password_hash.clone());
+    let verified = tokio::task::spawn_blocking(move || {
+        let _permit = verify_permit;
+        match hash_opt {
+            Some(hash) => crypto::verify_password(&current_password, &hash),
+            None => {
+                crypto::dummy_verify_password(&current_password);
+                false
+            }
+        }
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password verification task failed: {e}")))?;
+
+    if !verified {
+        drop(attempt_guard);
+        return Err(AppError::Unauthorized(
+            "current password is incorrect".into(),
+        ));
+    }
+
+    attempt_guard.mark_succeeded();
+
+    let hash_permit = state.acquire_argon2_register_permit().await?;
+    let new_password = req.new_password;
+    let new_password_hash = tokio::task::spawn_blocking(move || {
+        let _permit = hash_permit;
+        crypto::hash_password(&new_password)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password hashing task failed: {e}")))?
+    .map_err(AppError::Internal)?;
+
+    if keep_current_session {
+        let now = utc_now_micros();
+        let new_raw_token = crypto::generate_session_token();
+        let new_token_hash = crypto::hash_session_token(&new_raw_token);
+        let rotated_session = Session {
+            id: Uuid::new_v4(),
+            token: new_token_hash.clone(),
+            user_id: auth.user.id,
+            user_agent: extract_user_agent(&headers),
+            created_at: now,
+            last_seen_at: now,
+            expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
+        };
+
+        let revoked_count = match state
+            .store
+            .change_password_and_rotate_sessions(
+                auth.user.id,
+                new_password_hash,
+                Some(&rotated_session),
+            )
+            .await
+        {
+            Ok(count) => count,
+            Err(crate::storage::StorageError::NotFound(_)) => {
+                return Err(AppError::Unauthorized("session user not found".into()));
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        state
+            .hub
+            .disconnect_user_except_session(auth.user.id, &new_token_hash);
+        state
+            .prune_ws_tickets_for_user(auth.user.id, Some(&new_token_hash));
+
+        let cookie_only = wants_cookie_only_response(&headers);
+        let cookie = build_session_cookie(&new_raw_token, state.secure_cookies);
+        let mut resp = Json(ChangePasswordResponse {
+            revoked_sessions: usize::try_from(revoked_count).unwrap_or(usize::MAX),
+            session_rotated: true,
+            token: if cookie_only {
+                None
+            } else {
+                Some(new_raw_token)
+            },
+        })
+        .into_response();
+        resp.headers_mut().append(SET_COOKIE, cookie);
+        Ok(resp)
+    } else {
+        let revoked_count = match state
+            .store
+            .change_password_and_rotate_sessions(auth.user.id, new_password_hash, None)
+            .await
+        {
+            Ok(count) => count,
+            Err(crate::storage::StorageError::NotFound(_)) => {
+                return Err(AppError::Unauthorized("session user not found".into()));
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        state.hub.disconnect_user(auth.user.id);
+        state.prune_ws_tickets_for_user(auth.user.id, None);
+
+        let mut resp = Json(ChangePasswordResponse {
+            revoked_sessions: usize::try_from(revoked_count).unwrap_or(usize::MAX),
+            session_rotated: false,
+            token: None,
+        })
+        .into_response();
+        resp.headers_mut()
+            .append(SET_COOKIE, build_clear_session_cookie(state.secure_cookies));
+        Ok(resp)
+    }
 }
 
 #[derive(Serialize, Deserialize)]

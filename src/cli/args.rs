@@ -77,6 +77,21 @@ pub enum GroupCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangePasswordSource {
+    Stdin,
+    Separate {
+        current_file: Option<PathBuf>,
+        new_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionsCommand {
+    List,
+    Revoke { session_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help(Option<String>),
     Version,
@@ -90,7 +105,15 @@ pub enum Command {
         username: String,
         password_source: PasswordSource,
     },
-    Logout,
+    Logout {
+        all: bool,
+        keep_current: bool,
+    },
+    ChangePassword {
+        password_source: ChangePasswordSource,
+        logout_all: bool,
+    },
+    Sessions(SessionsCommand),
     Whoami,
     Users,
     Chats,
@@ -124,6 +147,10 @@ pub enum Command {
         token_source: AdminTokenSource,
     },
     AdminAudit {
+        token_source: AdminTokenSource,
+    },
+    AdminRevokeSessions {
+        target: String,
         token_source: AdminTokenSource,
     },
 }
@@ -257,10 +284,9 @@ where
                 password_source,
             }
         }
-        "logout" => {
-            ensure_no_args("logout", sub_args)?;
-            Command::Logout
-        }
+        "logout" => parse_logout(sub_args)?,
+        "change-password" => parse_change_password(sub_args)?,
+        "sessions" | "session" => parse_sessions(sub_args)?,
         "whoami" => {
             ensure_no_args("whoami", sub_args)?;
             Command::Whoami
@@ -450,6 +476,195 @@ fn parse_auth(
         password_source.unwrap_or(PasswordSource::EnvOrPrompt),
         invite_code_source.unwrap_or(InviteCodeSource::EnvOrPrompt),
     ))
+}
+
+fn parse_logout(args: &[String]) -> Result<Command, String> {
+    let mut all = false;
+    let mut keep_current = false;
+    for arg in args {
+        match arg.as_str() {
+            "--all" => all = true,
+            "--keep-current" => keep_current = true,
+            _ if arg.starts_with('-') => {
+                return Err(format!(
+                    "unknown option '{arg}' for `logout` (supported options: --all, --keep-current)"
+                ));
+            }
+            _ => {
+                return Err(format!("unexpected argument '{arg}' for `logout`"));
+            }
+        }
+    }
+    if keep_current && !all {
+        return Err("--keep-current requires --all".into());
+    }
+    Ok(Command::Logout { all, keep_current })
+}
+
+fn parse_sessions(args: &[String]) -> Result<Command, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Ok(Command::Sessions(SessionsCommand::List));
+    };
+    let rest = &args[1..];
+    match sub {
+        "list" | "ls" => {
+            ensure_no_args("sessions list", rest)?;
+            Ok(Command::Sessions(SessionsCommand::List))
+        }
+        "revoke" | "rm" => {
+            let mut pos = collect_group_positionals("sessions revoke", rest)?;
+            if pos.len() != 1 {
+                return Err("usage: messenger sessions revoke <session_id>".into());
+            }
+            Ok(Command::Sessions(SessionsCommand::Revoke {
+                session_id: pos.remove(0),
+            }))
+        }
+        other => Err(format!(
+            "unknown sessions subcommand '{other}' (expected `list` or `revoke <session_id>`)"
+        )),
+    }
+}
+
+fn parse_change_password(args: &[String]) -> Result<Command, String> {
+    let mut logout_all = false;
+    let mut password_stdin = false;
+    let mut current_file: Option<PathBuf> = None;
+    let mut new_file: Option<PathBuf> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--logout-all" => {
+                logout_all = true;
+                i += 1;
+            }
+            "--password"
+            | "-P"
+            | "--current-password"
+            | "--new-password" => {
+                return Err(
+                    "password CLI flags are disabled because CLI arguments expose secrets in process listings and shell history; use the interactive prompt, MESSENGER_CURRENT_PASSWORD / MESSENGER_NEW_PASSWORD, --password-stdin, or --current-password-file / --new-password-file <PATH>"
+                        .into(),
+                );
+            }
+            _ if arg.starts_with("--password=")
+                || arg.starts_with("--current-password=")
+                || arg.starts_with("--new-password=") =>
+            {
+                return Err(
+                    "password CLI flags are disabled because CLI arguments expose secrets in process listings and shell history; use the interactive prompt, MESSENGER_CURRENT_PASSWORD / MESSENGER_NEW_PASSWORD, --password-stdin, or --current-password-file / --new-password-file <PATH>"
+                        .into(),
+                );
+            }
+            "--password-stdin" => {
+                if password_stdin {
+                    return Err("cannot specify --password-stdin more than once".into());
+                }
+                if current_file.is_some() || new_file.is_some() {
+                    return Err(
+                        "cannot combine --password-stdin with --current-password-file or --new-password-file"
+                            .into(),
+                    );
+                }
+                password_stdin = true;
+                i += 1;
+            }
+            "--current-password-file" => {
+                if password_stdin {
+                    return Err(
+                        "cannot combine --password-stdin with --current-password-file or --new-password-file"
+                            .into(),
+                    );
+                }
+                if current_file.is_some() {
+                    return Err("cannot specify --current-password-file more than once".into());
+                }
+                let path = next_value(args, &mut i, arg)?;
+                if path.is_empty() {
+                    return Err("missing file path for --current-password-file".into());
+                }
+                current_file = Some(PathBuf::from(path));
+            }
+            _ if arg.starts_with("--current-password-file=") => {
+                if password_stdin {
+                    return Err(
+                        "cannot combine --password-stdin with --current-password-file or --new-password-file"
+                            .into(),
+                    );
+                }
+                if current_file.is_some() {
+                    return Err("cannot specify --current-password-file more than once".into());
+                }
+                let path = &arg["--current-password-file=".len()..];
+                if path.is_empty() {
+                    return Err("missing file path for --current-password-file=".into());
+                }
+                current_file = Some(PathBuf::from(path));
+                i += 1;
+            }
+            "--new-password-file" => {
+                if password_stdin {
+                    return Err(
+                        "cannot combine --password-stdin with --current-password-file or --new-password-file"
+                            .into(),
+                    );
+                }
+                if new_file.is_some() {
+                    return Err("cannot specify --new-password-file more than once".into());
+                }
+                let path = next_value(args, &mut i, arg)?;
+                if path.is_empty() {
+                    return Err("missing file path for --new-password-file".into());
+                }
+                new_file = Some(PathBuf::from(path));
+            }
+            _ if arg.starts_with("--new-password-file=") => {
+                if password_stdin {
+                    return Err(
+                        "cannot combine --password-stdin with --current-password-file or --new-password-file"
+                            .into(),
+                    );
+                }
+                if new_file.is_some() {
+                    return Err("cannot specify --new-password-file more than once".into());
+                }
+                let path = &arg["--new-password-file=".len()..];
+                if path.is_empty() {
+                    return Err("missing file path for --new-password-file=".into());
+                }
+                new_file = Some(PathBuf::from(path));
+                i += 1;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(
+                    "unknown option for `change-password` (supported options: --logout-all, --password-stdin, --current-password-file <PATH>, --new-password-file <PATH>)"
+                        .into(),
+                );
+            }
+            _ => {
+                return Err(
+                    "unexpected positional argument for `change-password` (pass passwords via interactive prompt, MESSENGER_CURRENT_PASSWORD / MESSENGER_NEW_PASSWORD, --password-stdin, or --*-password-file — never as a CLI argument)"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    let password_source = if password_stdin {
+        ChangePasswordSource::Stdin
+    } else {
+        ChangePasswordSource::Separate {
+            current_file,
+            new_file,
+        }
+    };
+
+    Ok(Command::ChangePassword {
+        password_source,
+        logout_all,
+    })
 }
 
 fn parse_group(args: &[String]) -> Result<Command, String> {
@@ -993,65 +1208,108 @@ fn parse_read(args: &[String]) -> Result<Command, String> {
 fn parse_admin(args: &[String]) -> Result<Command, String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
-            "missing admin subcommand: expected `validation` or `audit`. Run `messenger help admin`."
+            "missing admin subcommand: expected `validation`, `audit`, or `revoke-sessions`. Run `messenger help admin`."
                 .into(),
         );
     };
 
+    let accepts_target = sub == "revoke-sessions";
     let mut token_source: Option<AdminTokenSource> = None;
+    let mut target: Option<String> = None;
+    let mut after_dd = false;
     let mut i = 1;
     while i < args.len() {
         let arg = &args[i];
-        match arg.as_str() {
-            "--admin-token" => {
-                return Err(
-                    "--admin-token is disabled because CLI arguments expose secrets in process listings and shell history; set ADMIN_TOKEN or pass --admin-token-stdin / --admin-token-file <PATH>"
-                        .into(),
-                );
-            }
-            _ if arg.starts_with("--admin-token=") => {
-                return Err(
-                    "--admin-token is disabled because CLI arguments expose secrets in process listings and shell history; set ADMIN_TOKEN or pass --admin-token-stdin / --admin-token-file <PATH>"
-                        .into(),
-                );
-            }
-            "--admin-token-stdin" => {
-                if token_source.is_some() {
-                    return Err("cannot combine --admin-token-stdin and --admin-token-file".into());
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd {
+            match arg.as_str() {
+                "--admin-token" => {
+                    return Err(
+                        "--admin-token is disabled because CLI arguments expose secrets in process listings and shell history; set ADMIN_TOKEN or pass --admin-token-stdin / --admin-token-file <PATH>"
+                            .into(),
+                    );
                 }
-                token_source = Some(AdminTokenSource::Stdin);
-                i += 1;
-            }
-            "--admin-token-file" => {
-                if token_source.is_some() {
-                    return Err("cannot combine --admin-token-stdin and --admin-token-file".into());
+                _ if arg.starts_with("--admin-token=") => {
+                    return Err(
+                        "--admin-token is disabled because CLI arguments expose secrets in process listings and shell history; set ADMIN_TOKEN or pass --admin-token-stdin / --admin-token-file <PATH>"
+                            .into(),
+                    );
                 }
-                let path = next_value(args, &mut i, arg)?;
-                token_source = Some(AdminTokenSource::File(PathBuf::from(path)));
-            }
-            _ if arg.starts_with("--admin-token-file=") => {
-                if token_source.is_some() {
-                    return Err("cannot combine --admin-token-stdin and --admin-token-file".into());
+                "--admin-token-stdin" => {
+                    if token_source.is_some() {
+                        return Err(
+                            "cannot combine --admin-token-stdin and --admin-token-file".into(),
+                        );
+                    }
+                    token_source = Some(AdminTokenSource::Stdin);
+                    i += 1;
+                    continue;
                 }
-                token_source = Some(AdminTokenSource::File(PathBuf::from(
-                    &arg["--admin-token-file=".len()..],
-                )));
-                i += 1;
-            }
-            _ => {
-                return Err(format!(
-                    "unexpected argument for `admin {sub}` (set ADMIN_TOKEN or pass --admin-token-stdin / --admin-token-file <PATH>)"
-                ));
+                "--admin-token-file" => {
+                    if token_source.is_some() {
+                        return Err(
+                            "cannot combine --admin-token-stdin and --admin-token-file".into(),
+                        );
+                    }
+                    let path = next_value(args, &mut i, arg)?;
+                    if path.is_empty() {
+                        return Err("missing file path for --admin-token-file".into());
+                    }
+                    token_source = Some(AdminTokenSource::File(PathBuf::from(path)));
+                    continue;
+                }
+                _ if arg.starts_with("--admin-token-file=") => {
+                    if token_source.is_some() {
+                        return Err(
+                            "cannot combine --admin-token-stdin and --admin-token-file".into(),
+                        );
+                    }
+                    let path = &arg["--admin-token-file=".len()..];
+                    if path.is_empty() {
+                        return Err("missing file path for --admin-token-file=".into());
+                    }
+                    token_source = Some(AdminTokenSource::File(PathBuf::from(path)));
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!(
+                        "unknown option for `admin {sub}` (supported options: --admin-token-stdin, --admin-token-file <PATH>)"
+                    ));
+                }
+                _ => {}
             }
         }
+        if accepts_target && target.is_none() {
+            target = Some(arg.clone());
+            i += 1;
+            continue;
+        }
+        return Err(format!(
+            "unexpected argument for `admin {sub}` (set ADMIN_TOKEN or pass --admin-token-stdin / --admin-token-file <PATH>)"
+        ));
     }
 
     let token_source = token_source.unwrap_or(AdminTokenSource::Env);
     match sub {
         "validation" | "stats" => Ok(Command::AdminValidation { token_source }),
         "audit" => Ok(Command::AdminAudit { token_source }),
+        "revoke-sessions" => {
+            let target = target.ok_or_else(|| {
+                "usage: messenger admin revoke-sessions <user_id|@username> [--admin-token-stdin | --admin-token-file <PATH>]"
+                    .to_string()
+            })?;
+            Ok(Command::AdminRevokeSessions {
+                target,
+                token_source,
+            })
+        }
         other => Err(format!(
-            "unknown admin subcommand '{other}' (expected `validation` or `audit`)"
+            "unknown admin subcommand '{other}' (expected `validation`, `audit`, or `revoke-sessions`)"
         )),
     }
 }
@@ -1208,17 +1466,82 @@ In-chat slash commands:
   /quit, /exit          Leave the chat cleanly
 "
         .to_string(),
-        Some("admin") => "\
-Usage: messenger [--server <URL>] admin <validation|audit> [--admin-token-stdin | --admin-token-file <PATH>]
+        Some("logout") => "\
+Usage: messenger logout [OPTIONS]
 
-Inspect PostgreSQL <-> db-engine mirrored storage telemetry or run a full
-1-to-1 parity audit. Reads ADMIN_TOKEN from the environment by default.
-Never falls back to user profile URLs; pass --server or MESSENGER_SERVER_URL
-to target a non-default server.
+Revoke your active session(s) on the server.
+
+Without flags, revokes only the current session and removes the local profile.
+With --all, revokes all active sessions for your account; add --keep-current
+to revoke every other session while keeping the current CLI profile signed in.
+
+Options:
+      --all             Revoke all active sessions for your account
+      --keep-current    Keep the current session active (requires --all)
+
+Examples:
+  messenger logout
+  messenger logout --all
+  messenger logout --all --keep-current
+"
+        .to_string(),
+        Some("sessions") | Some("session") => "\
+Usage: messenger sessions
+       messenger sessions list
+       messenger sessions revoke <session_id>
+
+Inspect active sessions for your account or revoke a specific session by ID.
+Revoking your own current session also removes the local profile file.
 
 Subcommands:
-  validation            Show live write/read parity stats and latencies
-  audit                 Run a full 1-to-1 scan (exits with code 2 on drift)
+  list                  List active sessions (default; alias: ls)
+  revoke <session_id>   Revoke a specific session UUID (alias: rm)
+
+Examples:
+  messenger sessions
+  messenger --json sessions
+  messenger sessions revoke 0195...
+"
+        .to_string(),
+        Some("change-password") => "\
+Usage: messenger change-password [OPTIONS]
+
+Change your account password (Argon2id-verified on the server). Passwords are
+never accepted as CLI arguments.
+
+By default, rotates the current session token (atomically updating the 0600
+local profile file) and revokes all other active sessions. Pass --logout-all
+to revoke every session including the current one and remove the local profile.
+
+Supply passwords interactively (hidden terminal prompt), via environment
+variables (MESSENGER_CURRENT_PASSWORD / MESSENGER_NEW_PASSWORD), via
+--password-stdin (line 1: current password, line 2: new password), or via
+--current-password-file / --new-password-file <PATH>.
+
+Options:
+      --logout-all                    Revoke all sessions including current
+      --password-stdin                Read current (line 1) and new (line 2) passwords from stdin
+      --current-password-file <PATH>  Read current password from a regular file
+      --new-password-file <PATH>      Read new password from a regular file
+
+Examples:
+  messenger change-password
+  messenger change-password --logout-all
+  printf '%s\\n%s\\n' \"$OLD\" \"$NEW\" | messenger change-password --password-stdin
+"
+        .to_string(),
+        Some("admin") => "\
+Usage: messenger [--server <URL>] admin <validation|audit> [--admin-token-stdin | --admin-token-file <PATH>]
+       messenger [--server <URL>] admin revoke-sessions <user_id|@username> [--admin-token-stdin | --admin-token-file <PATH>]
+
+Run administrative operations requiring ADMIN_TOKEN (from the environment by
+default). Never falls back to user profile URLs; pass --server or
+MESSENGER_SERVER_URL to target a non-default server.
+
+Subcommands:
+  validation                         Show live write/read parity stats and latencies
+  audit                              Run a full 1-to-1 scan (exits with code 2 on drift)
+  revoke-sessions <id|@username>     Revoke all sessions & disconnect WebSockets for a user
 
 Options:
       --admin-token-stdin        Read ADMIN_TOKEN from standard input
@@ -1245,7 +1568,9 @@ Commands:
   health                        Check server /health status
   register <username>           Create a new password-protected account and save session
   login <username>              Sign in with username & password and save session
-  logout                        Revoke the current session and remove local token
+  logout [--all]                Revoke current or all sessions (with optional --keep-current)
+  change-password               Change account password and rotate or revoke sessions
+  sessions [revoke <id>]        List active sessions or revoke a specific session
   whoami                        Show the authenticated user and active profile
   users                         List registered users
   chats                         List your conversations (1-1 & groups) with unread counts
@@ -1256,16 +1581,20 @@ Commands:
   read <target>                 Mark a 1-1 or --group conversation read across surfaces
   chat <target>                 Open an interactive live 1-1 or --group WebSocket chat
   watch                         Stream all live WebSocket events (NDJSON with --json)
-  admin <subcommand>            Run storage parity `validation` or `audit`
+  admin <subcommand>            Run `validation`, `audit`, or `revoke-sessions <target>`
 
 Examples:
   messenger register alice
   messenger --profile bob register bob --password-stdin
+  messenger sessions
+  messenger logout --all --keep-current
+  messenger change-password
   messenger send @bob \"Hey Bob!\"
   messenger group create \"Design\" @bob @carol
   messenger send --group \"Design\" --image ./photo.png \"Check this out\"
   messenger --profile bob chat --group \"Design\"
   ADMIN_TOKEN=... messenger admin audit
+  ADMIN_TOKEN=... messenger admin revoke-sessions @bob
 "
         ),
     }
@@ -1739,5 +2068,211 @@ mod tests {
         assert_eq!(parsed.command, Command::Help(Some("chat".into())));
         let group_help = parse_args(["group", "--help"]).unwrap();
         assert_eq!(group_help.command, Command::Help(Some("group".into())));
+        let sessions_help = parse_args(["sessions", "--help"]).unwrap();
+        assert_eq!(sessions_help.command, Command::Help(Some("sessions".into())));
+        let cp_help = parse_args(["change-password", "--help"]).unwrap();
+        assert_eq!(
+            cp_help.command,
+            Command::Help(Some("change-password".into()))
+        );
+    }
+
+    #[test]
+    fn parses_sessions_and_logout_flags() {
+        assert_eq!(
+            parse_args(["sessions"]).unwrap().command,
+            Command::Sessions(SessionsCommand::List)
+        );
+        assert_eq!(
+            parse_args(["sessions", "list"]).unwrap().command,
+            Command::Sessions(SessionsCommand::List)
+        );
+        assert_eq!(
+            parse_args(["sessions", "ls"]).unwrap().command,
+            Command::Sessions(SessionsCommand::List)
+        );
+        assert_eq!(
+            parse_args(["sessions", "revoke", "sess-123"])
+                .unwrap()
+                .command,
+            Command::Sessions(SessionsCommand::Revoke {
+                session_id: "sess-123".into(),
+            })
+        );
+        assert!(parse_args(["sessions", "revoke"]).is_err());
+        assert!(parse_args(["sessions", "revoke", "a", "b"]).is_err());
+        assert!(parse_args(["sessions", "list", "extra"]).is_err());
+        assert!(parse_args(["sessions", "unknown"]).is_err());
+
+        assert_eq!(
+            parse_args(["logout"]).unwrap().command,
+            Command::Logout {
+                all: false,
+                keep_current: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["logout", "--all"]).unwrap().command,
+            Command::Logout {
+                all: true,
+                keep_current: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["logout", "--all", "--keep-current"])
+                .unwrap()
+                .command,
+            Command::Logout {
+                all: true,
+                keep_current: true,
+            }
+        );
+        assert_eq!(
+            parse_args(["logout", "--keep-current", "--all"])
+                .unwrap()
+                .command,
+            Command::Logout {
+                all: true,
+                keep_current: true,
+            }
+        );
+        assert!(parse_args(["logout", "--keep-current"]).is_err());
+        assert!(parse_args(["logout", "extra"]).is_err());
+    }
+
+    #[test]
+    fn parses_change_password_and_rejects_argv_secrets() {
+        assert_eq!(
+            parse_args(["change-password"]).unwrap().command,
+            Command::ChangePassword {
+                password_source: ChangePasswordSource::Separate {
+                    current_file: None,
+                    new_file: None,
+                },
+                logout_all: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["change-password", "--logout-all", "--password-stdin"])
+                .unwrap()
+                .command,
+            Command::ChangePassword {
+                password_source: ChangePasswordSource::Stdin,
+                logout_all: true,
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "change-password",
+                "--current-password-file",
+                "/tmp/cur.pw",
+                "--new-password-file=/tmp/new.pw",
+            ])
+            .unwrap()
+            .command,
+            Command::ChangePassword {
+                password_source: ChangePasswordSource::Separate {
+                    current_file: Some(PathBuf::from("/tmp/cur.pw")),
+                    new_file: Some(PathBuf::from("/tmp/new.pw")),
+                },
+                logout_all: false,
+            }
+        );
+
+        // Secret-bearing CLI arguments must always be rejected without echoing secrets.
+        for bad in [
+            vec!["change-password", "--password", "super-secret-pw"],
+            vec!["change-password", "--password=super-secret-pw"],
+            vec!["change-password", "-P", "super-secret-pw"],
+            vec!["change-password", "--current-password", "super-secret-pw"],
+            vec!["change-password", "--current-password=super-secret-pw"],
+            vec!["change-password", "--new-password", "super-secret-pw"],
+            vec!["change-password", "--new-password=super-secret-pw"],
+            vec!["change-password", "super-secret-pw"],
+            vec!["change-password", "--unknown=super-secret-pw"],
+        ] {
+            let err = parse_args(bad).unwrap_err();
+            assert!(!err.contains("super-secret-pw"), "leaked secret in: {err}");
+        }
+
+        assert!(
+            parse_args([
+                "change-password",
+                "--password-stdin",
+                "--current-password-file",
+                "/tmp/cur"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "change-password",
+                "--new-password-file=/tmp/new",
+                "--password-stdin"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["change-password", "--current-password-file="]).is_err());
+        assert!(parse_args(["change-password", "--new-password-file="]).is_err());
+    }
+
+    #[test]
+    fn parses_admin_revoke_sessions_and_rejects_argv_token() {
+        assert_eq!(
+            parse_args(["admin", "revoke-sessions", "@alice"])
+                .unwrap()
+                .command,
+            Command::AdminRevokeSessions {
+                target: "@alice".into(),
+                token_source: AdminTokenSource::Env,
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "admin",
+                "revoke-sessions",
+                "--admin-token-stdin",
+                "alice"
+            ])
+            .unwrap()
+            .command,
+            Command::AdminRevokeSessions {
+                target: "alice".into(),
+                token_source: AdminTokenSource::Stdin,
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "admin",
+                "revoke-sessions",
+                "01950000-0000-7000-8000-000000000001",
+                "--admin-token-file=/tmp/admin.tok"
+            ])
+            .unwrap()
+            .command,
+            Command::AdminRevokeSessions {
+                target: "01950000-0000-7000-8000-000000000001".into(),
+                token_source: AdminTokenSource::File(PathBuf::from("/tmp/admin.tok")),
+            }
+        );
+
+        assert!(parse_args(["admin", "revoke-sessions"]).is_err());
+        let extra = parse_args([
+            "admin",
+            "revoke-sessions",
+            "@alice",
+            "leaked-admin-token-value",
+        ])
+        .unwrap_err();
+        assert!(!extra.contains("leaked-admin-token-value"));
+
+        let flag = parse_args([
+            "admin",
+            "revoke-sessions",
+            "@alice",
+            "--admin-token=leaked-admin-token-value",
+        ])
+        .unwrap_err();
+        assert!(!flag.contains("leaked-admin-token-value"));
     }
 }

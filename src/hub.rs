@@ -177,6 +177,60 @@ impl ConnectionHub {
         count
     }
 
+    /// Disconnects all active connections belonging to `user_id`.
+    ///
+    /// Returns the number of disconnected connections.
+    pub fn disconnect_user(&self, user_id: Uuid) -> usize {
+        let removed: Vec<ConnectionEntry> = {
+            let mut map = self.connections.write().unwrap_or_else(|e| e.into_inner());
+            map.remove(&user_id)
+                .map(|conns| conns.into_values().collect())
+                .unwrap_or_default()
+        };
+
+        let count = removed.len();
+        for entry in removed {
+            let _ = entry.shutdown.send(true);
+        }
+        count
+    }
+
+    /// Disconnects all active connections for `user_id` except those matching
+    /// `keep_session_token`.
+    ///
+    /// Returns the number of disconnected connections.
+    pub fn disconnect_user_except_session(
+        &self,
+        user_id: Uuid,
+        keep_session_token: &str,
+    ) -> usize {
+        let removed: Vec<ConnectionEntry> = {
+            let mut map = self.connections.write().unwrap_or_else(|e| e.into_inner());
+            let Some(user_conns) = map.get_mut(&user_id) else {
+                return 0;
+            };
+            let to_remove: Vec<ConnId> = user_conns
+                .iter()
+                .filter(|(_, entry)| entry.session_token != keep_session_token)
+                .map(|(&id, _)| id)
+                .collect();
+            let entries: Vec<ConnectionEntry> = to_remove
+                .into_iter()
+                .filter_map(|id| user_conns.remove(&id))
+                .collect();
+            if user_conns.is_empty() {
+                map.remove(&user_id);
+            }
+            entries
+        };
+
+        let count = removed.len();
+        for entry in removed {
+            let _ = entry.shutdown.send(true);
+        }
+        count
+    }
+
     /// Sends a connection-scoped frame (such as `Pong`, `MessageAck`, or `Error`)
     /// exclusively to `(user_id, conn_id)`.
     ///

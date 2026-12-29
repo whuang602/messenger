@@ -165,6 +165,8 @@ impl CliTestServer {
         cmd.env_remove("MESSENGER_PROFILE");
         cmd.env_remove("MESSENGER_CA_CERT");
         cmd.env_remove("MESSENGER_INVITE_CODE");
+        cmd.env_remove("MESSENGER_CURRENT_PASSWORD");
+        cmd.env_remove("MESSENGER_NEW_PASSWORD");
         cmd.env_remove("ADMIN_TOKEN");
         cmd.env("MESSENGER_PASSWORD", TEST_PASSWORD);
         cmd
@@ -1981,5 +1983,915 @@ async fn cli_invite_code_registration_env_file_and_secret_hygiene() {
     assert_eq!(alice_me["user"]["username"], "alice");
     let bob_me = srv.run_json(&["--profile", "bob", "whoami"]).await;
     assert_eq!(bob_me["user"]["username"], "bob");
+}
+
+#[tokio::test]
+async fn cli_sessions_list_revoke_and_logout_all() {
+    let srv = CliTestServer::start().await;
+
+    // Register alice (profile alice1) and create two additional sessions (alice2, alice3), plus bob.
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice1",
+        "register",
+        "alice",
+    ])
+    .await;
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice2",
+        "login",
+        "alice",
+    ])
+    .await;
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice3",
+        "login",
+        "alice",
+    ])
+    .await;
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "bob",
+        "register",
+        "bob",
+    ])
+    .await;
+
+    // 1. `sessions --json` lists all 3 active sessions, exactly 1 current, no token leaked.
+    let list_json = srv.run_json(&["--profile", "alice1", "sessions"]).await;
+    let sessions = list_json["sessions"].as_array().expect("sessions array");
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|s| s["is_current"] == Value::Bool(true))
+            .count(),
+        1
+    );
+    for s in sessions {
+        assert!(s.get("token").is_none(), "session JSON must never expose token");
+        assert!(s["id"].as_str().is_some());
+        assert!(s["created_at"].as_str().is_some());
+        assert!(s["last_seen_at"].as_str().is_some());
+        assert!(s["expires_at"].as_str().is_some());
+        assert!(
+            s["user_agent"]
+                .as_str()
+                .is_some_and(|ua| ua.starts_with("messenger-cli/")),
+            "expected messenger-cli user_agent, got: {s:?}"
+        );
+    }
+
+    // Human-readable `sessions` table displays all expected columns and metadata.
+    let human_sessions = srv.run_ok(&["--profile", "alice1", "sessions"]).await;
+    for col in ["ID", "CURRENT", "LAST SEEN", "CREATED", "EXPIRES", "CLIENT"] {
+        assert!(
+            human_sessions.contains(col),
+            "expected column {col} in:\n{human_sessions}"
+        );
+    }
+    assert!(human_sessions.contains("yes"));
+    assert!(human_sessions.contains("no"));
+    assert!(human_sessions.contains("messenger-cli/"));
+
+    // Identify alice2's session ID via alice2's own `sessions --json`.
+    let alice2_list = srv.run_json(&["--profile", "alice2", "sessions"]).await;
+    let alice2_id = alice2_list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["is_current"] == Value::Bool(true))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let alice1_id = sessions
+        .iter()
+        .find(|s| s["is_current"] == Value::Bool(true))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bob_list = srv.run_json(&["--profile", "bob", "sessions"]).await;
+    let bob_session_id = bob_list["sessions"][0]["id"].as_str().unwrap().to_string();
+
+    // 2. Revoke alice2's session from alice1.
+    let revoke_other = srv
+        .run_json(&["--profile", "alice1", "sessions", "revoke", &alice2_id])
+        .await;
+    assert_eq!(revoke_other["revoked"], true);
+    assert_eq!(revoke_other["session_id"], alice2_id);
+    assert_eq!(revoke_other["revoked_current"], false);
+    assert_eq!(revoke_other["local_session_removed"], false);
+
+    // alice2 is now unauthorized; alice1 and alice3 remain valid.
+    let alice2_whoami = srv
+        .cmd()
+        .args(["--profile", "alice2", "whoami"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!alice2_whoami.status.success());
+    assert!(String::from_utf8_lossy(&alice2_whoami.stderr).contains("401"));
+
+    srv.run_json(&["--profile", "alice1", "whoami"]).await;
+    srv.run_json(&["--profile", "alice3", "whoami"]).await;
+
+    // 3. Error cases: invalid UUID, nonexistent UUID, and another user's session ID.
+    let invalid_id = srv
+        .cmd()
+        .args(["--profile", "alice1", "sessions", "revoke", "not-a-uuid"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!invalid_id.status.success());
+    assert!(String::from_utf8_lossy(&invalid_id.stderr).contains("expected a UUID"));
+
+    let unknown_id = Uuid::new_v4().to_string();
+    let missing_sess = srv
+        .cmd()
+        .args(["--profile", "alice1", "sessions", "revoke", &unknown_id])
+        .output()
+        .await
+        .unwrap();
+    assert!(!missing_sess.status.success());
+    assert!(String::from_utf8_lossy(&missing_sess.stderr).contains("404"));
+
+    let cross_user = srv
+        .cmd()
+        .args(["--profile", "alice1", "sessions", "revoke", &bob_session_id])
+        .output()
+        .await
+        .unwrap();
+    assert!(!cross_user.status.success());
+    assert!(String::from_utf8_lossy(&cross_user.stderr).contains("404"));
+
+    // 4. Revoking alice1's own current session also removes its local profile file.
+    let revoke_self = srv
+        .run_json(&["--profile", "alice1", "sessions", "revoke", &alice1_id])
+        .await;
+    assert_eq!(revoke_self["revoked"], true);
+    assert_eq!(revoke_self["revoked_current"], true);
+    assert_eq!(revoke_self["local_session_removed"], true);
+    assert!(
+        !srv.config_dir
+            .path()
+            .join("sessions")
+            .join("alice1.json")
+            .exists(),
+        "local profile file should be deleted when current session is revoked"
+    );
+
+    // 5. Re-login alice1 & alice2 (now alice1, alice2, alice3 = 3 active sessions).
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice1",
+        "login",
+        "alice",
+    ])
+    .await;
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice2",
+        "login",
+        "alice",
+    ])
+    .await;
+
+    // `logout --keep-current` without `--all` is rejected.
+    let bad_logout = srv
+        .cmd()
+        .args(["--profile", "alice1", "logout", "--keep-current"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad_logout.status.success());
+    assert!(String::from_utf8_lossy(&bad_logout.stderr).contains("--keep-current requires --all"));
+
+    // 6. `logout --all --keep-current` revokes alice2 & alice3 while preserving alice1.
+    let logout_others = srv
+        .run_json(&["--profile", "alice1", "logout", "--all", "--keep-current"])
+        .await;
+    assert_eq!(logout_others["all"], true);
+    assert_eq!(logout_others["keep_current"], true);
+    assert_eq!(logout_others["logged_out"], false);
+    assert_eq!(logout_others["local_session_removed"], false);
+    assert_eq!(logout_others["revoked_sessions"], 2);
+
+    assert!(
+        srv.config_dir
+            .path()
+            .join("sessions")
+            .join("alice1.json")
+            .exists()
+    );
+    let remaining = srv.run_json(&["--profile", "alice1", "sessions"]).await;
+    assert_eq!(remaining["sessions"].as_array().unwrap().len(), 1);
+
+    for dead_profile in ["alice2", "alice3"] {
+        let out = srv
+            .cmd()
+            .args(["--profile", dead_profile, "whoami"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("401"));
+    }
+
+    // 7. Re-login alice2, then `logout --all` revokes both sessions and deletes alice1's profile.
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice2",
+        "login",
+        "alice",
+    ])
+    .await;
+    let logout_all = srv
+        .run_json(&["--profile", "alice1", "logout", "--all"])
+        .await;
+    assert_eq!(logout_all["all"], true);
+    assert_eq!(logout_all["keep_current"], false);
+    assert_eq!(logout_all["logged_out"], true);
+    assert_eq!(logout_all["local_session_removed"], true);
+    assert_eq!(logout_all["revoked_sessions"], 2);
+
+    assert!(
+        !srv.config_dir
+            .path()
+            .join("sessions")
+            .join("alice1.json")
+            .exists()
+    );
+    let alice2_dead = srv
+        .cmd()
+        .args(["--profile", "alice2", "whoami"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!alice2_dead.status.success());
+    assert!(String::from_utf8_lossy(&alice2_dead.stderr).contains("401"));
+
+    // `logout --all` when not signed in fails cleanly.
+    let logout_all_unauth = srv
+        .cmd()
+        .args(["--profile", "alice1", "logout", "--all"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!logout_all_unauth.status.success());
+    assert!(String::from_utf8_lossy(&logout_all_unauth.stderr).contains("not signed in"));
+}
+
+#[tokio::test]
+async fn cli_change_password_rotation_logout_all_and_secret_hygiene() {
+    const NEW_PASSWORD_1: &str = "rotated-secret-password-2026!";
+    const NEW_PASSWORD_2: &str = "second-rotated-password-2026!";
+    const NEW_PASSWORD_3: &str = "third-rotated-password-2026!";
+
+    let srv = CliTestServer::start().await;
+
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice1",
+        "register",
+        "alice",
+    ])
+    .await;
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice2",
+        "login",
+        "alice",
+    ])
+    .await;
+
+    let original_session =
+        messenger_server::cli::session::load_session(srv.config_dir.path(), "alice1")
+            .unwrap()
+            .expect("alice1 session");
+    let original_token = original_session.token.clone();
+
+    // 1. Secret hygiene: argv password flags / positionals rejected without echoing secrets.
+    for bad_args in [
+        vec!["--profile", "alice1", "change-password", "--password", "leak-secret-1"],
+        vec!["--profile", "alice1", "change-password", "--current-password=leak-secret-1"],
+        vec!["--profile", "alice1", "change-password", "--new-password", "leak-secret-1"],
+        vec!["--profile", "alice1", "change-password", "leak-secret-1"],
+    ] {
+        let out = srv.cmd().args(&bad_args).output().await.unwrap();
+        assert!(!out.status.success(), "expected failure for {bad_args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("leak-secret-1"),
+            "secret leaked in stderr for {bad_args:?}: {stderr}"
+        );
+    }
+
+    // Missing passwords in non-TTY fails cleanly.
+    let missing_pw = srv
+        .cmd()
+        .args(["--profile", "alice1", "change-password"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!missing_pw.status.success());
+    assert!(String::from_utf8_lossy(&missing_pw.stderr).contains("missing current password"));
+
+    // Malformed single-line `--password-stdin` fails cleanly without echoing the secret.
+    let mut bad_stdin = srv
+        .cmd()
+        .args(["--profile", "alice1", "change-password", "--password-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = bad_stdin.stdin.take().unwrap();
+        stdin.write_all(b"only-one-secret-line\n").await.unwrap();
+    }
+    let bad_stdin_out = bad_stdin.wait_with_output().await.unwrap();
+    assert!(!bad_stdin_out.status.success());
+    let bad_stdin_err = String::from_utf8_lossy(&bad_stdin_out.stderr);
+    assert!(bad_stdin_err.contains("exactly two lines"));
+    assert!(!bad_stdin_err.contains("only-one-secret-line"));
+
+    // Wrong current password fails with 401 and does not invalidate the session.
+    let mut wrong_cur = srv
+        .cmd()
+        .args(["--profile", "alice1", "change-password", "--password-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = wrong_cur.stdin.take().unwrap();
+        stdin
+            .write_all(format!("wrong-current-pass\n{NEW_PASSWORD_1}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let wrong_cur_out = wrong_cur.wait_with_output().await.unwrap();
+    assert!(!wrong_cur_out.status.success());
+    assert!(String::from_utf8_lossy(&wrong_cur_out.stderr).contains("401"));
+
+    // Weak new password is rejected before hitting the server.
+    let mut weak_new = srv
+        .cmd()
+        .args(["--profile", "alice1", "change-password", "--password-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = weak_new.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{TEST_PASSWORD}\nshort\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let weak_new_out = weak_new.wait_with_output().await.unwrap();
+    assert!(!weak_new_out.status.success());
+    assert!(String::from_utf8_lossy(&weak_new_out.stderr).contains("at least 8"));
+
+    // 2. Default `change-password` (`keep_current_session: true`) via `--password-stdin`:
+    //    rotates local token atomically into 0600 profile file and revokes other sessions.
+    let mut cp_rotate = srv
+        .cmd()
+        .args([
+            "--json",
+            "--profile",
+            "alice1",
+            "change-password",
+            "--password-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = cp_rotate.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{TEST_PASSWORD}\n{NEW_PASSWORD_1}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let cp_rotate_out = cp_rotate.wait_with_output().await.unwrap();
+    assert!(
+        cp_rotate_out.status.success(),
+        "change-password rotate failed: {}",
+        String::from_utf8_lossy(&cp_rotate_out.stderr)
+    );
+    let rotate_stdout = String::from_utf8(cp_rotate_out.stdout).unwrap();
+    let rotate_stderr = String::from_utf8(cp_rotate_out.stderr).unwrap();
+    let rotate_json: Value = serde_json::from_str(&rotate_stdout).unwrap();
+    assert_eq!(rotate_json["password_changed"], true);
+    assert_eq!(rotate_json["session_rotated"], true);
+    assert_eq!(rotate_json["local_session_removed"], false);
+    assert_eq!(rotate_json["revoked_sessions"], 2);
+    assert!(
+        rotate_json.get("token").is_none(),
+        "change-password --json must never emit raw token"
+    );
+
+    let rotated_session =
+        messenger_server::cli::session::load_session(srv.config_dir.path(), "alice1")
+            .unwrap()
+            .expect("alice1 session after rotation");
+    assert_ne!(rotated_session.token, original_token);
+
+    // Ensure neither passwords nor old/new tokens leaked to stdout or stderr.
+    for secret in [
+        TEST_PASSWORD,
+        NEW_PASSWORD_1,
+        original_token.as_str(),
+        rotated_session.token.as_str(),
+    ] {
+        assert!(!rotate_stdout.contains(secret), "secret leaked in stdout");
+        assert!(!rotate_stderr.contains(secret), "secret leaked in stderr");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let session_path = srv.config_dir.path().join("sessions").join("alice1.json");
+        let mode = std::fs::metadata(&session_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Rotated alice1 session works immediately; alice2 was revoked.
+    let me = srv.run_json(&["--profile", "alice1", "whoami"]).await;
+    assert_eq!(me["user"]["username"], "alice");
+    let alice1_sessions = srv.run_json(&["--profile", "alice1", "sessions"]).await;
+    assert_eq!(alice1_sessions["sessions"].as_array().unwrap().len(), 1);
+
+    let alice2_dead = srv
+        .cmd()
+        .args(["--profile", "alice2", "whoami"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!alice2_dead.status.success());
+    assert!(String::from_utf8_lossy(&alice2_dead.stderr).contains("401"));
+
+    // Old password fails on login; NEW_PASSWORD_1 succeeds.
+    let old_login = srv
+        .cmd()
+        .args([
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "alice3",
+            "login",
+            "alice",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!old_login.status.success());
+    assert!(String::from_utf8_lossy(&old_login.stderr).contains("401"));
+
+    let new_login = srv
+        .cmd()
+        .env("MESSENGER_PASSWORD", NEW_PASSWORD_1)
+        .args([
+            "--json",
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "alice3",
+            "login",
+            "alice",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(new_login.status.success());
+
+    // 3. `change-password --logout-all` via `--current-password-file` & `--new-password-file`:
+    //    revokes ALL sessions including current and removes local profile.
+    let pw_tmp = TempDir::new().unwrap();
+    let cur_file = pw_tmp.path().join("cur.pw");
+    let new_file = pw_tmp.path().join("new.pw");
+    std::fs::write(&cur_file, format!("{NEW_PASSWORD_1}\n")).unwrap();
+    std::fs::write(&new_file, format!("{NEW_PASSWORD_2}\r\n")).unwrap();
+
+    #[cfg(unix)]
+    {
+        let link_file = pw_tmp.path().join("cur_link.pw");
+        std::os::unix::fs::symlink(&cur_file, &link_file).unwrap();
+        let sym_out = srv
+            .cmd()
+            .args([
+                "--profile",
+                "alice1",
+                "change-password",
+                "--current-password-file",
+                link_file.to_str().unwrap(),
+                "--new-password-file",
+                new_file.to_str().unwrap(),
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(!sym_out.status.success());
+        assert!(String::from_utf8_lossy(&sym_out.stderr).contains("regular file"));
+    }
+
+    let logout_all_cp = srv
+        .run_json(&[
+            "--profile",
+            "alice1",
+            "change-password",
+            "--logout-all",
+            "--current-password-file",
+            cur_file.to_str().unwrap(),
+            "--new-password-file",
+            new_file.to_str().unwrap(),
+        ])
+        .await;
+    assert_eq!(logout_all_cp["password_changed"], true);
+    assert_eq!(logout_all_cp["session_rotated"], false);
+    assert_eq!(logout_all_cp["local_session_removed"], true);
+    assert_eq!(logout_all_cp["revoked_sessions"], 2);
+    assert!(logout_all_cp.get("token").is_none());
+
+    assert!(
+        !srv.config_dir
+            .path()
+            .join("sessions")
+            .join("alice1.json")
+            .exists()
+    );
+    let alice3_dead = srv
+        .cmd()
+        .args(["--profile", "alice3", "whoami"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!alice3_dead.status.success());
+    assert!(String::from_utf8_lossy(&alice3_dead.stderr).contains("401"));
+
+    // 4. Sign in with NEW_PASSWORD_2 and test env-var path (`MESSENGER_CURRENT_PASSWORD` / `MESSENGER_NEW_PASSWORD`) in human mode.
+    let relogin2 = srv
+        .cmd()
+        .env("MESSENGER_PASSWORD", NEW_PASSWORD_2)
+        .args([
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "alice1",
+            "login",
+            "alice",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(relogin2.status.success());
+
+    let env_cp = srv
+        .cmd()
+        .env("MESSENGER_CURRENT_PASSWORD", NEW_PASSWORD_2)
+        .env("MESSENGER_NEW_PASSWORD", NEW_PASSWORD_3)
+        .args(["--profile", "alice1", "change-password"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        env_cp.status.success(),
+        "env change-password failed: {}",
+        String::from_utf8_lossy(&env_cp.stderr)
+    );
+    let env_stdout = String::from_utf8(env_cp.stdout).unwrap();
+    assert!(env_stdout.contains("Password changed for @alice"));
+    assert!(env_stdout.contains("session rotated"));
+    assert!(!env_stdout.contains(NEW_PASSWORD_2));
+    assert!(!env_stdout.contains(NEW_PASSWORD_3));
+    srv.run_json(&["--profile", "alice1", "whoami"]).await;
+}
+
+#[tokio::test]
+async fn cli_admin_revoke_sessions_disconnects_ws_and_isolates_admin_token() {
+    let srv = CliTestServer::start().await;
+
+    let alice_reg = srv
+        .run_json(&[
+            "--server",
+            &srv.base_url,
+            "--profile",
+            "alice1",
+            "register",
+            "alice",
+        ])
+        .await;
+    let alice_id = alice_reg["user"]["id"].as_str().unwrap().to_string();
+
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice2",
+        "login",
+        "alice",
+    ])
+    .await;
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "bob",
+        "register",
+        "bob",
+    ])
+    .await;
+
+    // Start a live WebSocket `watch` process for alice1 and wait for Connected.
+    let mut alice_watch = srv
+        .cmd()
+        .args(["--json", "--profile", "alice1", "watch"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn alice watch");
+    let mut watch_lines = BufReader::new(alice_watch.stdout.take().unwrap()).lines();
+    let conn_line = tokio::time::timeout(Duration::from_secs(5), watch_lines.next_line())
+        .await
+        .expect("timeout waiting for alice connected")
+        .unwrap()
+        .unwrap();
+    let conn: Value = serde_json::from_str(&conn_line).unwrap();
+    assert_eq!(conn["type"], "connected");
+
+    // 1. Error cases: missing ADMIN_TOKEN, wrong ADMIN_TOKEN, argv --admin-token, invalid target, 404 user.
+    let no_token = srv
+        .cmd()
+        .args(["--server", &srv.base_url, "admin", "revoke-sessions", "@alice"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!no_token.status.success());
+    assert!(String::from_utf8_lossy(&no_token.stderr).contains("missing admin token"));
+
+    let wrong_token = srv
+        .cmd()
+        .env("ADMIN_TOKEN", "wrong-admin-token")
+        .args(["--server", &srv.base_url, "admin", "revoke-sessions", "@alice"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!wrong_token.status.success());
+    assert!(String::from_utf8_lossy(&wrong_token.stderr).contains("401"));
+
+    let argv_token = srv
+        .cmd()
+        .args([
+            "--server",
+            &srv.base_url,
+            "admin",
+            "revoke-sessions",
+            "@alice",
+            "--admin-token",
+            ADMIN_TOKEN,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!argv_token.status.success());
+    assert!(!String::from_utf8_lossy(&argv_token.stderr).contains(ADMIN_TOKEN));
+
+    let bad_target = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--server", &srv.base_url, "admin", "revoke-sessions", "../evil"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad_target.status.success());
+    assert!(String::from_utf8_lossy(&bad_target.stderr).contains("invalid user target"));
+
+    // Dot-segment path traversal targets (`..`, `@..`, `.`, `@.`) MUST fail locally before any network request.
+    let traversal_guard = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let traversal_addr = traversal_guard.local_addr().unwrap();
+    let traversal_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let traversal_flag = traversal_seen.clone();
+    let traversal_task = tokio::spawn(async move {
+        if let Ok((_stream, _)) = traversal_guard.accept().await {
+            traversal_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    for bad in ["..", "@..", ".", "@."] {
+        let out = srv
+            .cmd()
+            .env("ADMIN_TOKEN", ADMIN_TOKEN)
+            .args([
+                "--server",
+                &format!("http://{traversal_addr}"),
+                "admin",
+                "revoke-sessions",
+                bad,
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected admin revoke-sessions {bad:?} to fail locally"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("invalid user target"),
+            "unexpected stderr for {bad:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(
+        !traversal_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "admin revoke-sessions made a network request for a dot-segment traversal target"
+    );
+    traversal_task.abort();
+
+    let unknown_user = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--server", &srv.base_url, "admin", "revoke-sessions", "@nobody"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!unknown_user.status.success());
+    assert!(String::from_utf8_lossy(&unknown_user.stderr).contains("404"));
+
+    // 2. Omitting --server MUST NOT send ADMIN_TOKEN to a profile's saved server_url.
+    let decoy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_addr = decoy.local_addr().unwrap();
+    let decoy_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let decoy_flag = decoy_seen.clone();
+    let decoy_task = tokio::spawn(async move {
+        if let Ok((_stream, _)) = decoy.accept().await {
+            decoy_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let rogue_session = messenger_server::cli::session::SavedSession {
+        server_url: format!("http://{decoy_addr}"),
+        token: "unused-token".into(),
+        user: messenger_server::models::User {
+            id: Uuid::new_v4(),
+            username: "rogue".into(),
+            created_at: messenger_server::models::utc_now_micros(),
+        },
+    };
+    messenger_server::cli::session::save_session(srv.config_dir.path(), "rogue", &rogue_session)
+        .unwrap();
+    let _ = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--profile", "rogue", "admin", "revoke-sessions", "@alice"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !decoy_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "admin revoke-sessions leaked ADMIN_TOKEN to profile server_url"
+    );
+    decoy_task.abort();
+
+    // 3. Revoke @alice via ADMIN_TOKEN env -> revokes both sessions and disconnects WS.
+    let revoke_out = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args([
+            "--json",
+            "--server",
+            &srv.base_url,
+            "admin",
+            "revoke-sessions",
+            "@alice",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        revoke_out.status.success(),
+        "admin revoke-sessions failed: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
+    let revoke_json: Value = serde_json::from_slice(&revoke_out.stdout).unwrap();
+    assert_eq!(revoke_json["user_id"], alice_id);
+    assert_eq!(revoke_json["revoked_sessions"], 2);
+    assert_eq!(revoke_json["disconnected_ws"], 1);
+
+    // Live WebSocket watch process should disconnect promptly.
+    let watch_exit = tokio::time::timeout(Duration::from_secs(5), alice_watch.wait())
+        .await
+        .expect("timed out waiting for alice watch to disconnect after admin revoke")
+        .expect("wait alice watch");
+    let _ = watch_exit;
+
+    // Both alice sessions are unauthorized; bob is unaffected.
+    for prof in ["alice1", "alice2"] {
+        let out = srv
+            .cmd()
+            .args(["--profile", prof, "whoami"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("401"));
+    }
+    let bob_me = srv.run_json(&["--profile", "bob", "whoami"]).await;
+    assert_eq!(bob_me["user"]["username"], "bob");
+
+    // 4. Re-login alice1 and revoke by user UUID using --admin-token-stdin (human output).
+    srv.run_json(&[
+        "--server",
+        &srv.base_url,
+        "--profile",
+        "alice1",
+        "login",
+        "alice",
+    ])
+    .await;
+
+    let mut stdin_revoke = srv
+        .cmd()
+        .args([
+            "--server",
+            &srv.base_url,
+            "admin",
+            "revoke-sessions",
+            &alice_id,
+            "--admin-token-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = stdin_revoke.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{ADMIN_TOKEN}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let stdin_out = stdin_revoke.wait_with_output().await.unwrap();
+    assert!(
+        stdin_out.status.success(),
+        "admin revoke-sessions via stdin failed: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let human = String::from_utf8(stdin_out.stdout).unwrap();
+    assert!(human.contains(&alice_id), "got: {human}");
+    assert!(human.contains("Revoked sessions:        1"), "got: {human}");
+    assert!(
+        human.contains("Disconnected WebSockets: 0"),
+        "got: {human}"
+    );
+    assert!(!human.contains(ADMIN_TOKEN));
+
+    let alice1_dead = srv
+        .cmd()
+        .args(["--profile", "alice1", "whoami"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!alice1_dead.status.success());
+    assert!(String::from_utf8_lossy(&alice1_dead.stderr).contains("401"));
+
+    // 5. Full PostgreSQL <-> db-engine parity audit remains 100% in sync.
+    let audit_out = srv
+        .cmd()
+        .env("ADMIN_TOKEN", ADMIN_TOKEN)
+        .args(["--json", "--server", &srv.base_url, "admin", "audit"])
+        .output()
+        .await
+        .unwrap();
+    assert!(audit_out.status.success());
+    let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert_eq!(audit["in_sync"], true);
 }
 

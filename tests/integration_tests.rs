@@ -3487,10 +3487,14 @@ async fn expired_session_is_rejected_with_401() {
 
     // Insert an already-expired session directly into both stores.
     let raw_expired = crypto::generate_session_token();
+    let expired_created = utc_now_micros() - time::Duration::days(31);
     let expired_session = Session {
+        id: Uuid::new_v4(),
         token: crypto::hash_session_token(&raw_expired),
         user_id: alice.user.id,
-        created_at: utc_now_micros() - time::Duration::days(31),
+        user_agent: None,
+        created_at: expired_created,
+        last_seen_at: expired_created,
         expires_at: Some(utc_now_micros() - time::Duration::seconds(5)),
     };
     server.store.create_session(&expired_session).await.unwrap();
@@ -3718,9 +3722,12 @@ async fn migrate_purges_pre_v4_custom_db_sessions_and_keeps_audit_in_sync() {
     store
         .custom_db()
         .put_session(Session {
+            id: Uuid::new_v4(),
             token: "legacy-raw-token-no-expiry".into(),
             user_id: Uuid::new_v4(),
+            user_agent: None,
             created_at: now - time::Duration::days(10),
+            last_seen_at: now - time::Duration::days(10),
             expires_at: None,
         })
         .await
@@ -3728,9 +3735,12 @@ async fn migrate_purges_pre_v4_custom_db_sessions_and_keeps_audit_in_sync() {
     store
         .custom_db()
         .put_session(Session {
+            id: Uuid::new_v4(),
             token: "legacy-raw-token-with-expiry".into(),
             user_id: Uuid::new_v4(),
+            user_agent: None,
             created_at: now - time::Duration::days(1),
+            last_seen_at: now - time::Duration::days(1),
             expires_at: Some(now + time::Duration::days(29)),
         })
         .await
@@ -3757,11 +3767,15 @@ async fn migrate_purges_pre_v4_custom_db_sessions_and_keeps_audit_in_sync() {
         created_at: utc_now_micros(),
     };
     store.create_user(&user).await.unwrap();
+    let post_v4_now = utc_now_micros();
     let post_v4_session = Session {
+        id: Uuid::new_v4(),
         token: crypto::hash_session_token(&crypto::generate_session_token()),
         user_id: user.id,
-        created_at: utc_now_micros(),
-        expires_at: Some(utc_now_micros() + time::Duration::days(30)),
+        user_agent: None,
+        created_at: post_v4_now,
+        last_seen_at: post_v4_now,
+        expires_at: Some(post_v4_now + time::Duration::days(30)),
     };
     store.create_session(&post_v4_session).await.unwrap();
 
@@ -6540,6 +6554,2271 @@ async fn group_pre_join_history_visibility_toggle_attachments_summaries_and_back
     );
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2: Session inventory, revocation, logout-all, idle expiry,
+// password rotation, admin revocation, HttpOnly cookie auth, CSRF & CORS
+// ---------------------------------------------------------------------------
 
+fn parse_session_cookie_value(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    use messenger_server::routes::SESSION_COOKIE_NAME;
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        let first = raw.split(';').next().unwrap_or("").trim();
+        if let Some((name, token)) = first.split_once('=')
+            && name.trim() == SESSION_COOKIE_NAME
+        {
+            return Some(token.trim().to_string());
+        }
+    }
+    None
+}
 
+fn find_session_set_cookie_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    use messenger_server::routes::SESSION_COOKIE_NAME;
+    let prefix = format!("{SESSION_COOKIE_NAME}=");
+    headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with(&prefix))
+        .map(str::to_string)
+}
 
+async fn mint_ws_ticket(server: &TestServer, token: &str) -> String {
+    let resp = server
+        .client
+        .post(server.url("/api/v1/auth/ws-ticket"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("ws-ticket request");
+    assert_eq!(resp.status(), StatusCode::OK, "mint ws-ticket");
+    let body: Value = resp.json().await.expect("ws-ticket json");
+    body["ticket"].as_str().expect("ticket string").to_string()
+}
+
+async fn assert_ws_ticket_rejected_401(server: &TestServer, ticket: &str) {
+    let err = connect_async(format!("{}?ticket={ticket}", server.ws_url))
+        .await
+        .expect_err("revoked/expired ws ticket must be rejected");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 for rejected ws ticket, got {other:?}"),
+    }
+}
+
+async fn assert_ws_alive(ws: &mut WsStream) {
+    ws_send(ws, json!({ "type": "ping" })).await;
+    assert!(
+        matches!(next_ws_frame(ws).await, ServerWsMessage::Pong),
+        "expected Pong on alive websocket"
+    );
+}
+
+#[tokio::test]
+async fn sessions_inventory_isolation_sorting_sanitization_and_redaction() {
+    use messenger_server::crypto;
+    use messenger_server::models::{Session, sanitize_user_agent, utc_now_micros};
+    use messenger_server::routes::SessionsListResponse;
+
+    let server = TestServer::start().await;
+
+    // 1. Register Alice with a User-Agent containing tabs/extra whitespace.
+    let reg_resp = server
+        .client
+        .post(server.url("/api/v1/users/register"))
+        .header("user-agent", "  AlphaClient/1.0\t  (Linux)  ")
+        .json(&json!({ "username": "alice", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::CREATED);
+    let alice_s1: AuthResponse = reg_resp.json().await.unwrap();
+
+    // Small delay so `created_at` ordering is strictly increasing.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // 2. Second Alice session via login with another User-Agent.
+    let login_resp = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .header("user-agent", "BetaClient/2.0")
+        .json(&json!({ "username": "alice", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let alice_s2: AuthResponse = login_resp.json().await.unwrap();
+
+    // 3. Seed a third newest Alice session using `sanitize_user_agent` with control & BiDi chars.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let raw_s3 = crypto::generate_session_token();
+    let hash_s3 = crypto::hash_session_token(&raw_s3);
+    let now_s3 = utc_now_micros();
+    let dirty_ua = "Gamma\x07\x00\u{202E}Spoof\u{2066}\u{2069}/3.0";
+    let clean_ua = sanitize_user_agent(Some(dirty_ua));
+    assert_eq!(clean_ua.as_deref(), Some("GammaSpoof/3.0"));
+    let s3_id = Uuid::new_v4();
+    server
+        .store
+        .create_session(&Session {
+            id: s3_id,
+            token: hash_s3.clone(),
+            user_id: alice_s1.user.id,
+            user_agent: clean_ua,
+            created_at: now_s3,
+            last_seen_at: now_s3,
+            expires_at: Some(now_s3 + time::Duration::days(30)),
+        })
+        .await
+        .unwrap();
+
+    // 4. Register Bob to verify cross-user isolation.
+    let _bob = server.register("bob").await;
+
+    // 5. Fetch `GET /api/v1/sessions` from session 2: newest-first, only Alice's 3 sessions, accurate `is_current`.
+    let resp_s2 = server
+        .client
+        .get(server.url("/api/v1/sessions"))
+        .bearer_auth(&alice_s2.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_s2.status(), StatusCode::OK);
+    let raw_json_s2 = resp_s2.text().await.unwrap();
+
+    // Raw JSON must never leak raw tokens, SHA-256 token hashes, or token keys.
+    let hash_s1 = crypto::hash_session_token(&alice_s1.token);
+    let hash_s2 = crypto::hash_session_token(&alice_s2.token);
+    for secret in [
+        alice_s1.token.as_str(),
+        alice_s2.token.as_str(),
+        raw_s3.as_str(),
+        hash_s1.as_str(),
+        hash_s2.as_str(),
+        hash_s3.as_str(),
+        "\"token\"",
+        "\"token_hash\"",
+    ] {
+        assert!(
+            !raw_json_s2.contains(secret),
+            "GET /api/v1/sessions leaked '{secret}' in payload: {raw_json_s2}"
+        );
+    }
+
+    let list_s2: SessionsListResponse = serde_json::from_str(&raw_json_s2).unwrap();
+    assert_eq!(list_s2.sessions.len(), 3);
+    assert_eq!(list_s2.sessions[0].id, s3_id);
+    assert_eq!(
+        list_s2.sessions[0].user_agent.as_deref(),
+        Some("GammaSpoof/3.0")
+    );
+    assert!(!list_s2.sessions[0].is_current);
+
+    assert_eq!(
+        list_s2.sessions[1].user_agent.as_deref(),
+        Some("BetaClient/2.0")
+    );
+    assert!(list_s2.sessions[1].is_current);
+
+    assert_eq!(
+        list_s2.sessions[2].user_agent.as_deref(),
+        Some("AlphaClient/1.0 (Linux)")
+    );
+    assert!(!list_s2.sessions[2].is_current);
+
+    // Calling from session 1 flips `is_current` to session 1.
+    let list_s1: SessionsListResponse = server
+        .client
+        .get(server.url("/api/v1/sessions"))
+        .bearer_auth(&alice_s1.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_s1.sessions.len(), 3);
+    assert!(!list_s1.sessions[0].is_current);
+    assert!(!list_s1.sessions[1].is_current);
+    assert!(list_s1.sessions[2].is_current);
+
+    // Debug formatting of `Session` must never leak token hashes.
+    let pg_s1 = server
+        .store
+        .postgres()
+        .get_session(&hash_s1)
+        .await
+        .unwrap()
+        .unwrap();
+    let dbg_s1 = format!("{pg_s1:?}");
+    assert!(!dbg_s1.contains(&hash_s1));
+    assert!(dbg_s1.contains("[REDACTED]"));
+
+    // Verify 100% parity before tampering.
+    let clean_audit = server.audit().await;
+    assert!(
+        clean_audit.in_sync,
+        "audit must be in sync: {:?}",
+        clean_audit.discrepancies
+    );
+
+    // 6. Induce a session discrepancy in db-engine and verify neither `/api/v1/storage/validation`
+    //    nor `/api/v1/storage/audit` leaks full token hashes or raw tokens!
+    let mut drifted = pg_s1.clone();
+    drifted.user_agent = Some("TamperedInCustomDb/9.9".into());
+    server.store.custom_db().put_session(drifted).await.unwrap();
+
+    // Trigger shadow read mismatch via `GET /api/v1/sessions`.
+    let _ = server
+        .client
+        .get(server.url("/api/v1/sessions"))
+        .bearer_auth(&alice_s1.token)
+        .send()
+        .await
+        .unwrap();
+
+    let validation_raw = server.stats_text().await;
+    let audit_raw = server.audit_text().await;
+    for secret in [
+        alice_s1.token.as_str(),
+        alice_s2.token.as_str(),
+        raw_s3.as_str(),
+        hash_s1.as_str(),
+        hash_s2.as_str(),
+        hash_s3.as_str(),
+    ] {
+        assert!(
+            !validation_raw.contains(secret),
+            "validation telemetry leaked secret: {validation_raw}"
+        );
+        assert!(
+            !audit_raw.contains(secret),
+            "audit report leaked secret: {audit_raw}"
+        );
+    }
+    let drift_audit: AuditReport = serde_json::from_str(&audit_raw).unwrap();
+    assert!(!drift_audit.in_sync, "tampered session must be detected by audit");
+}
+
+#[tokio::test]
+async fn session_revoke_by_id_enforces_idor_closes_ws_and_invalidates_tickets() {
+    use messenger_server::crypto;
+    use messenger_server::routes::SessionsListResponse;
+
+    let server = TestServer::start().await;
+    let alice_s1 = server.register("alice").await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let alice_s2 = server.login("alice").await;
+    let bob = server.register("bob").await;
+
+    let alice_sessions: SessionsListResponse = server
+        .client
+        .get(server.url("/api/v1/sessions"))
+        .bearer_auth(&alice_s2.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_sessions.sessions.len(), 2);
+    let s2_id = alice_sessions
+        .sessions
+        .iter()
+        .find(|s| s.is_current)
+        .unwrap()
+        .id;
+    let s1_id = alice_sessions
+        .sessions
+        .iter()
+        .find(|s| !s.is_current)
+        .unwrap()
+        .id;
+
+    let bob_sessions: SessionsListResponse = server
+        .client
+        .get(server.url("/api/v1/sessions"))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_session_id = bob_sessions.sessions[0].id;
+
+    // Open WebSockets for all three sessions and mint unconsumed WS tickets for Alice's sessions.
+    let mut ws_a1 = server.connect_ws(&alice_s1.token).await;
+    let mut ws_a2 = server.connect_ws(&alice_s2.token).await;
+    let mut ws_bob = server.connect_ws(&bob.token).await;
+    let ticket_a1 = mint_ws_ticket(&server, &alice_s1.token).await;
+    let ticket_a2 = mint_ws_ticket(&server, &alice_s2.token).await;
+
+    // IDOR check: Alice cannot revoke Bob's session (must return 404, not leak existence).
+    let idor = server
+        .client
+        .delete(server.url(&format!("/api/v1/sessions/{bob_session_id}")))
+        .bearer_auth(&alice_s2.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idor.status(), StatusCode::NOT_FOUND);
+
+    // Random unknown session ID also returns 404.
+    let unknown = server
+        .client
+        .delete(server.url(&format!("/api/v1/sessions/{}", Uuid::new_v4())))
+        .bearer_auth(&alice_s2.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // Bob's session and WS remain intact.
+    assert_ws_alive(&mut ws_bob).await;
+
+    // Alice revokes her older session (s1) from s2.
+    let revoke_s1 = server
+        .client
+        .delete(server.url(&format!("/api/v1/sessions/{s1_id}")))
+        .bearer_auth(&alice_s2.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_s1.status(), StatusCode::NO_CONTENT);
+    assert!(
+        find_session_set_cookie_header(revoke_s1.headers()).is_none(),
+        "revoking another session must not clear caller's own cookie"
+    );
+
+    // s1 is gone from BOTH Postgres and db-engine.
+    let hash_s1 = crypto::hash_session_token(&alice_s1.token);
+    assert!(
+        server
+            .store
+            .postgres()
+            .get_session(&hash_s1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        server
+            .store
+            .custom_db()
+            .get_session(hash_s1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // s1's WebSocket immediately closes, its unconsumed WS ticket fails with 401, and HTTP returns 401.
+    expect_ws_closed(&mut ws_a1).await;
+    assert_ws_ticket_rejected_401(&server, &ticket_a1).await;
+    let s1_me = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&alice_s1.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s1_me.status(), StatusCode::UNAUTHORIZED);
+
+    // s2's WebSocket and unconsumed WS ticket remain alive and usable!
+    assert_ws_alive(&mut ws_a2).await;
+    let (mut ws_a2_from_ticket, _) =
+        connect_async(format!("{}?ticket={ticket_a2}", server.ws_url))
+            .await
+            .expect("unrevoked session ticket must still connect");
+    assert!(matches!(
+        next_ws_frame(&mut ws_a2_from_ticket).await,
+        ServerWsMessage::Connected { .. }
+    ));
+
+    // Revoking caller's OWN current session (s2) clears the cookie and closes both s2 WebSockets.
+    let revoke_s2 = server
+        .client
+        .delete(server.url(&format!("/api/v1/sessions/{s2_id}")))
+        .bearer_auth(&alice_s2.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_s2.status(), StatusCode::NO_CONTENT);
+    let clear_cookie = find_session_set_cookie_header(revoke_s2.headers())
+        .expect("revoking current session must clear cookie");
+    assert!(clear_cookie.contains("Max-Age=0"), "got {clear_cookie}");
+
+    expect_ws_closed(&mut ws_a2).await;
+    expect_ws_closed(&mut ws_a2_from_ticket).await;
+    let s2_me = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&alice_s2.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s2_me.status(), StatusCode::UNAUTHORIZED);
+
+    let stats = server.stats().await;
+    assert_eq!(stats.write_errors, 0);
+    assert_eq!(stats.read_mismatches, 0);
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+    let _ = ws_bob.close(None).await;
+}
+
+#[tokio::test]
+async fn logout_all_supports_keep_current_and_full_revocation() {
+    use messenger_server::crypto;
+    use messenger_server::routes::{LogoutAllResponse, SessionsListResponse};
+
+    let server = TestServer::start().await;
+    let s1 = server.register("alice").await;
+    let s2 = server.login("alice").await;
+    let s3 = server.login("alice").await;
+    let bob = server.register("bob").await;
+
+    let mut ws1 = server.connect_ws(&s1.token).await;
+    let mut ws2 = server.connect_ws(&s2.token).await;
+    let mut ws3 = server.connect_ws(&s3.token).await;
+    let mut ws_bob = server.connect_ws(&bob.token).await;
+
+    let ticket1 = mint_ws_ticket(&server, &s1.token).await;
+    let ticket2 = mint_ws_ticket(&server, &s2.token).await;
+    let ticket3 = mint_ws_ticket(&server, &s3.token).await;
+
+    // 1. `keep_current: true` keeps s1 alive and drops s2 + s3 + their WebSockets & tickets.
+    let keep_resp = server
+        .client
+        .post(server.url("/api/v1/auth/logout-all"))
+        .bearer_auth(&s1.token)
+        .json(&json!({ "keep_current": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keep_resp.status(), StatusCode::OK);
+    assert!(
+        find_session_set_cookie_header(keep_resp.headers()).is_none(),
+        "keep_current: true must not clear session cookie"
+    );
+    let keep_body: LogoutAllResponse = keep_resp.json().await.unwrap();
+    assert_eq!(keep_body.revoked_sessions, 2);
+
+    expect_ws_closed(&mut ws2).await;
+    expect_ws_closed(&mut ws3).await;
+    assert_ws_ticket_rejected_401(&server, &ticket2).await;
+    assert_ws_ticket_rejected_401(&server, &ticket3).await;
+
+    for dead_tok in [&s2.token, &s3.token] {
+        let r = server
+            .client
+            .get(server.url("/api/v1/users/me"))
+            .bearer_auth(dead_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // s1 stays alive across HTTP, existing WS, and its unconsumed WS ticket.
+    assert_ws_alive(&mut ws1).await;
+    let (mut ws1_ticket, _) = connect_async(format!("{}?ticket={ticket1}", server.ws_url))
+        .await
+        .expect("kept session ticket must remain valid");
+    assert!(matches!(
+        next_ws_frame(&mut ws1_ticket).await,
+        ServerWsMessage::Connected { .. }
+    ));
+
+    let remaining: SessionsListResponse = server
+        .client
+        .get(server.url("/api/v1/sessions"))
+        .bearer_auth(&s1.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(remaining.sessions.len(), 1);
+    assert!(remaining.sessions[0].is_current);
+    assert_ws_alive(&mut ws_bob).await;
+
+    // 2. Add another session (s4) then call `keep_current: false` to drop everything + clear cookie.
+    let s4 = server.login("alice").await;
+    let mut ws4 = server.connect_ws(&s4.token).await;
+    let ticket4 = mint_ws_ticket(&server, &s4.token).await;
+
+    let drop_all_resp = server
+        .client
+        .post(server.url("/api/v1/auth/logout-all"))
+        .bearer_auth(&s1.token)
+        .json(&json!({ "keep_current": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drop_all_resp.status(), StatusCode::OK);
+    let clear_cookie = find_session_set_cookie_header(drop_all_resp.headers())
+        .expect("keep_current: false must clear session cookie");
+    assert!(clear_cookie.contains("Max-Age=0"), "got {clear_cookie}");
+    let drop_body: LogoutAllResponse = drop_all_resp.json().await.unwrap();
+    assert_eq!(drop_body.revoked_sessions, 2);
+
+    expect_ws_closed(&mut ws1).await;
+    expect_ws_closed(&mut ws1_ticket).await;
+    expect_ws_closed(&mut ws4).await;
+    assert_ws_ticket_rejected_401(&server, &ticket4).await;
+
+    let hash_s1 = crypto::hash_session_token(&s1.token);
+    assert!(
+        server
+            .store
+            .postgres()
+            .get_session(&hash_s1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        server
+            .store
+            .custom_db()
+            .get_session(hash_s1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        server
+            .client
+            .get(server.url("/api/v1/users/me"))
+            .bearer_auth(&s1.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Bob is completely unaffected.
+    assert_ws_alive(&mut ws_bob).await;
+    let _ = ws_bob.close(None).await;
+
+    let stats = server.stats().await;
+    assert_eq!(stats.write_errors, 0);
+    assert_eq!(stats.read_mismatches, 0);
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn sliding_idle_expiry_throttled_touch_and_startup_sweep_parity() {
+    use messenger_server::crypto;
+    use messenger_server::models::{Session, utc_now_micros};
+    use messenger_server::routes::SessionsListResponse;
+
+    let server = TestServer::start_with_state(Some(ADMIN_TOKEN), |state| {
+        state
+            .with_session_idle_ttl_days(7)
+            .with_session_touch_interval(time::Duration::milliseconds(200))
+    })
+    .await;
+
+    let alice = server.register("alice").await;
+    let alice_hash = crypto::hash_session_token(&alice.token);
+
+    let initial_pg = server
+        .store
+        .postgres()
+        .get_session(&alice_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    let initial_last_seen = initial_pg.last_seen_at;
+
+    // Immediate request within `session_touch_interval` (200ms) must NOT bump `last_seen_at`.
+    let r1 = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let after_throttled = server
+        .store
+        .postgres()
+        .get_session(&alice_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_throttled.last_seen_at, initial_last_seen,
+        "touch must be throttled within session_touch_interval"
+    );
+
+    // Wait past `session_touch_interval` and verify `last_seen_at` advances in BOTH Postgres & db-engine.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let r2 = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    let touched_pg = server
+        .store
+        .postgres()
+        .get_session(&alice_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    let touched_custom = server
+        .store
+        .custom_db()
+        .get_session(alice_hash.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        touched_pg.last_seen_at > initial_last_seen,
+        "active session must advance last_seen_at after interval elapses"
+    );
+    assert_eq!(
+        touched_pg.last_seen_at, touched_custom.last_seen_at,
+        "last_seen_at must stay identical in Postgres and db-engine"
+    );
+
+    // 1. Stale idle session (valid absolute expires_at, but last_seen_at > 7 days ago) is hidden
+    //    from `GET /api/v1/sessions` and rejected with 401 on HTTP.
+    let now = utc_now_micros();
+    let raw_idle_http = crypto::generate_session_token();
+    let hash_idle_http = crypto::hash_session_token(&raw_idle_http);
+    server
+        .store
+        .create_session(&Session {
+            id: Uuid::new_v4(),
+            token: hash_idle_http.clone(),
+            user_id: alice.user.id,
+            user_agent: Some("StaleHttp/1.0".into()),
+            created_at: now - time::Duration::days(10),
+            last_seen_at: now - time::Duration::days(8),
+            expires_at: Some(now + time::Duration::days(20)),
+        })
+        .await
+        .unwrap();
+
+    let visible: SessionsListResponse = server
+        .client
+        .get(server.url("/api/v1/sessions"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        visible.sessions.len(),
+        1,
+        "idle-expired session must be filtered from GET /api/v1/sessions"
+    );
+
+    let stale_http = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .bearer_auth(&raw_idle_http)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_http.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        server
+            .store
+            .postgres()
+            .get_session(&hash_idle_http)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        server
+            .store
+            .custom_db()
+            .get_session(hash_idle_http)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Stale idle session is rejected on WebSocket bearer auth.
+    let raw_idle_ws = crypto::generate_session_token();
+    let hash_idle_ws = crypto::hash_session_token(&raw_idle_ws);
+    server
+        .store
+        .create_session(&Session {
+            id: Uuid::new_v4(),
+            token: hash_idle_ws.clone(),
+            user_id: alice.user.id,
+            user_agent: Some("StaleWs/1.0".into()),
+            created_at: now - time::Duration::days(10),
+            last_seen_at: now - time::Duration::days(8),
+            expires_at: Some(now + time::Duration::days(20)),
+        })
+        .await
+        .unwrap();
+    let ws_err = connect_async(ws_bearer_request(&server.ws_url, &raw_idle_ws))
+        .await
+        .expect_err("idle-expired session must be rejected on WS bearer auth");
+    match ws_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 on idle WS connect, got {other:?}"),
+    }
+
+    // 3. Stale idle session is also rejected when consuming an already-minted WS ticket.
+    let temp_login = server.login("alice").await;
+    let temp_hash = crypto::hash_session_token(&temp_login.token);
+    let temp_ticket = mint_ws_ticket(&server, &temp_login.token).await;
+    let backdated = now - time::Duration::days(8);
+    // Backdate `last_seen_at` in both Postgres and db-engine directly.
+    let pg_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&server.db_url)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET last_seen_at = $2 WHERE token = $1")
+        .bind(&temp_hash)
+        .bind(backdated)
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+    pg_pool.close().await;
+    let mut custom_temp = server
+        .store
+        .custom_db()
+        .get_session(temp_hash.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    custom_temp.last_seen_at = backdated;
+    server.store.custom_db().put_session(custom_temp).await.unwrap();
+
+    assert_ws_ticket_rejected_401(&server, &temp_ticket).await;
+
+    // 4. Startup `migrate()` sweep removes both idle-expired and absolute-expired sessions from
+    //    both Postgres and db-engine while keeping Alice's active session intact.
+    let raw_sweep_idle = crypto::generate_session_token();
+    let hash_sweep_idle = crypto::hash_session_token(&raw_sweep_idle);
+    let raw_sweep_abs = crypto::generate_session_token();
+    let hash_sweep_abs = crypto::hash_session_token(&raw_sweep_abs);
+    server
+        .store
+        .create_session(&Session {
+            id: Uuid::new_v4(),
+            token: hash_sweep_idle.clone(),
+            user_id: alice.user.id,
+            user_agent: None,
+            created_at: now - time::Duration::days(10),
+            last_seen_at: now - time::Duration::days(8),
+            expires_at: Some(now + time::Duration::days(20)),
+        })
+        .await
+        .unwrap();
+    server
+        .store
+        .create_session(&Session {
+            id: Uuid::new_v4(),
+            token: hash_sweep_abs.clone(),
+            user_id: alice.user.id,
+            user_agent: None,
+            created_at: now - time::Duration::days(31),
+            last_seen_at: now,
+            expires_at: Some(now - time::Duration::minutes(1)),
+        })
+        .await
+        .unwrap();
+
+    server.store.migrate().await.unwrap();
+
+    for swept_hash in [&hash_sweep_idle, &hash_sweep_abs] {
+        assert!(
+            server
+                .store
+                .postgres()
+                .get_session(swept_hash)
+                .await
+                .unwrap()
+                .is_none(),
+            "migrate() must sweep expired session from Postgres"
+        );
+        assert!(
+            server
+                .store
+                .custom_db()
+                .get_session(swept_hash.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "migrate() must sweep expired session from db-engine"
+        );
+    }
+    assert!(
+        server
+            .store
+            .postgres()
+            .get_session(&alice_hash)
+            .await
+            .unwrap()
+            .is_some(),
+        "active session must survive migrate() sweep"
+    );
+
+    let stats = server.stats().await;
+    assert_eq!(stats.write_errors, 0, "write errors: {stats:?}");
+    assert_eq!(stats.read_mismatches, 0, "read mismatches: {stats:?}");
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn change_password_rate_limit_rotation_logout_everywhere_and_audit_parity() {
+    use messenger_server::crypto;
+    use messenger_server::routes::{ChangePasswordResponse, SessionsListResponse};
+
+    let server = TestServer::start().await;
+    let alice_s1 = server.register("alice").await;
+    let alice_s2 = server.login("alice").await;
+    let bob = server.register("bob").await;
+
+    // 1. Wrong `current_password` returns 401 and hits the login rate limiter (429 on 11th attempt).
+    for i in 0..10 {
+        let bad = server
+            .client
+            .post(server.url("/api/v1/auth/change-password"))
+            .bearer_auth(&bob.token)
+            .json(&json!({
+                "current_password": "wrong-current-password",
+                "new_password": "new-secure-password-456",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED, "attempt {i}");
+    }
+    let throttled = server
+        .client
+        .post(server.url("/api/v1/auth/change-password"))
+        .bearer_auth(&bob.token)
+        .json(&json!({
+            "current_password": TEST_PASSWORD,
+            "new_password": "new-secure-password-456",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. Valid password change with `keep_current_session: true` (default) rotates current session,
+    //    invalidates old sessions + WSs + tickets, and updates Argon2id hash in both DBs.
+    let mut ws_a1 = server.connect_ws(&alice_s1.token).await;
+    let mut ws_a2 = server.connect_ws(&alice_s2.token).await;
+    let ticket_a1 = mint_ws_ticket(&server, &alice_s1.token).await;
+    let ticket_a2 = mint_ws_ticket(&server, &alice_s2.token).await;
+
+    let new_pw_1 = "rotated-password-step-1";
+    let cp1_resp = server
+        .client
+        .post(server.url("/api/v1/auth/change-password"))
+        .bearer_auth(&alice_s1.token)
+        .header("user-agent", "RotatedClient/1.0")
+        .json(&json!({
+            "current_password": TEST_PASSWORD,
+            "new_password": new_pw_1,
+            "keep_current_session": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cp1_resp.status(), StatusCode::OK);
+    let cp1_cookie_tok = parse_session_cookie_value(cp1_resp.headers())
+        .expect("change-password rotation must set rotated session cookie");
+    let cp1: ChangePasswordResponse = cp1_resp.json().await.unwrap();
+    assert!(cp1.session_rotated);
+    assert_eq!(cp1.revoked_sessions, 2);
+    let rotated_token = cp1.token.expect("bearer mode must return rotated token");
+    assert_eq!(rotated_token, cp1_cookie_tok);
+    assert_ne!(rotated_token, alice_s1.token);
+
+    // Old sessions, WSs, and unconsumed WS tickets are all immediately invalidated.
+    expect_ws_closed(&mut ws_a1).await;
+    expect_ws_closed(&mut ws_a2).await;
+    assert_ws_ticket_rejected_401(&server, &ticket_a1).await;
+    assert_ws_ticket_rejected_401(&server, &ticket_a2).await;
+    for old_tok in [&alice_s1.token, &alice_s2.token] {
+        assert_eq!(
+            server
+                .client
+                .get(server.url("/api/v1/users/me"))
+                .bearer_auth(old_tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // Rotated token works for HTTP and WS, and only the rotated session remains.
+    let mut ws_rotated = server.connect_ws(&rotated_token).await;
+    assert_ws_alive(&mut ws_rotated).await;
+    let sessions_after_rotate: SessionsListResponse = server
+        .client
+        .get(server.url("/api/v1/sessions"))
+        .bearer_auth(&rotated_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sessions_after_rotate.sessions.len(), 1);
+    assert!(sessions_after_rotate.sessions[0].is_current);
+    assert_eq!(
+        sessions_after_rotate.sessions[0].user_agent.as_deref(),
+        Some("RotatedClient/1.0")
+    );
+
+    // Argon2id password hash matches in both Postgres and db-engine; old password fails login, new succeeds.
+    let pg_creds = server
+        .store
+        .postgres()
+        .get_user_credentials_by_username("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let custom_creds = server
+        .store
+        .custom_db()
+        .get_user_credentials_by_username("alice".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pg_creds.password_hash, custom_creds.password_hash);
+    assert!(crypto::verify_password(
+        new_pw_1,
+        pg_creds.password_hash.as_deref().unwrap()
+    ));
+
+    let old_pw_login = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .json(&json!({ "username": "alice", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_pw_login.status(), StatusCode::UNAUTHORIZED);
+
+    let new_pw_login = server.login_with_password("alice", new_pw_1).await;
+    assert_eq!(new_pw_login.user.username, "alice");
+
+    // 3. `X-Auth-Mode: cookie` on change-password omits `token` from JSON while rotating via Set-Cookie.
+    let new_pw_2 = "rotated-password-step-2";
+    let cp_cookie_resp = server
+        .client
+        .post(server.url("/api/v1/auth/change-password"))
+        .bearer_auth(&rotated_token)
+        .header("x-auth-mode", "cookie")
+        .json(&json!({
+            "current_password": new_pw_1,
+            "new_password": new_pw_2,
+            "keep_current_session": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cp_cookie_resp.status(), StatusCode::OK);
+    let cookie_rotated_tok = parse_session_cookie_value(cp_cookie_resp.headers())
+        .expect("cookie-mode change-password must set rotated cookie");
+    let cp_cookie_raw = cp_cookie_resp.text().await.unwrap();
+    assert!(
+        !cp_cookie_raw.contains("\"token\""),
+        "X-Auth-Mode: cookie must omit token from JSON: {cp_cookie_raw}"
+    );
+    expect_ws_closed(&mut ws_rotated).await;
+
+    // 4. `keep_current_session: false` logs out everywhere, clears cookie, and closes live WS.
+    let mut ws_cookie_rotated = server.connect_ws(&cookie_rotated_tok).await;
+    let new_pw_3 = "rotated-password-step-3";
+    let cp_logout_all = server
+        .client
+        .post(server.url("/api/v1/auth/change-password"))
+        .bearer_auth(&cookie_rotated_tok)
+        .json(&json!({
+            "current_password": new_pw_2,
+            "new_password": new_pw_3,
+            "keep_current_session": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cp_logout_all.status(), StatusCode::OK);
+    let clear_cookie = find_session_set_cookie_header(cp_logout_all.headers())
+        .expect("keep_current_session: false must clear cookie");
+    assert!(clear_cookie.contains("Max-Age=0"), "got {clear_cookie}");
+    let cp3: ChangePasswordResponse = cp_logout_all.json().await.unwrap();
+    assert!(!cp3.session_rotated);
+    assert!(cp3.token.is_none());
+    assert_eq!(cp3.revoked_sessions, 1);
+
+    expect_ws_closed(&mut ws_cookie_rotated).await;
+    assert_eq!(
+        server
+            .client
+            .get(server.url("/api/v1/users/me"))
+            .bearer_auth(&cookie_rotated_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        server
+            .store
+            .list_user_sessions(alice_s1.user.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Final login with `new_pw_3` succeeds and full audit stays 100% in sync.
+    let final_login = server.login_with_password("alice", new_pw_3).await;
+    assert_eq!(final_login.user.id, alice_s1.user.id);
+
+    let stats = server.stats().await;
+    assert_eq!(stats.write_errors, 0);
+    assert_eq!(stats.read_mismatches, 0);
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn admin_revoke_user_sessions_auth_uuid_and_at_username() {
+    use messenger_server::routes::AdminRevokeSessionsResponse;
+
+    // 1. Server without ADMIN_TOKEN returns 503 Service Unavailable.
+    let disabled_server = TestServer::start_with_admin_token(None).await;
+    let d_alice = disabled_server.register("alice").await;
+    let disabled_resp = disabled_server
+        .client
+        .post(disabled_server.url(&format!(
+            "/api/v1/admin/users/{}/revoke-sessions",
+            d_alice.user.id
+        )))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 2. Server with ADMIN_TOKEN enforces admin auth and revokes by both UUID and `@username`.
+    let server = TestServer::start().await;
+    let alice_s1 = server.register("alice").await;
+    let alice_s2 = server.login("alice").await;
+    let bob = server.register("bob").await;
+
+    // Missing token, wrong token, and non-admin user token all return 401.
+    assert_eq!(
+        server
+            .client
+            .post(server.url(&format!(
+                "/api/v1/admin/users/{}/revoke-sessions",
+                alice_s1.user.id
+            )))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url(&format!(
+                "/api/v1/admin/users/{}/revoke-sessions",
+                alice_s1.user.id
+            )))
+            .bearer_auth("wrong-admin-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url(&format!(
+                "/api/v1/admin/users/{}/revoke-sessions",
+                alice_s1.user.id
+            )))
+            .bearer_auth(&alice_s1.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Nonexistent target returns 404.
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/admin/users/@no_such_user/revoke-sessions"))
+            .bearer_auth(ADMIN_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Open two WebSockets + mint an unconsumed ticket for Alice; keep Bob online too.
+    let mut ws_a1 = server.connect_ws(&alice_s1.token).await;
+    let mut ws_a2 = server.connect_ws(&alice_s2.token).await;
+    let mut ws_bob = server.connect_ws(&bob.token).await;
+    let ticket_a = mint_ws_ticket(&server, &alice_s1.token).await;
+
+    // Revoke Alice by UUID.
+    let by_uuid: AdminRevokeSessionsResponse = server
+        .client
+        .post(server.url(&format!(
+            "/api/v1/admin/users/{}/revoke-sessions",
+            alice_s1.user.id
+        )))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_uuid.user_id, alice_s1.user.id);
+    assert_eq!(by_uuid.revoked_sessions, 2);
+    assert_eq!(by_uuid.disconnected_ws, 2);
+
+    expect_ws_closed(&mut ws_a1).await;
+    expect_ws_closed(&mut ws_a2).await;
+    assert_ws_ticket_rejected_401(&server, &ticket_a).await;
+    assert_eq!(
+        server
+            .client
+            .get(server.url("/api/v1/users/me"))
+            .bearer_auth(&alice_s1.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        server
+            .store
+            .postgres()
+            .list_user_sessions(alice_s1.user.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        server
+            .store
+            .custom_db()
+            .list_user_sessions(alice_s1.user.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Bob is unaffected.
+    assert_ws_alive(&mut ws_bob).await;
+
+    // Re-login Alice twice, open WS + ticket, then revoke by `@alice`.
+    let alice_s3 = server.login("alice").await;
+    let _alice_s4 = server.login("alice").await;
+    let mut ws_a3 = server.connect_ws(&alice_s3.token).await;
+    let ticket_a3 = mint_ws_ticket(&server, &alice_s3.token).await;
+
+    let by_handle: AdminRevokeSessionsResponse = server
+        .client
+        .post(server.url("/api/v1/admin/users/@alice/revoke-sessions"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_handle.user_id, alice_s1.user.id);
+    assert_eq!(by_handle.revoked_sessions, 2);
+    assert_eq!(by_handle.disconnected_ws, 1);
+
+    expect_ws_closed(&mut ws_a3).await;
+    assert_ws_ticket_rejected_401(&server, &ticket_a3).await;
+    assert_eq!(
+        server
+            .client
+            .get(server.url("/api/v1/users/me"))
+            .bearer_auth(&alice_s3.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        server
+            .store
+            .postgres()
+            .list_user_sessions(alice_s1.user.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        server
+            .store
+            .custom_db()
+            .list_user_sessions(alice_s1.user.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_ws_alive(&mut ws_bob).await;
+    let _ = ws_bob.close(None).await;
+
+    let stats = server.stats().await;
+    assert_eq!(stats.write_errors, 0);
+    assert_eq!(stats.read_mismatches, 0);
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn cookie_auth_csrf_defense_tls_secure_flag_and_cors_credentials() {
+    use messenger_server::routes::{
+        SESSION_COOKIE_NAME, SessionsListResponse, build_router_with_cors,
+    };
+
+    // Part 1: Default HTTP server (tls_enabled: false, wildcard CORS).
+    let server = TestServer::start().await;
+
+    // 1a. Standard register sets HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000 (no Secure over plain HTTP).
+    let reg_alice = server
+        .client
+        .post(server.url("/api/v1/users/register"))
+        .json(&json!({ "username": "alice", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_alice.status(), StatusCode::CREATED);
+    let alice_set_cookie = find_session_set_cookie_header(reg_alice.headers())
+        .expect("register must set session cookie");
+    let alice_cookie_val = parse_session_cookie_value(reg_alice.headers()).unwrap();
+    let alice: AuthResponse = reg_alice.json().await.unwrap();
+    assert_eq!(
+        alice_set_cookie,
+        format!(
+            "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000",
+            alice.token
+        )
+    );
+    assert_eq!(alice_cookie_val, alice.token);
+    assert!(!alice_set_cookie.contains("; Secure"));
+
+    // 1b. `X-Auth-Mode: cookie` on register omits `token` from JSON while setting Set-Cookie.
+    let reg_bob = server
+        .client
+        .post(server.url("/api/v1/users/register"))
+        .header("x-auth-mode", "cookie")
+        .json(&json!({ "username": "bob", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_bob.status(), StatusCode::CREATED);
+    let bob_cookie_1 =
+        parse_session_cookie_value(reg_bob.headers()).expect("cookie-mode register sets cookie");
+    let bob_reg_raw = reg_bob.text().await.unwrap();
+    assert!(
+        !bob_reg_raw.contains("\"token\"") && !bob_reg_raw.contains(&bob_cookie_1),
+        "X-Auth-Mode: cookie must omit token from register JSON: {bob_reg_raw}"
+    );
+    let bob_reg_json: Value = serde_json::from_str(&bob_reg_raw).unwrap();
+    let bob_id = Uuid::parse_str(bob_reg_json["user"]["id"].as_str().unwrap()).unwrap();
+
+    // 1c. `X-Auth-Mode: cookie` on login omits `token` from JSON while setting Set-Cookie.
+    let login_bob = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .header("x-auth-mode", "cookie")
+        .json(&json!({ "username": "bob", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_bob.status(), StatusCode::OK);
+    let bob_set_cookie = find_session_set_cookie_header(login_bob.headers()).unwrap();
+    assert!(
+        bob_set_cookie.contains("HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"),
+        "got {bob_set_cookie}"
+    );
+    let bob_cookie = parse_session_cookie_value(login_bob.headers()).unwrap();
+    let bob_login_raw = login_bob.text().await.unwrap();
+    assert!(
+        !bob_login_raw.contains("\"token\"") && !bob_login_raw.contains(&bob_cookie),
+        "X-Auth-Mode: cookie must omit token from login JSON: {bob_login_raw}"
+    );
+
+    let bob_cookie_header = format!("{SESSION_COOKIE_NAME}={bob_cookie}");
+    let same_origin = server.base_url.clone();
+
+    // 1d. Cookie authenticates safe GET routes without Origin.
+    let me_resp = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .header("cookie", &bob_cookie_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_resp.status(), StatusCode::OK);
+    let me_json: Value = me_resp.json().await.unwrap();
+    assert_eq!(me_json["username"], "bob");
+
+    let sess_resp = server
+        .client
+        .get(server.url("/api/v1/sessions"))
+        .header("cookie", &bob_cookie_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sess_resp.status(), StatusCode::OK);
+    let bob_sessions: SessionsListResponse = sess_resp.json().await.unwrap();
+    assert_eq!(bob_sessions.sessions.len(), 2);
+    let bob_other_session_id = bob_sessions
+        .sessions
+        .iter()
+        .find(|s| !s.is_current)
+        .unwrap()
+        .id;
+
+    // 1e. Cookie-authenticated mutating requests reject missing Origin, cross-origin Origin,
+    //     Origin: null, and Sec-Fetch-Site: cross-site with 403 Forbidden.
+    // Test `/api/v1/auth/ws-ticket`:
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/auth/ws-ticket"))
+            .header("cookie", &bob_cookie_header)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/auth/ws-ticket"))
+            .header("cookie", &bob_cookie_header)
+            .header("origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/auth/ws-ticket"))
+            .header("cookie", &bob_cookie_header)
+            .header("origin", "null")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/auth/ws-ticket"))
+            .header("cookie", &bob_cookie_header)
+            .header("origin", &same_origin)
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Matching same-origin Origin succeeds for `/api/v1/auth/ws-ticket` and ticket connects WS!
+    let ws_ticket_ok = server
+        .client
+        .post(server.url("/api/v1/auth/ws-ticket"))
+        .header("cookie", &bob_cookie_header)
+        .header("origin", &same_origin)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_ticket_ok.status(), StatusCode::OK);
+    let ticket_json: Value = ws_ticket_ok.json().await.unwrap();
+    let cookie_ws_ticket = ticket_json["ticket"].as_str().unwrap();
+    let (mut bob_ws, _) = connect_async(format!("{}?ticket={cookie_ws_ticket}", server.ws_url))
+        .await
+        .expect("cookie-minted ws-ticket must connect");
+    assert!(matches!(
+        next_ws_frame(&mut bob_ws).await,
+        ServerWsMessage::Connected { .. }
+    ));
+    let _ = bob_ws.close(None).await;
+
+    // Test `/api/v1/messages` (POST) with cookie CSRF checks:
+    let msg_payload = json!({ "recipient_id": alice.user.id, "body": "hello via cookie" });
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/messages"))
+            .header("cookie", &bob_cookie_header)
+            .json(&msg_payload)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/messages"))
+            .header("cookie", &bob_cookie_header)
+            .header("origin", "https://attacker.invalid")
+            .json(&msg_payload)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/messages"))
+            .header("cookie", &bob_cookie_header)
+            .header("origin", &same_origin)
+            .header("sec-fetch-site", "cross-site")
+            .json(&msg_payload)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/messages"))
+            .header("cookie", &bob_cookie_header)
+            .header("origin", &same_origin)
+            .json(&msg_payload)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Test PATCH and DELETE with cookie CSRF checks:
+    let group_resp = server
+        .client
+        .post(server.url("/api/v1/conversations/group"))
+        .header("cookie", &bob_cookie_header)
+        .header("origin", &same_origin)
+        .json(&json!({ "name": "CookieGroup", "member_ids": [alice.user.id] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(group_resp.status(), StatusCode::CREATED);
+    let group: Conversation = group_resp.json().await.unwrap();
+
+    assert_eq!(
+        server
+            .client
+            .patch(server.url(&format!("/api/v1/conversations/{}", group.id)))
+            .header("cookie", &bob_cookie_header)
+            .json(&json!({ "name": "BlockedPatch" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .client
+            .patch(server.url(&format!("/api/v1/conversations/{}", group.id)))
+            .header("cookie", &bob_cookie_header)
+            .header("origin", &same_origin)
+            .json(&json!({ "name": "AllowedPatch" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        server
+            .client
+            .delete(server.url(&format!("/api/v1/sessions/{bob_other_session_id}")))
+            .header("cookie", &bob_cookie_header)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .client
+            .delete(server.url(&format!("/api/v1/sessions/{bob_other_session_id}")))
+            .header("cookie", &bob_cookie_header)
+            .header("origin", &same_origin)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // 1f. Bearer-authenticated mutating requests work WITHOUT `Origin` (CLI compatibility).
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/messages"))
+            .bearer_auth(&alice.token)
+            .json(&json!({ "recipient_id": bob_id, "body": "bearer without origin" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        server
+            .client
+            .post(server.url("/api/v1/auth/ws-ticket"))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 1g. Wildcard CORS (`ALLOWED_ORIGINS` unset) must NOT emit `Access-Control-Allow-Credentials`.
+    let wildcard_preflight = server
+        .client
+        .request(reqwest::Method::OPTIONS, server.url("/api/v1/users/me"))
+        .header("origin", "https://random.example")
+        .header("access-control-request-method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        wildcard_preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+    assert!(
+        wildcard_preflight
+            .headers()
+            .get("access-control-allow-credentials")
+            .is_none(),
+        "wildcard CORS must never set Access-Control-Allow-Credentials"
+    );
+
+    // Part 2: Explicit `ALLOWED_ORIGINS` + `tls_enabled: true`.
+    let allowed = vec!["https://app.example.com".to_string()];
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let tls_state = AppState::with_admin_token(server.store.clone(), Some(ADMIN_TOKEN.into()))
+        .with_tls_enabled(true);
+    let tls_app = build_router_with_cors(tls_state, Some(&allowed));
+    let tls_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            tls_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let tls_base = format!("http://{addr}");
+
+    // 2a. `tls_enabled: true` appends `; Secure` to `Set-Cookie`.
+    let tls_login = server
+        .client
+        .post(format!("{tls_base}/api/v1/auth/login"))
+        .header("x-auth-mode", "cookie")
+        .json(&json!({ "username": "alice", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tls_login.status(), StatusCode::OK);
+    let tls_set_cookie = find_session_set_cookie_header(tls_login.headers()).unwrap();
+    assert!(
+        tls_set_cookie.contains("; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000; Secure"),
+        "tls_enabled: true must include Secure flag, got: {tls_set_cookie}"
+    );
+    let tls_tok = parse_session_cookie_value(tls_login.headers()).unwrap();
+    let tls_cookie_hdr = format!("{SESSION_COOKIE_NAME}={tls_tok}");
+
+    // 2b. Explicit `ALLOWED_ORIGINS` emits `Access-Control-Allow-Credentials: true` for allowed origin only.
+    let allowed_preflight = server
+        .client
+        .request(reqwest::Method::OPTIONS, format!("{tls_base}/api/v1/users/me"))
+        .header("origin", "https://app.example.com")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed_preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://app.example.com")
+    );
+    assert_eq!(
+        allowed_preflight
+            .headers()
+            .get("access-control-allow-credentials")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+
+    let denied_preflight = server
+        .client
+        .request(reqwest::Method::OPTIONS, format!("{tls_base}/api/v1/users/me"))
+        .header("origin", "https://evil.example")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        denied_preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
+        "disallowed origin must not receive Access-Control-Allow-Origin"
+    );
+
+    // 2c. Explicitly allowlisted Origin passes cookie CSRF check while non-allowlisted Origin fails with 403.
+    assert_eq!(
+        server
+            .client
+            .post(format!("{tls_base}/api/v1/auth/ws-ticket"))
+            .header("cookie", &tls_cookie_hdr)
+            .header("origin", "https://app.example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        server
+            .client
+            .post(format!("{tls_base}/api/v1/auth/ws-ticket"))
+            .header("cookie", &tls_cookie_hdr)
+            .header("origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    tls_task.abort();
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn malformed_or_duplicate_auth_headers_and_cookies_fail_closed() {
+    use messenger_server::routes::{SESSION_COOKIE_NAME, WsTicketResponse};
+
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let cookie_hdr = format!("{SESSION_COOKIE_NAME}={}", alice.token);
+
+    // 1. Malformed or duplicate Authorization MUST fail closed (401) even with a valid session cookie.
+    for bad_auth in ["Bearer", "Bearer ", "Bearer a b", "Basic deadbeef"] {
+        let resp = server
+            .client
+            .get(server.url("/api/v1/users/me"))
+            .header("authorization", bad_auth)
+            .header("cookie", &cookie_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "malformed Authorization '{bad_auth}' must NOT fall back to valid Cookie"
+        );
+    }
+
+    // Duplicate Authorization headers must fail closed even if both are valid Bearer tokens.
+    let dup_auth_resp = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .header("cookie", &cookie_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_auth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Duplicate messenger_session cookies (including empty duplicate) must fail closed (401).
+    let dup_cookie_resp = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .header(
+            "cookie",
+            format!("{SESSION_COOKIE_NAME}=; {SESSION_COOKIE_NAME}={}", alice.token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_cookie_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Malformed Authorization on /ws MUST NOT fall back to a valid ?ticket=.
+    let ticket_resp: WsTicketResponse = server
+        .client
+        .post(server.url("/api/v1/auth/ws-ticket"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws_url = format!("{}?ticket={}", server.ws_url, ticket_resp.ticket);
+    let mut ws_req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+        ws_url.as_str(),
+    )
+    .unwrap();
+    ws_req
+        .headers_mut()
+        .insert("authorization", "Bearer".parse().unwrap());
+    let ws_err = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect_err("malformed Authorization on /ws must fail closed and not consume ?ticket=");
+    assert!(
+        format!("{ws_err}").contains("401"),
+        "expected HTTP 401 on /ws with malformed Authorization, got: {ws_err}"
+    );
+
+    // Because /ws failed closed before consuming the ticket, the ticket still works without Authorization!
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
+        .await
+        .expect("unconsumed ticket must still work cleanly without malformed Authorization");
+    match next_ws_frame(&mut ws).await {
+        ServerWsMessage::Connected { user } => assert_eq!(user.id, alice.user.id),
+        other => panic!("expected Connected frame, got {other:?}"),
+    }
+    let _ = ws.close(None).await;
+}
+
+#[tokio::test]
+async fn reverse_proxy_https_origins_enforce_secure_cookies_and_block_http_downgrade_csrf() {
+    use messenger_server::routes::{SESSION_COOKIE_NAME, build_router_with_cors};
+
+    let server = TestServer::start().await;
+    let _alice = server.register("alice").await;
+
+    // Reverse-proxy TLS deployment: native tls_enabled=false, HTTPS-only ALLOWED_ORIGINS.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let allowed = vec![format!("https://127.0.0.1:{}", addr.port())];
+    let proxy_state = AppState::with_admin_token(server.store.clone(), Some(ADMIN_TOKEN.into()))
+        .with_tls_enabled(false);
+    assert!(!proxy_state.tls_enabled);
+    let proxy_app = build_router_with_cors(proxy_state, Some(&allowed));
+    let proxy_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            proxy_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let base = format!("http://{addr}");
+
+    // Login must emit `; Secure` even though native tls_enabled is false.
+    let login = server
+        .client
+        .post(format!("{base}/api/v1/auth/login"))
+        .header("x-auth-mode", "cookie")
+        .json(&json!({ "username": "alice", "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let set_cookie = find_session_set_cookie_header(login.headers()).unwrap();
+    assert!(
+        set_cookie.contains("; Secure"),
+        "HTTPS-only ALLOWED_ORIGINS behind TLS proxy must emit Secure cookie, got: {set_cookie}"
+    );
+    let tok = parse_session_cookie_value(login.headers()).unwrap();
+    let cookie_hdr = format!("{SESSION_COOKIE_NAME}={tok}");
+
+    // HTTP scheme-downgrade Origin matching Host MUST be rejected (403)!
+    let downgrade = server
+        .client
+        .post(format!("{base}/api/v1/auth/ws-ticket"))
+        .header("cookie", &cookie_hdr)
+        .header("origin", format!("http://127.0.0.1:{}", addr.port()))
+        .header("sec-fetch-site", "same-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        downgrade.status(),
+        StatusCode::FORBIDDEN,
+        "HTTP scheme downgrade must not bypass HTTPS-only ALLOWED_ORIGINS"
+    );
+
+    // Legitimate HTTPS Origin succeeds.
+    let ok = server
+        .client
+        .post(format!("{base}/api/v1/auth/ws-ticket"))
+        .header("cookie", &cookie_hdr)
+        .header("origin", format!("https://127.0.0.1:{}", addr.port()))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn password_change_rejects_same_password_and_closes_login_toctou() {
+    use messenger_server::crypto;
+    use messenger_server::models::{Session, utc_now_micros};
+
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+
+    // 1. Same new_password == current_password rejected with 400 before Argon2id.
+    let same_pw = server
+        .client
+        .post(server.url("/api/v1/auth/change-password"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .json(&json!({
+            "current_password": TEST_PASSWORD,
+            "new_password": TEST_PASSWORD,
+            "keep_current_session": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_pw.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Capture old password hash before changing password, simulating a login that
+    //    verified the old password right before change-password committed.
+    let old_creds = server
+        .store
+        .get_user_credentials_by_username("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let old_hash = old_creds.password_hash.unwrap();
+
+    // Change password atomically.
+    let changed = server
+        .client
+        .post(server.url("/api/v1/auth/change-password"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .json(&json!({
+            "current_password": TEST_PASSWORD,
+            "new_password": "BrandNewSecurePassword456!",
+            "keep_current_session": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+
+    // 3. Stale login attempting to mint a session using the old password hash fails (returns false).
+    let now = utc_now_micros();
+    let stale_session = Session {
+        id: Uuid::new_v4(),
+        token: crypto::hash_session_token(&crypto::generate_session_token()),
+        user_id: alice.user.id,
+        user_agent: Some("StaleAttacker/1.0".into()),
+        created_at: now,
+        last_seen_at: now,
+        expires_at: Some(now + time::Duration::days(30)),
+    };
+    let inserted = server
+        .store
+        .create_session_if_password_hash_matches(&stale_session, &old_hash)
+        .await
+        .unwrap();
+    assert!(
+        !inserted,
+        "stale login must NOT insert a session after password change"
+    );
+    assert!(
+        server
+            .store
+            .get_session(&stale_session.token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn mirrored_store_truncates_sub_microsecond_session_timestamps_and_keeps_parity() {
+    use messenger_server::crypto;
+    use messenger_server::models::Session;
+
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+
+    // Deliberately construct timestamps with non-zero sub-microsecond nanoseconds (e.g. +789ns).
+    let base = time::OffsetDateTime::now_utc();
+    let with_sub_us = base
+        .replace_nanosecond((base.nanosecond() / 1_000) * 1_000 + 789)
+        .unwrap();
+    let session = Session {
+        id: Uuid::new_v4(),
+        token: crypto::hash_session_token(&crypto::generate_session_token()),
+        user_id: alice.user.id,
+        user_agent: Some("SubMicroClient/1.0".into()),
+        created_at: with_sub_us,
+        last_seen_at: with_sub_us,
+        expires_at: Some(with_sub_us + time::Duration::days(30)),
+    };
+    server.store.create_session(&session).await.unwrap();
+
+    let touched_sub_us = with_sub_us + time::Duration::seconds(10);
+    assert!(
+        server
+            .store
+            .touch_session(alice.user.id, &session.token, touched_sub_us)
+            .await
+            .unwrap()
+    );
+
+    // Shadow reads must match with zero read mismatches.
+    let fetched = server.store.get_session(&session.token).await.unwrap().unwrap();
+    assert_eq!(fetched.created_at.nanosecond() % 1_000, 0);
+    assert_eq!(fetched.last_seen_at.nanosecond() % 1_000, 0);
+    assert_eq!(fetched.expires_at.unwrap().nanosecond() % 1_000, 0);
+
+    let stats = server.store.validation_stats();
+    assert_eq!(
+        stats.read_mismatches, 0,
+        "sub-microsecond timestamps must never cause read mismatches: {:?}",
+        stats.recent_discrepancies
+    );
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn lazy_expiry_evicts_active_ws_and_32_hex_admin_revoke_and_idle_ttl_clamp_work() {
+    use messenger_server::crypto;
+    use messenger_server::models::utc_now_micros;
+    use messenger_server::routes::AdminRevokeSessionsResponse;
+
+    let server = TestServer::start().await;
+
+    // 1. Clamped idle TTL does not panic or wrap even with u64::MAX.
+    let clamped_state = AppState::new(server.store.clone()).with_session_idle_ttl_days(u64::MAX);
+    assert_eq!(
+        clamped_state.session_idle_ttl_days,
+        messenger_server::config::MAX_SESSION_IDLE_TTL_DAYS
+    );
+
+    // 2. Register a 32-hex-character username (which Uuid::parse_str accepts as a simple UUID)
+    //    and verify admin revoke-sessions works WITHOUT leading `@`.
+    let hex_username = "0123456789abcdef0123456789abcdef";
+    let hex_user = server.register(hex_username).await;
+    let revoke_resp = server
+        .client
+        .post(server.url(&format!("/api/v1/admin/users/{hex_username}/revoke-sessions")))
+        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+    let body: AdminRevokeSessionsResponse = revoke_resp.json().await.unwrap();
+    assert_eq!(body.user_id, hex_user.user.id);
+    assert_eq!(body.revoked_sessions, 1);
+
+    // 3. Lazy expiry in authenticate_session immediately disconnects an active WebSocket.
+    let alice = server.register("alice").await;
+    let alice_hash = crypto::hash_session_token(&alice.token);
+    let mut ws = server.connect_ws(&alice.token).await;
+
+    // Backdate expires_at in both stores so the next HTTP request triggers lazy expiry.
+    let expired_ts = utc_now_micros() - time::Duration::seconds(5);
+    sqlx::query("UPDATE sessions SET expires_at = $2 WHERE token = $1")
+        .bind(&alice_hash)
+        .bind(expired_ts)
+        .execute(server.store.postgres().pool())
+        .await
+        .unwrap();
+    let mut sess = server
+        .store
+        .custom_db()
+        .get_session(alice_hash.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    sess.expires_at = Some(expired_ts);
+    server.store.custom_db().put_session(sess).await.unwrap();
+
+    let me = server
+        .client
+        .get(server.url("/api/v1/users/me"))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::UNAUTHORIZED);
+
+    // The active WebSocket must be closed promptly without waiting for the 30s heartbeat.
+    let closed_promptly = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match ws.next().await {
+                None
+                | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+                | Some(Err(_)) => break true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        closed_promptly,
+        "lazy expiry in authenticate_session must immediately disconnect active WS"
+    );
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn migrate_v7_upgrades_pre_v7_postgres_and_raw_custom_db_in_sync() {
+    use messenger_server::crypto;
+    use messenger_server::models::{User, UserCredentials, utc_now_micros};
+
+    let base_db_url = base_database_url();
+    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
+    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect to postgres admin db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated test db");
+    admin_pool.close().await;
+    let _db_guard = DbGuard { admin_url, db_name };
+
+    // Copy migrations 0001..=0006 into a temp dir so PG starts at the exact pre-v7 schema.
+    let mig_dir = tempfile::tempdir().expect("temp migrations dir");
+    for file in [
+        "0001_initial.sql",
+        "0002_read_cursors.sql",
+        "0003_attachments.sql",
+        "0004_auth_passwords.sql",
+        "0005_group_chats.sql",
+        "0006_group_history_visibility.sql",
+    ] {
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("migrations")
+                .join(file),
+            mig_dir.path().join(file),
+        )
+        .expect("copy pre-v7 migration");
+    }
+
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&test_db_url)
+        .await
+        .expect("connect test db");
+    let pre_v7_migrator = sqlx::migrate::Migrator::new(mig_dir.path())
+        .await
+        .expect("load pre-v7 migrator");
+    pre_v7_migrator
+        .run(&pool)
+        .await
+        .expect("run pre-v7 migrations");
+
+    let now = utc_now_micros();
+    let user_id = Uuid::new_v4();
+    let pw_hash = crypto::hash_password(TEST_PASSWORD).unwrap();
+    let live_tok_hash = crypto::hash_session_token(&crypto::generate_session_token());
+    let expired_tok_hash = crypto::hash_session_token(&crypto::generate_session_token());
+    let live_created = now - time::Duration::hours(3);
+    let live_expires = now + time::Duration::days(25);
+    let exp_created = now - time::Duration::days(40);
+    let exp_expires = now - time::Duration::days(10);
+
+    // Seed pre-v7 PG user + 1 live session + 1 expired session (pre-v7 schema has no id/user_agent/last_seen_at).
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, created_at) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(user_id)
+    .bind("legacy_user")
+    .bind(&pw_hash)
+    .bind(live_created)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&live_tok_hash)
+    .bind(user_id)
+    .bind(live_created)
+    .bind(live_expires)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&expired_tok_hash)
+    .bind(user_id)
+    .bind(exp_created)
+    .bind(exp_expires)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // Seed matching pre-v7 db-engine file with raw pre-v7 JSON sessions and meta:auth_v4_migrated=1.
+    let db_dir = tempfile::tempdir().expect("temp db dir");
+    let custom_db_path = db_dir.path().join("pre_v7_custom.db");
+    {
+        let engine = db_engine::Engine::open(&custom_db_path).expect("open raw db-engine");
+        let creds = UserCredentials {
+            user: User {
+                id: user_id,
+                username: "legacy_user".into(),
+                created_at: live_created,
+            },
+            password_hash: Some(pw_hash),
+        };
+        engine
+            .set(
+                format!("user:{user_id}").as_bytes(),
+                &serde_json::to_vec(&creds).unwrap(),
+            )
+            .unwrap();
+        engine
+            .set(
+                b"user_by_name:legacy_user",
+                user_id.to_string().as_bytes(),
+            )
+            .unwrap();
+        engine.set(b"meta:auth_v4_migrated", b"1").unwrap();
+
+        for (tok, created, exp) in [
+            (&live_tok_hash, live_created, live_expires),
+            (&expired_tok_hash, exp_created, exp_expires),
+        ] {
+            let legacy_json = serde_json::json!({
+                "token": tok,
+                "user_id": user_id,
+                "created_at": created.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                "expires_at": exp.format(&time::format_description::well_known::Rfc3339).unwrap(),
+            });
+            engine
+                .set(
+                    format!("session:{tok}").as_bytes(),
+                    &serde_json::to_vec(&legacy_json).unwrap(),
+                )
+                .unwrap();
+        }
+    }
+
+    // Open MirroredStore and run migrate() -> applies 0007_session_management.sql,
+    // sweeps expired session, and syncs live PG session (with PG-generated id + last_seen_at) into db-engine.
+    let store = open_store(&test_db_url, &custom_db_path).await;
+    assert!(!store.custom_db().is_session_v7_migrated().await.unwrap());
+    store.migrate().await.unwrap();
+    assert!(store.custom_db().is_session_v7_migrated().await.unwrap());
+
+    assert!(
+        store.get_session(&expired_tok_hash).await.unwrap().is_none(),
+        "expired pre-v7 session must be swept"
+    );
+    let live_session = store
+        .get_session(&live_tok_hash)
+        .await
+        .unwrap()
+        .expect("live pre-v7 session must survive upgrade");
+    assert_eq!(live_session.last_seen_at, live_created);
+    assert_eq!(
+        store
+            .custom_db()
+            .get_session(live_tok_hash.clone())
+            .await
+            .unwrap(),
+        Some(live_session)
+    );
+
+    // Calling migrate() a second time is idempotent and keeps both stores in full sync.
+    store.migrate().await.unwrap();
+    let audit = store.run_full_audit().await.unwrap();
+    assert!(
+        audit.in_sync,
+        "pre-v7 upgrade audit must be in sync: {:?}",
+        audit.discrepancies
+    );
+    store.shutdown().await;
+}

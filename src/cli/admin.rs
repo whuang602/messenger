@@ -3,8 +3,10 @@ use std::io;
 use serde_json::json;
 
 use crate::cli::args::{AdminTokenSource, DEFAULT_SERVER_URL};
+use crate::cli::client::normalize_admin_user_target;
 use crate::cli::format::{
-    format_audit_report, format_health, format_users, format_validation_stats,
+    format_admin_revoke_sessions, format_audit_report, format_health, format_users,
+    format_validation_stats,
 };
 use crate::cli::session::load_session;
 
@@ -85,6 +87,37 @@ pub(super) async fn run_admin_audit(
     } else {
         Err(CliFailure::code(2, String::new()))
     }
+}
+
+pub(super) async fn run_admin_revoke_sessions(
+    ctx: &CliContext,
+    target: String,
+    token_source: AdminTokenSource,
+) -> Result<u8, CliFailure> {
+    let safe_target = normalize_admin_user_target(&target).map_err(|err| {
+        CliFailure::error(format!(
+            "invalid user target: {}",
+            match err {
+                crate::cli::client::ClientError::InvalidUrl(msg) => msg,
+                other => other.to_string(),
+            }
+        ))
+    })?;
+    let token = resolve_admin_token(token_source)?;
+    // Never implicitly reuse a user profile's server_url for ADMIN_TOKEN.
+    let server_url = ctx
+        .explicit_server
+        .clone()
+        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
+    let api = ctx.build_client(&server_url)?;
+    let resp = api.admin_revoke_user_sessions(&token, &safe_target).await?;
+    drop(token);
+    if ctx.json_output {
+        print_json(&resp)?;
+    } else {
+        println!("{}", format_admin_revoke_sessions(&resp));
+    }
+    Ok(0)
 }
 
 fn resolve_admin_token(
