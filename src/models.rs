@@ -417,7 +417,7 @@ impl Session {
 #[serde(rename_all = "snake_case")]
 pub enum ConversationKind {
     Direct,
-    /// Reserved for future group chat support.
+    /// Multi-member group chat.
     Group,
 }
 
@@ -548,7 +548,7 @@ pub struct Message {
     pub conversation_id: Uuid,
     pub seq: i64,
     pub sender_id: Uuid,
-    /// Populated for 1-1 direct messages; `None` for future group chats.
+    /// Populated for 1-1 direct messages; `None` for group chats.
     pub recipient_id: Option<Uuid>,
     /// Defaults to `"text/plain"` (or attachment MIME type); allows future E2EE ciphertext envelopes without schema breaks.
     pub content_type: String,

@@ -35,13 +35,13 @@ Build a lean, security-first, **self-hostable private messenger** designed to ru
 # 1. Start PostgreSQL (bound to loopback 127.0.0.1:5432:5432) and the server (applies migrations automatically)
 docker compose up -d
 export DATABASE_URL="postgres://messenger:messenger_dev_password@localhost:5432/messenger"
-cargo run
+cargo run --locked
 
 # 2. (Optional) Start the web dev server on http://127.0.0.1:5173
-cd web && npm ci && npm run dev
+cd web && npm ci --ignore-scripts && npm run dev
 
 # 3. (Optional) Install the native CLI
-cargo install --path . --bin messenger
+cargo install --path . --bin messenger --locked
 ```
 
 To serve the web app directly from `messenger-server` on a single origin, build `web/` (`npm run build`) and set `STATIC_DIR=./web/dist`.

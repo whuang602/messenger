@@ -901,7 +901,7 @@ button {
   min-width: 0;
 }
 
-/* ---------- Auth Screen (Frameless + Option A Radial Spotlight) ---------- */
+/* ---------- Auth Screen (Frameless Radial Spotlight) ---------- */
 
 .auth-page {
   min-height: var(--vvh, 100dvh);
@@ -987,7 +987,7 @@ button {
   color: var(--ink-muted);
 }
 
-/* ---------- Option C: Floating Canvas Workspace ---------- */
+/* ---------- Floating Canvas Workspace ---------- */
 
 .workspace {
   height: var(--vvh, 100dvh);
@@ -1397,7 +1397,7 @@ button {
   text-overflow: ellipsis;
 }
 
-/* ---------- Option C: Floating Chat Canvas ---------- */
+/* ---------- Floating Chat Canvas ---------- */
 
 .chat-stage {
   position: relative;

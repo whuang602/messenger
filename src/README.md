@@ -43,7 +43,7 @@ Every write commits to **PostgreSQL** first, then mirrors 1-for-1 into the exter
 - **Online Compaction & Live Metrics**: The write worker automatically runs online compaction when dead bytes cross reclaim thresholds (2 MiB + >= 25% dead, or 16 MiB), and `GET /api/v1/storage/validation` exposes `custom_db_live_bytes`, `custom_db_dead_bytes`, `custom_db_live_keys`, `custom_db_recovered_bytes`, and `custom_db_compactions` alongside parity telemetry.
 - **Shadow Verification & Redacted Telemetry**: Reads are shadow-verified against `db-engine` without failing user requests; drift snapshots recursively redact tokens, password hashes, message bodies, and raw image bytes.
 - **Startup Backfill, Full Audits & v1 → v2 Upgrade**: Empty `db-engine` files automatically backfill from PostgreSQL under a repeatable-read snapshot. Format v1 database files from `db-engine` v0.1 are rejected on open with an actionable error — remove or archive any legacy v1 file before restarting so startup backfill rebuilds it cleanly in Format v2 from PostgreSQL. `GET /api/v1/storage/validation` and `POST /api/v1/storage/audit` (gated by `ADMIN_TOKEN`) expose live parity metrics and full row/index audits.
-- **External `db-engine` Updates**: Pull upstream changes with `cargo update -p db-engine`, or test a local checkout via `[patch."https://github.com/whuang602/database.git"]` in `.cargo/config.toml`.
+- **External `db-engine` Updates**: Update the pinned `rev` commit SHA for `db-engine` in `Cargo.toml` and run `cargo update -p db-engine`, or test a local checkout via `[patch."https://github.com/whuang602/database.git"]` in `.cargo/config.toml`.
 
 ## Environment Variables
 
@@ -66,7 +66,7 @@ Every write commits to **PostgreSQL** first, then mirrors 1-for-1 into the exter
 
 ## Testing & CI
 
-GitHub Actions (`.github/workflows/ci.yml`) runs strict locked Rust checks, full PostgreSQL integration tests, web checks, and `scripts/bootstrap.sh` lint checks on every push and PR:
+GitHub Actions (`.github/workflows/ci.yml`) runs strict `--locked` Rust checks, `cargo-deny` supply-chain audits (`advisories`, `licenses`, `bans`, `sources`), full PostgreSQL integration tests, web lint/test/build/audit checks, and `scripts/bootstrap.sh` syntax, ShellCheck, and CLI smoke tests on every push and PR:
 
 ```bash
 # Postgres-free unit + standalone db-engine tests

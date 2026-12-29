@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 default-run = "messenger-server"
+publish = false
 description = "Core Rust chat server with 1-1 messaging, CLI client, and Postgres/custom-DB mirrored storage validation"
 
 [[bin]]
@@ -19,7 +20,7 @@ aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
 argon2 = { version = "=0.6.0", features = ["zeroize"] }
 axum = { version = "=0.8.9", features = ["ws"] }
 base64 = "=0.22.1"
-db-engine = { git = "https://github.com/whuang602/database.git", branch = "main" }
+db-engine = { git = "https://github.com/whuang602/database.git", rev = "9211ed5d8de29c1893bd76271342733f6d4bd5b8" }
 futures-util = "=0.3.34"
 hyper = { version = "=1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
@@ -29,12 +30,12 @@ rustls-pki-types = { version = "=1.16.0", features = ["std"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.10.9"
-sqlx = { version = "=0.8.6", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "time", "migrate"] }
+sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "time", "migrate", "macros"] }
 thiserror = "=2.0.24"
 time = { version = "=0.3.55", features = ["serde-well-known", "local-offset"] }
-tokio = { version = "=1.55.0", features = ["full"] }
+tokio = { version = "=1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "io-std"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
-tokio-tungstenite = { version = "=0.26.2", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
 tower = { version = "=0.5.3", default-features = false }
 tower-http = { version = "=0.6.11", features = ["cors", "fs", "trace"] }
 tracing = "=0.1.45"
@@ -45,3 +46,4 @@ zeroize = "=1.9.2"
 [dev-dependencies]
 rcgen = "=0.14.12"
 tempfile = "=3.27.0"
+tokio = { version = "=1.55.0", features = ["process"] }
