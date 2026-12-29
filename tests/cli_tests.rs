@@ -2339,25 +2339,42 @@ async fn cli_change_password_rotation_logout_all_and_secret_hygiene() {
     assert!(bad_stdin_err.contains("exactly two lines"));
     assert!(!bad_stdin_err.contains("only-one-secret-line"));
 
-    // Wrong current password fails with 401 and does not invalidate the session.
-    let mut wrong_cur = srv
-        .cmd()
-        .args(["--profile", "alice1", "change-password", "--password-stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut stdin = wrong_cur.stdin.take().unwrap();
-        stdin
-            .write_all(format!("wrong-current-pass\n{NEW_PASSWORD_1}\n").as_bytes())
-            .await
+    // Wrong current password fails with 403 (invalid_current_password) and preserves the local profile/session.
+    for logout_all in [false, true] {
+        let mut args = vec!["--profile", "alice1", "change-password", "--password-stdin"];
+        if logout_all {
+            args.push("--logout-all");
+        }
+        let mut wrong_cur = srv
+            .cmd()
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        {
+            let mut stdin = wrong_cur.stdin.take().unwrap();
+            stdin
+                .write_all(format!("wrong-current-pass\n{NEW_PASSWORD_1}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let wrong_cur_out = wrong_cur.wait_with_output().await.unwrap();
+        assert!(!wrong_cur_out.status.success());
+        let wrong_cur_err = String::from_utf8_lossy(&wrong_cur_out.stderr);
+        assert!(
+            wrong_cur_err.contains("403") && wrong_cur_err.contains("invalid_current_password"),
+            "expected 403 invalid_current_password (logout_all={logout_all}), got: {wrong_cur_err}"
+        );
+        let kept_session =
+            messenger_server::cli::session::load_session(srv.config_dir.path(), "alice1")
+                .unwrap()
+                .expect("local profile must not be deleted on wrong current password");
+        assert_eq!(kept_session.token, original_token);
     }
-    let wrong_cur_out = wrong_cur.wait_with_output().await.unwrap();
-    assert!(!wrong_cur_out.status.success());
-    assert!(String::from_utf8_lossy(&wrong_cur_out.stderr).contains("401"));
+    let still_me = srv.run_json(&["--profile", "alice1", "whoami"]).await;
+    assert_eq!(still_me["user"]["username"], "alice");
 
     // Weak new password is rejected before hitting the server.
     let mut weak_new = srv
@@ -2893,5 +2910,126 @@ async fn cli_admin_revoke_sessions_disconnects_ws_and_isolates_admin_token() {
     assert!(audit_out.status.success());
     let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
     assert_eq!(audit["in_sync"], true);
+}
+
+#[tokio::test]
+async fn cli_revoke_self_deletes_profile_from_json_without_set_cookie() {
+    use axum::Json;
+    use axum::extract::Path as AxumPath;
+    use axum::http::header::SET_COOKIE;
+    use axum::response::IntoResponse;
+    use axum::routing::delete;
+    use serde_json::json;
+
+    let self_id = Uuid::new_v4();
+    let other_id = Uuid::new_v4();
+
+    let app = axum::Router::new().route(
+        "/api/v1/sessions/{id}",
+        delete(move |AxumPath(id): AxumPath<Uuid>| async move {
+            if id == self_id {
+                // No Set-Cookie header at all — CLI must rely on JSON `revoked_current`.
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({ "revoked_current": true })),
+                )
+                    .into_response()
+            } else {
+                // Even if a Set-Cookie clear header is present, `revoked_current: false` must win.
+                (
+                    axum::http::StatusCode::OK,
+                    [(SET_COOKIE, "messenger_session=; Path=/; Max-Age=0")],
+                    Json(json!({ "revoked_current": false })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let config_dir = TempDir::new().unwrap();
+    let saved = messenger_server::cli::session::SavedSession {
+        server_url: format!("http://{addr}"),
+        token: "cli-test-token".into(),
+        user: messenger_server::models::User {
+            id: Uuid::new_v4(),
+            username: "alice".into(),
+            created_at: messenger_server::models::utc_now_micros(),
+        },
+    };
+    messenger_server::cli::session::save_session(config_dir.path(), "alice", &saved).unwrap();
+    let profile_path = config_dir.path().join("sessions").join("alice.json");
+    assert!(profile_path.exists());
+
+    // 1. Revoking another session (revoked_current: false, even with Set-Cookie) keeps local profile.
+    let other_out = Command::new(env!("CARGO_BIN_EXE_messenger"))
+        .env_remove("MESSENGER_SERVER_URL")
+        .env_remove("MESSENGER_PROFILE")
+        .env_remove("MESSENGER_CA_CERT")
+        .arg("--config-dir")
+        .arg(config_dir.path())
+        .args([
+            "--json",
+            "--profile",
+            "alice",
+            "sessions",
+            "revoke",
+            &other_id.to_string(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        other_out.status.success(),
+        "revoke other failed: {}",
+        String::from_utf8_lossy(&other_out.stderr)
+    );
+    let other_json: Value = serde_json::from_slice(&other_out.stdout).unwrap();
+    assert_eq!(other_json["revoked"], true);
+    assert_eq!(other_json["revoked_current"], false);
+    assert_eq!(other_json["local_session_removed"], false);
+    assert!(
+        profile_path.exists(),
+        "local profile must remain when JSON revoked_current is false"
+    );
+
+    // 2. Self-revocation (revoked_current: true, NO Set-Cookie header) deletes local profile.
+    let self_out = Command::new(env!("CARGO_BIN_EXE_messenger"))
+        .env_remove("MESSENGER_SERVER_URL")
+        .env_remove("MESSENGER_PROFILE")
+        .env_remove("MESSENGER_CA_CERT")
+        .arg("--config-dir")
+        .arg(config_dir.path())
+        .args([
+            "--json",
+            "--profile",
+            "alice",
+            "sessions",
+            "revoke",
+            &self_id.to_string(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        self_out.status.success(),
+        "revoke self failed: {}",
+        String::from_utf8_lossy(&self_out.stderr)
+    );
+    let self_json: Value = serde_json::from_slice(&self_out.stdout).unwrap();
+    assert_eq!(self_json["revoked"], true);
+    assert_eq!(self_json["revoked_current"], true);
+    assert_eq!(self_json["local_session_removed"], true);
+    assert!(
+        !profile_path.exists(),
+        "local profile must be deleted when JSON revoked_current is true without Set-Cookie"
+    );
+
+    server_task.abort();
 }
 

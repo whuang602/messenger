@@ -453,6 +453,11 @@ pub(super) async fn list_sessions(
     Ok(Json(SessionsListResponse { sessions }))
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RevokeSessionResponse {
+    pub revoked_current: bool,
+}
+
 pub(super) async fn revoke_session(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -471,8 +476,14 @@ pub(super) async fn revoke_session(
         .disconnect_session(auth.user.id, &revoked_token_hash);
     state.prune_ws_tickets_for_session(&revoked_token_hash);
 
-    let mut resp = StatusCode::NO_CONTENT.into_response();
-    if session_id == auth.session_id || revoked_token_hash == auth.token_hash {
+    let revoked_current =
+        session_id == auth.session_id || revoked_token_hash == auth.token_hash;
+    let mut resp = (
+        StatusCode::OK,
+        Json(RevokeSessionResponse { revoked_current }),
+    )
+        .into_response();
+    if revoked_current {
         resp.headers_mut()
             .append(SET_COOKIE, build_clear_session_cookie(state.secure_cookies));
     }
@@ -566,7 +577,7 @@ pub(super) async fn change_password(
 
     let current_password = req.current_password;
     let hash_opt = maybe_creds.as_ref().and_then(|c| c.password_hash.clone());
-    let verified = tokio::task::spawn_blocking(move || {
+    let verified = match tokio::task::spawn_blocking(move || {
         let _permit = verify_permit;
         match hash_opt {
             Some(hash) => crypto::verify_password(&current_password, &hash),
@@ -577,29 +588,58 @@ pub(super) async fn change_password(
         }
     })
     .await
-    .map_err(|e| AppError::Internal(format!("password verification task failed: {e}")))?;
+    {
+        Ok(v) => v,
+        Err(e) => {
+            attempt_guard.cancel();
+            return Err(AppError::Internal(format!(
+                "password verification task failed: {e}"
+            )));
+        }
+    };
 
     if !verified {
         drop(attempt_guard);
-        return Err(AppError::Unauthorized(
+        return Err(AppError::InvalidCurrentPassword(
             "current password is incorrect".into(),
         ));
     }
 
-    attempt_guard.mark_succeeded();
+    let expected_password_hash = maybe_creds
+        .and_then(|c| c.password_hash)
+        .expect("verified password change implies password hash exists");
 
-    let hash_permit = state.acquire_argon2_register_permit().await?;
+    let hash_permit = match state.acquire_argon2_register_permit().await {
+        Ok(permit) => permit,
+        Err(err) => {
+            attempt_guard.cancel();
+            return Err(err);
+        }
+    };
     let new_password = req.new_password;
-    let new_password_hash = tokio::task::spawn_blocking(move || {
+    let new_password_hash = match tokio::task::spawn_blocking(move || {
         let _permit = hash_permit;
         crypto::hash_password(&new_password)
     })
     .await
-    .map_err(|e| AppError::Internal(format!("password hashing task failed: {e}")))?
-    .map_err(AppError::Internal)?;
+    {
+        Ok(Ok(hash)) => hash,
+        Ok(Err(err)) => {
+            attempt_guard.cancel();
+            return Err(AppError::Internal(err));
+        }
+        Err(e) => {
+            attempt_guard.cancel();
+            return Err(AppError::Internal(format!(
+                "password hashing task failed: {e}"
+            )));
+        }
+    };
+
+    let now = utc_now_micros();
+    let idle_cutoff = state.session_idle_cutoff(now);
 
     if keep_current_session {
-        let now = utc_now_micros();
         let new_raw_token = crypto::generate_session_token();
         let new_token_hash = crypto::hash_session_token(&new_raw_token);
         let rotated_session = Session {
@@ -616,17 +656,27 @@ pub(super) async fn change_password(
             .store
             .change_password_and_rotate_sessions(
                 auth.user.id,
+                &auth.token_hash,
+                &expected_password_hash,
                 new_password_hash,
                 Some(&rotated_session),
+                now,
+                idle_cutoff,
             )
             .await
         {
-            Ok(count) => count,
-            Err(crate::storage::StorageError::NotFound(_)) => {
-                return Err(AppError::Unauthorized("session user not found".into()));
+            Ok(Some(count)) => count,
+            Ok(None) => {
+                attempt_guard.cancel();
+                return Err(AppError::Unauthorized("invalid or expired token".into()));
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                attempt_guard.cancel();
+                return Err(err.into());
+            }
         };
+
+        attempt_guard.mark_succeeded();
 
         state
             .hub
@@ -651,15 +701,29 @@ pub(super) async fn change_password(
     } else {
         let revoked_count = match state
             .store
-            .change_password_and_rotate_sessions(auth.user.id, new_password_hash, None)
+            .change_password_and_rotate_sessions(
+                auth.user.id,
+                &auth.token_hash,
+                &expected_password_hash,
+                new_password_hash,
+                None,
+                now,
+                idle_cutoff,
+            )
             .await
         {
-            Ok(count) => count,
-            Err(crate::storage::StorageError::NotFound(_)) => {
-                return Err(AppError::Unauthorized("session user not found".into()));
+            Ok(Some(count)) => count,
+            Ok(None) => {
+                attempt_guard.cancel();
+                return Err(AppError::Unauthorized("invalid or expired token".into()));
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                attempt_guard.cancel();
+                return Err(err.into());
+            }
         };
+
+        attempt_guard.mark_succeeded();
 
         state.hub.disconnect_user(auth.user.id);
         state.prune_ws_tickets_for_user(auth.user.id, None);

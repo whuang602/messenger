@@ -9,6 +9,7 @@ import type {
   Message,
   MessagesListResponse,
   ReadCursor,
+  RevokeSessionResponse,
   SessionInfo,
   SessionsListResponse,
   User,
@@ -172,7 +173,7 @@ export class MessengerApi {
         method: options.method ?? 'GET',
         headers,
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-        credentials: 'include',
+        credentials: this.usesCookieAuth() ? 'include' : 'omit',
         signal: options.signal,
       })
     } catch (err) {
@@ -276,12 +277,19 @@ export class MessengerApi {
     return res.sessions
   }
 
-  async revokeSession(sessionId: string, opts?: SessionRequestOptions): Promise<void> {
-    await this.request<void>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
-      method: 'DELETE',
-      token: opts?.token,
-      signal: opts?.signal,
-    })
+  async revokeSession(
+    sessionId: string,
+    opts?: SessionRequestOptions,
+  ): Promise<RevokeSessionResponse> {
+    const res = await this.request<RevokeSessionResponse | undefined>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'DELETE',
+        token: opts?.token,
+        signal: opts?.signal,
+      },
+    )
+    return { revoked_current: Boolean(res?.revoked_current) }
   }
 
   async logoutAll(
@@ -509,7 +517,7 @@ export class MessengerApi {
           method: 'POST',
           headers,
           body: file,
-          credentials: 'include',
+          credentials: this.usesCookieAuth() ? 'include' : 'omit',
           signal,
         },
       )
@@ -558,7 +566,7 @@ export class MessengerApi {
       resp = await fetch(`${this.baseUrl}/api/v1/attachments/${encodeURIComponent(attachmentId)}`, {
         method: 'GET',
         headers,
-        credentials: 'include',
+        credentials: this.usesCookieAuth() ? 'include' : 'omit',
         signal,
       })
     } catch (err) {

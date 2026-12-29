@@ -441,6 +441,11 @@ pub fn parse_and_normalize_origin(raw: &str) -> Result<String, String> {
         (host_lower, port)
     };
 
+    let port_opt = match (scheme_lower.as_str(), port_opt) {
+        ("http", Some(80)) | ("https", Some(443)) => None,
+        (_, other) => other,
+    };
+
     let normalized = match port_opt {
         Some(port) => format!("{scheme_lower}://{host_lower}:{port}"),
         None => format!("{scheme_lower}://{host_lower}"),
@@ -804,6 +809,40 @@ mod tests {
             ])
         );
         assert_eq!(parse_allowed_origins("  ,  ").unwrap(), None);
+
+        // Default ports (:80 for http, :443 for https) are stripped; non-default ports are preserved.
+        assert_eq!(
+            parse_and_normalize_origin("https://chat.domain.com:443").unwrap(),
+            "https://chat.domain.com"
+        );
+        assert_eq!(
+            parse_and_normalize_origin("http://app.example:80").unwrap(),
+            "http://app.example"
+        );
+        assert_eq!(
+            parse_and_normalize_origin("https://[2001:DB8::1]:443").unwrap(),
+            "https://[2001:db8::1]"
+        );
+        assert_eq!(
+            parse_and_normalize_origin("http://[::1]:80").unwrap(),
+            "http://[::1]"
+        );
+        assert_eq!(
+            parse_and_normalize_origin("https://chat.domain.com:80").unwrap(),
+            "https://chat.domain.com:80"
+        );
+        assert_eq!(
+            parse_and_normalize_origin("http://app.example:443").unwrap(),
+            "http://app.example:443"
+        );
+        assert_eq!(
+            parse_allowed_origins("https://chat.domain.com:443, https://chat.domain.com, http://app.example:80")
+                .unwrap(),
+            Some(vec![
+                "https://chat.domain.com".to_string(),
+                "http://app.example".to_string(),
+            ])
+        );
 
         for invalid in [
             "*",

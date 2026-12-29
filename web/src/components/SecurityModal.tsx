@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ApiClientError, isAbortError } from '../api'
 import type { MessengerApi } from '../api'
-import { runPasswordChangeFlow } from '../hooks/helpers'
+import { classifyPasswordChangeError, runPasswordChangeFlow } from '../hooks/helpers'
 import type { ChangePasswordResult } from '../hooks/helpers'
 import type { SessionInfo, User } from '../types'
 import {
@@ -179,9 +179,9 @@ export function SecurityModal({
     setSessionsError(null)
     setSessionsStatus(null)
     try {
-      await api.revokeSession(session.id, { token: sessionTokenRef.current })
+      const res = await api.revokeSession(session.id, { token: sessionTokenRef.current })
       if (!mountedRef.current) return
-      if (session.is_current) {
+      if (session.is_current || res.revoked_current) {
         onSessionRevoked('current_session_revoked')
         return
       }
@@ -304,15 +304,16 @@ export function SecurityModal({
       })
     } catch (err) {
       if (!mountedRef.current || isAbortError(err)) return
-      if (err instanceof ApiClientError && err.status === 401) {
-        if (/current password/i.test(err.message)) {
-          setCurrentPasswordError('Current password is incorrect.')
-          document.getElementById('security-current-password')?.focus()
-          return
-        }
+      const outcome = classifyPasswordChangeError(err)
+      if (outcome.kind === 'current_password') {
+        setCurrentPasswordError(outcome.message)
+        document.getElementById('security-current-password')?.focus()
         return
       }
-      setPasswordError(formatUserError(err, 'Could not update password.'))
+      if (outcome.kind === 'unauthorized') {
+        return
+      }
+      setPasswordError(outcome.message)
     } finally {
       if (mountedRef.current) {
         setChangingPassword(false)

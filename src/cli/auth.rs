@@ -778,4 +778,167 @@ mod tests {
         assert!(!three_lines.message.contains("s2"));
         assert!(!three_lines.message.contains("s3"));
     }
+
+    #[tokio::test]
+    async fn self_revocation_deletes_local_profile_from_json_without_set_cookie() {
+        use axum::Json;
+        use axum::extract::Path as AxumPath;
+        use axum::http::header::SET_COOKIE;
+        use axum::response::IntoResponse;
+        use axum::routing::delete;
+        use tokio::net::TcpListener;
+
+        let self_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+
+        let app = axum::Router::new().route(
+            "/api/v1/sessions/{id}",
+            delete(move |AxumPath(id): AxumPath<Uuid>| async move {
+                if id == self_id {
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({ "revoked_current": true })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        [(SET_COOKIE, "messenger_session=; Path=/; Max-Age=0")],
+                        Json(json!({ "revoked_current": false })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = SavedSession {
+            server_url: format!("http://{addr}"),
+            token: "test-session-token".into(),
+            user: crate::models::User {
+                id: Uuid::new_v4(),
+                username: "alice".into(),
+                created_at: crate::models::utc_now_micros(),
+            },
+        };
+        save_session(dir.path(), "alice", &saved).unwrap();
+
+        let ctx = CliContext {
+            config_dir: dir.path().to_path_buf(),
+            profile: "alice".into(),
+            explicit_server: None,
+            ca_cert: None,
+            json_output: true,
+        };
+
+        // Revoking another session preserves the local profile even if Set-Cookie is present.
+        let code = run_sessions(
+            &ctx,
+            SessionsCommand::Revoke {
+                session_id: other_id.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(load_session(dir.path(), "alice").unwrap().is_some());
+
+        // Revoking the current session deletes the local profile based on JSON revoked_current: true
+        // with no Set-Cookie header.
+        let code = run_sessions(
+            &ctx,
+            SessionsCommand::Revoke {
+                session_id: self_id.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(load_session(dir.path(), "alice").unwrap().is_none());
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn change_password_403_preserves_local_profile() {
+        use axum::Json;
+        use axum::routing::post;
+        use tokio::net::TcpListener;
+
+        let app = axum::Router::new().route(
+            "/api/v1/auth/change-password",
+            post(|| async {
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": {
+                            "code": "invalid_current_password",
+                            "message": "current password is incorrect"
+                        }
+                    })),
+                )
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = SavedSession {
+            server_url: format!("http://{addr}"),
+            token: "test-session-token".into(),
+            user: crate::models::User {
+                id: Uuid::new_v4(),
+                username: "alice".into(),
+                created_at: crate::models::utc_now_micros(),
+            },
+        };
+        save_session(dir.path(), "alice", &saved).unwrap();
+
+        let cur_file = dir.path().join("cur.pw");
+        let new_file = dir.path().join("new.pw");
+        std::fs::write(&cur_file, "wrong-current-pass\n").unwrap();
+        std::fs::write(&new_file, "new-strong-password-123\n").unwrap();
+
+        let ctx = CliContext {
+            config_dir: dir.path().to_path_buf(),
+            profile: "alice".into(),
+            explicit_server: None,
+            ca_cert: None,
+            json_output: false,
+        };
+
+        for logout_all in [false, true] {
+            let err = run_change_password(
+                &ctx,
+                ChangePasswordSource::Separate {
+                    current_file: Some(cur_file.clone()),
+                    new_file: Some(new_file.clone()),
+                },
+                logout_all,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.message.contains("403") && err.message.contains("invalid_current_password"),
+                "unexpected error for logout_all={logout_all}: {}",
+                err.message
+            );
+            let still_saved = load_session(dir.path(), "alice")
+                .unwrap()
+                .expect("local profile must remain intact on 403 invalid_current_password");
+            assert_eq!(still_saved.token, "test-session-token");
+        }
+
+        task.abort();
+    }
 }

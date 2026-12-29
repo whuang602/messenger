@@ -67,6 +67,7 @@ pub struct AppState {
     pub max_attachments_per_minute: usize,
     pub max_total_attachment_bytes: u64,
     pub session_idle_ttl_days: u64,
+    session_idle_ttl_override: Option<time::Duration>,
     pub session_touch_interval: time::Duration,
     pub allowed_origins: Option<Vec<String>>,
     argon2_register_permits: Arc<Semaphore>,
@@ -134,6 +135,7 @@ impl AppState {
             max_attachments_per_minute: DEFAULT_MAX_ATTACHMENTS_PER_MINUTE,
             max_total_attachment_bytes: DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES,
             session_idle_ttl_days,
+            session_idle_ttl_override: None,
             session_touch_interval: DEFAULT_SESSION_TOUCH_INTERVAL,
             allowed_origins: None,
             argon2_register_permits: Arc::new(Semaphore::new(ARGON2_REGISTER_CONCURRENCY)),
@@ -207,6 +209,17 @@ impl AppState {
 
     pub fn with_session_idle_ttl_days(mut self, days: u64) -> Self {
         self.session_idle_ttl_days = days.min(crate::config::MAX_SESSION_IDLE_TTL_DAYS);
+        self.session_idle_ttl_override = None;
+        self
+    }
+
+    pub fn with_session_idle_ttl(mut self, ttl: time::Duration) -> Self {
+        let max_ttl = time::Duration::days(crate::config::MAX_SESSION_IDLE_TTL_DAYS as i64);
+        self.session_idle_ttl_override = if ttl.is_positive() {
+            Some(ttl.min(max_ttl))
+        } else {
+            Some(time::Duration::ZERO)
+        };
         self
     }
 
@@ -236,15 +249,35 @@ impl AppState {
         }
     }
 
-    /// Returns the effective expiration deadline (`min(expires_at, last_seen_at + idle_ttl)`).
-    pub fn session_effective_expires_at(&self, session: &Session) -> Option<OffsetDateTime> {
-        let abs = session.expires_at?;
+    fn effective_session_idle_ttl(&self) -> Option<time::Duration> {
+        if let Some(ttl) = self.session_idle_ttl_override {
+            return ttl.is_positive().then_some(ttl);
+        }
         let idle_days = self
             .session_idle_ttl_days
             .min(crate::config::MAX_SESSION_IDLE_TTL_DAYS);
         if idle_days > 0 {
-            let delta = time::Duration::days(idle_days as i64);
-            let effective = match session.last_seen_at.checked_add(delta) {
+            Some(time::Duration::days(idle_days as i64))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the idle cutoff timestamp (`now - idle_ttl`), or `None` if idle expiry is disabled.
+    pub fn session_idle_cutoff(&self, now: OffsetDateTime) -> Option<OffsetDateTime> {
+        let delta = self.effective_session_idle_ttl()?;
+        now.checked_sub(delta)
+    }
+
+    /// Returns the effective expiration deadline (`min(expires_at, last_seen_at + idle_ttl)`).
+    pub fn session_effective_expires_at(
+        &self,
+        absolute_expires_at: Option<OffsetDateTime>,
+        last_seen_at: OffsetDateTime,
+    ) -> Option<OffsetDateTime> {
+        let abs = absolute_expires_at?;
+        if let Some(delta) = self.effective_session_idle_ttl() {
+            let effective = match last_seen_at.checked_add(delta) {
                 Some(idle) => abs.min(idle),
                 None => abs,
             };
@@ -257,41 +290,49 @@ impl AppState {
     /// Returns `true` if `session` has passed either its absolute `expires_at`
     /// ceiling or its sliding idle TTL (`SESSION_IDLE_TTL_DAYS`).
     pub fn session_is_expired(&self, session: &Session, now: OffsetDateTime) -> bool {
-        match self.session_effective_expires_at(session) {
+        match self.session_effective_expires_at(session.expires_at, session.last_seen_at) {
             Some(effective) => effective <= now,
             None => true,
         }
     }
 
     /// Persists a throttled `last_seen_at` bump through `MirroredStore` when at least
-    /// `session_touch_interval` has elapsed since the previous persisted timestamp.
-    async fn maybe_touch_session(&self, session: &Session, now: OffsetDateTime) -> OffsetDateTime {
-        if now - session.last_seen_at >= self.session_touch_interval {
-            if let Err(err) = self
-                .store
-                .touch_session(session.user_id, &session.token, now)
-                .await
-            {
-                tracing::warn!(
-                    user_id = %session.user_id,
-                    session_id = %session.id,
-                    error = %err,
-                    "failed to persist session last_seen_at touch"
-                );
-                return session.last_seen_at;
+    /// `session_touch_interval` has elapsed since `last_seen_at`.
+    ///
+    /// Returns `Some(now)` when the session row was advanced, or `None` if throttled,
+    /// missing/already newer, or if persisting the update failed.
+    pub(super) async fn maybe_touch_session(
+        &self,
+        user_id: Uuid,
+        token_hash: &str,
+        last_seen_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Option<OffsetDateTime> {
+        if now - last_seen_at >= self.session_touch_interval {
+            match self.store.touch_session(user_id, token_hash, now).await {
+                Ok(true) => return Some(now),
+                Ok(false) => return None,
+                Err(err) => {
+                    tracing::warn!(
+                        user_id = %user_id,
+                        error = %err,
+                        "failed to persist session last_seen_at touch"
+                    );
+                    return None;
+                }
             }
-            return now;
         }
-        session.last_seen_at
+        None
     }
 
     /// Validates a raw session token against its SHA-256 hash stored in `sessions`,
     /// failing closed when absolute or idle expiration has elapsed, throttling
-    /// `last_seen_at` updates, and returning `(User, session_id, token_hash, expires_at)`.
+    /// `last_seen_at` updates, and returning
+    /// `(User, session_id, token_hash, absolute_expires_at, last_seen_at)`.
     pub async fn authenticate_session(
         &self,
         raw_token: &str,
-    ) -> Result<(User, Uuid, String, OffsetDateTime), AppError> {
+    ) -> Result<(User, Uuid, String, Option<OffsetDateTime>, OffsetDateTime), AppError> {
         let token_hash = crypto::hash_session_token(raw_token);
         let mut session = self
             .store
@@ -316,18 +357,26 @@ impl AppState {
             .await?
             .ok_or_else(|| AppError::Unauthorized("session user not found".into()))?;
 
-        session.last_seen_at = self.maybe_touch_session(&session, now).await;
-        let effective_expires = self
-            .session_effective_expires_at(&session)
-            .expect("non-expired session always has expires_at");
+        if let Some(new_last_seen) = self
+            .maybe_touch_session(session.user_id, &session.token, session.last_seen_at, now)
+            .await
+        {
+            session.last_seen_at = new_last_seen;
+        }
 
-        Ok((user, session.id, token_hash, effective_expires))
+        Ok((
+            user,
+            session.id,
+            token_hash,
+            session.expires_at,
+            session.last_seen_at,
+        ))
     }
 
     pub async fn authenticate_token(&self, token: &str) -> Result<User, AppError> {
         self.authenticate_session(token)
             .await
-            .map(|(user, _, _, _)| user)
+            .map(|(user, _, _, _, _)| user)
     }
 
     /// Removes any unconsumed single-use WebSocket tickets bound to `token_hash`.
@@ -411,11 +460,12 @@ impl AppState {
     }
 
     /// Atomically consumes a single-use WebSocket ticket and re-checks that its backing
-    /// session has not been revoked or expired (including idle expiration).
+    /// session has not been revoked or expired (including idle expiration), returning
+    /// `(User, token_hash, absolute_expires_at, last_seen_at)`.
     pub async fn consume_ws_ticket(
         &self,
         raw_ticket: &str,
-    ) -> Result<(User, String, OffsetDateTime), AppError> {
+    ) -> Result<(User, String, Option<OffsetDateTime>, OffsetDateTime), AppError> {
         if raw_ticket.is_empty()
             || raw_ticket.len() > MAX_AUTH_TOKEN_BYTES
             || raw_ticket
@@ -465,12 +515,19 @@ impl AppState {
             return Err(AppError::Unauthorized("invalid or expired token".into()));
         }
 
-        session.last_seen_at = self.maybe_touch_session(&session, now).await;
-        let effective_expires = self
-            .session_effective_expires_at(&session)
-            .expect("non-expired session always has expires_at");
+        if let Some(new_last_seen) = self
+            .maybe_touch_session(session.user_id, &session.token, session.last_seen_at, now)
+            .await
+        {
+            session.last_seen_at = new_last_seen;
+        }
 
-        Ok((entry.user, entry.token_hash, effective_expires))
+        Ok((
+            entry.user,
+            entry.token_hash,
+            session.expires_at,
+            session.last_seen_at,
+        ))
     }
 
     async fn acquire_argon2_permit(
@@ -737,7 +794,7 @@ impl FromRequestParts<AppState> for AuthContext {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         if let Some(token) = extract_bearer_token(&parts.headers)? {
-            let (user, session_id, token_hash, _expires_at) =
+            let (user, session_id, token_hash, _expires_at, _last_seen_at) =
                 state.authenticate_session(&token).await?;
             return Ok(AuthContext {
                 user,
@@ -754,7 +811,7 @@ impl FromRequestParts<AppState> for AuthContext {
                 state.secure_cookies,
                 state.allowed_origins.as_deref(),
             )?;
-            let (user, session_id, token_hash, _expires_at) =
+            let (user, session_id, token_hash, _expires_at, _last_seen_at) =
                 state.authenticate_session(&token).await?;
             return Ok(AuthContext {
                 user,

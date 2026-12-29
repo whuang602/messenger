@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import { MessengerApi, isAbortError, normalizeBaseUrl } from '../api.ts'
+import { ApiClientError, MessengerApi, isAbortError, normalizeBaseUrl } from '../api.ts'
 import type { AuthResponse, ChangePasswordResponse, User } from '../types.ts'
 import { ADMIN_TOKEN_STORAGE_KEY } from '../utils.ts'
 import type { MessengerSocket } from '../ws.ts'
@@ -113,8 +113,9 @@ export async function executePasswordChange({
       token: null,
     }
   } catch (err) {
-    const isSessionUnauthorized =
-      isUnauthorized(err) && !(err instanceof Error && /current password/i.test(err.message))
+    const isInvalidCurrentPassword =
+      err instanceof ApiClientError && err.code === 'invalid_current_password'
+    const isSessionUnauthorized = isUnauthorized(err) && !isInvalidCurrentPassword
     const willLogout = isSessionUnauthorized && epoch === getEpoch()
     if (isSessionUnauthorized) {
       onHandleAuthError(err, epoch)
@@ -125,6 +126,55 @@ export async function executePasswordChange({
     throw err
   } finally {
     setSuppressDisconnectProbe(false)
+  }
+}
+
+export interface HydrateCookieSessionParams {
+  serverUrl: string
+  signal: AbortSignal
+  createApi?: (serverUrl: string) => MessengerApi
+  isStale: () => boolean
+  hasSession: () => boolean
+  onAdoptUser: (user: User, serverUrl: string) => void
+  onFinishHydrating: () => void
+}
+
+/**
+ * Probes `GET /api/v1/users/me` using the HttpOnly cookie on same-origin server URLs.
+ * Always purges any legacy `messenger.session` entry from Web Storage, and skips the
+ * cookie probe when targeting a cross-origin server (`!probeApi.usesCookieAuth()`).
+ */
+export async function hydrateCookieSession({
+  serverUrl,
+  signal,
+  createApi = (url) => new MessengerApi(url),
+  isStale,
+  hasSession,
+  onAdoptUser,
+  onFinishHydrating,
+}: HydrateCookieSessionParams): Promise<boolean> {
+  purgeLegacyStoredSession()
+  const probeApi = createApi(serverUrl)
+  if (!probeApi.usesCookieAuth()) {
+    if (!signal.aborted && !isStale()) {
+      onFinishHydrating()
+    }
+    return false
+  }
+
+  try {
+    const user = await probeApi.getMe(null, signal)
+    if (signal.aborted || isStale()) return false
+    if (!hasSession()) {
+      onAdoptUser(user, serverUrl)
+      return true
+    }
+    onFinishHydrating()
+    return false
+  } catch {
+    if (signal.aborted || isStale()) return false
+    onFinishHydrating()
+    return false
   }
 }
 
@@ -266,7 +316,9 @@ export function useSession({
   })
   const [serverUrl, setServerUrl] = useState<string>(initialServerUrl)
   const [session, setSession] = useState<ActiveSession | null>(null)
-  const [hydrating, setHydrating] = useState<boolean>(true)
+  const [hydrating, setHydrating] = useState<boolean>(() =>
+    new MessengerApi(initialServerUrl).usesCookieAuth(),
+  )
   const [wsReconnectNonce, setWsReconnectNonce] = useState<number>(0)
   const [rotationAbortedNonce, setRotationAbortedNonce] = useState<number>(0)
   const [notice, setNotice] = useState<string | null>(null)
@@ -513,33 +565,31 @@ export function useSession({
     [broadcastAuthEvent, clearSession, handleAuthError],
   )
 
-  // Startup (and serverUrl-change) session hydration via cookie-authenticated GET /api/v1/users/me.
+  // Startup (and serverUrl-change) session hydration via cookie-authenticated GET /api/v1/users/me
+  // (skipped for cross-origin server URLs where cookies are not sent).
   useEffect(() => {
     const controller = new AbortController()
     hydrationAbortRef.current?.abort()
     hydrationAbortRef.current = controller
     const targetUrl = serverUrl
-    const probeApi = new MessengerApi(targetUrl)
 
-    void probeApi
-      .getMe(null, controller.signal)
-      .then((user) => {
-        if (controller.signal.aborted || targetUrl !== serverUrlRef.current) return
-        if (!sessionRef.current) {
-          adoptSession({
-            token: null,
-            user,
-            serverUrl: targetUrl,
-            revision: ++revisionCounterRef.current,
-          })
-        } else {
-          setHydrating(false)
-        }
-      })
-      .catch(() => {
-        if (controller.signal.aborted || targetUrl !== serverUrlRef.current) return
+    void hydrateCookieSession({
+      serverUrl: targetUrl,
+      signal: controller.signal,
+      isStale: () => targetUrl !== serverUrlRef.current,
+      hasSession: () => sessionRef.current !== null,
+      onAdoptUser: (user, adoptedUrl) => {
+        adoptSession({
+          token: null,
+          user,
+          serverUrl: adoptedUrl,
+          revision: ++revisionCounterRef.current,
+        })
+      },
+      onFinishHydrating: () => {
         setHydrating(false)
-      })
+      },
+    })
 
     return () => {
       controller.abort()

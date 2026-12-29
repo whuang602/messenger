@@ -485,7 +485,7 @@ describe('MessengerApi', () => {
     assert.equal(calls[4].url, '/api/v1/auth/logout')
   })
 
-  it('detects same-origin vs cross-origin server URLs for X-Auth-Mode: cookie', async () => {
+  it('detects same-origin vs cross-origin server URLs for X-Auth-Mode and fetch credentials', async () => {
     g.window = { location: { origin: 'https://chat.example.com', protocol: 'https:', host: 'chat.example.com' } }
     const sameOriginApi = new MessengerApi('https://chat.example.com/')
     const crossOriginApi = new MessengerApi('https://other.example.com/')
@@ -498,15 +498,18 @@ describe('MessengerApi', () => {
     await sameOriginApi.login('alice', 'correct-horse-battery')
     await crossOriginApi.login('alice', 'correct-horse-battery')
 
+    assert.equal(calls[0].init.credentials, 'include')
     assert.equal((calls[0].init.headers as Record<string, string>)['X-Auth-Mode'], 'cookie')
+    assert.equal(calls[1].init.credentials, 'omit')
     assert.equal((calls[1].init.headers as Record<string, string>)['X-Auth-Mode'], undefined)
   })
 
-  it('sends credentials: include without Authorization header on cookie-mode image upload and download', async () => {
+  it('sends credentials: include on same-origin and credentials: omit on cross-origin image upload and download', async () => {
+    g.window = { location: { origin: 'https://chat.example.com', protocol: 'https:', host: 'chat.example.com' } }
     const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'pic.png', {
       type: 'image/png',
     })
-    const uploadCalls = mockFetch(201, {
+    const meta = {
       id: 'att-1',
       conversation_id: 'c1',
       uploader_id: 'u1',
@@ -515,11 +518,17 @@ describe('MessengerApi', () => {
       byte_size: 4,
       sha256: 'abc',
       created_at: '2026-01-01T00:00:00Z',
-    })
-    const api = new MessengerApi('')
-    await api.uploadImage(null, 'c1', file)
+    }
+    const uploadCalls = mockFetch(201, meta)
+    const sameOriginApi = new MessengerApi('')
+    const crossOriginApi = new MessengerApi('https://other.example.com')
+
+    await sameOriginApi.uploadImage(null, 'c1', file)
+    await crossOriginApi.uploadImage('tok-cross', 'c1', file)
     assert.equal(uploadCalls[0].init.credentials, 'include')
     assert.equal((uploadCalls[0].init.headers as Record<string, string>).Authorization, undefined)
+    assert.equal(uploadCalls[1].init.credentials, 'omit')
+    assert.equal((uploadCalls[1].init.headers as Record<string, string>).Authorization, 'Bearer tok-cross')
 
     const downloadCalls: Call[] = []
     globalThis.fetch = (async (url: string, init: RequestInit) => {
@@ -529,12 +538,15 @@ describe('MessengerApi', () => {
         headers: { 'Content-Type': 'image/png', 'X-Content-SHA256': 'hash123' },
       })
     }) as typeof fetch
-    await api.downloadAttachment(null, 'att-1')
+    await sameOriginApi.downloadAttachment(null, 'att-1')
+    await crossOriginApi.downloadAttachment('tok-cross', 'att-1')
     assert.equal(downloadCalls[0].init.credentials, 'include')
     assert.equal((downloadCalls[0].init.headers as Record<string, string>).Authorization, undefined)
+    assert.equal(downloadCalls[1].init.credentials, 'omit')
+    assert.equal((downloadCalls[1].init.headers as Record<string, string>).Authorization, 'Bearer tok-cross')
   })
 
-  it('lists and revokes sessions and logs out other or all devices', async () => {
+  it('lists and revokes sessions (200 JSON) and logs out other or all devices', async () => {
     const sessions = [
       {
         id: 'sess-1',
@@ -563,11 +575,18 @@ describe('MessengerApi', () => {
     assert.equal(listCalls[0].init.credentials, 'include')
     assert.equal((listCalls[0].init.headers as Record<string, string>).Authorization, undefined)
 
-    const revokeCalls = mockFetch(204, undefined)
-    await api.revokeSession('sess/2')
-    assert.equal(revokeCalls[0].url, '/api/v1/sessions/sess%2F2')
-    assert.equal(revokeCalls[0].init.method, 'DELETE')
-    assert.equal(revokeCalls[0].init.credentials, 'include')
+    const revokeOtherCalls = mockFetch(200, { revoked_current: false })
+    const revokeOther = await api.revokeSession('sess/2')
+    assert.deepEqual(revokeOther, { revoked_current: false })
+    assert.equal(revokeOtherCalls[0].url, '/api/v1/sessions/sess%2F2')
+    assert.equal(revokeOtherCalls[0].init.method, 'DELETE')
+    assert.equal(revokeOtherCalls[0].init.credentials, 'include')
+
+    const revokeCurrentCalls = mockFetch(200, { revoked_current: true })
+    const revokeCurrent = await api.revokeSession('sess-1')
+    assert.deepEqual(revokeCurrent, { revoked_current: true })
+    assert.equal(revokeCurrentCalls[0].url, '/api/v1/sessions/sess-1')
+    assert.equal(revokeCurrentCalls[0].init.method, 'DELETE')
 
     const logoutAllCalls = mockFetch(200, { revoked_sessions: 2 })
     const keepRes = await api.logoutAll(true)
@@ -580,7 +599,7 @@ describe('MessengerApi', () => {
     assert.equal(logoutAllCalls[1].init.body, JSON.stringify({ keep_current: false }))
   })
 
-  it('changes password with X-Auth-Mode: cookie on same-origin and omits it cross-origin', async () => {
+  it('changes password with X-Auth-Mode: cookie and credentials: include on same-origin and omit cross-origin', async () => {
     const cookieRes = { revoked_sessions: 2, session_rotated: true }
     const sameOriginCalls = mockFetch(200, cookieRes)
     const sameOriginApi = new MessengerApi('')
@@ -616,6 +635,7 @@ describe('MessengerApi', () => {
       token: 'old-bearer',
     })
     assert.equal(crossRes.token, 'rotated-bearer-token')
+    assert.equal(crossOriginCalls[0].init.credentials, 'omit')
     assert.equal(
       (crossOriginCalls[0].init.headers as Record<string, string>)['X-Auth-Mode'],
       undefined,
@@ -623,6 +643,19 @@ describe('MessengerApi', () => {
     assert.equal(
       (crossOriginCalls[0].init.headers as Record<string, string>).Authorization,
       'Bearer old-bearer',
+    )
+
+    mockFetch(403, {
+      error: { code: 'invalid_current_password', message: 'Current password is incorrect' },
+    })
+    await assert.rejects(
+      sameOriginApi.changePassword('wrong-password', 'new-strong-password', true),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiClientError)
+        assert.equal(err.status, 403)
+        assert.equal(err.code, 'invalid_current_password')
+        return true
+      },
     )
   })
 

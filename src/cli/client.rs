@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, HeaderValue, SET_COOKIE};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,8 +19,7 @@ use crate::models::{
 };
 use crate::routes::{
     AdminRevokeSessionsResponse, AuthResponse, ChangePasswordResponse, ConversationsListResponse,
-    LogoutAllResponse, MessagesListResponse, SESSION_COOKIE_NAME, SessionsListResponse,
-    UsersListResponse,
+    LogoutAllResponse, MessagesListResponse, SessionsListResponse, UsersListResponse,
 };
 use crate::storage::{AuditReport, ValidationStats};
 
@@ -53,6 +52,11 @@ struct ErrorEnvelope {
 struct ApiErrorBody {
     code: String,
     message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeSessionResponse {
+    revoked_current: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -380,7 +384,7 @@ impl ApiClient {
     }
 
     /// Revokes a single session owned by the caller.
-    /// Returns `Ok(true)` if the server cleared the caller's current session cookie
+    /// Returns `Ok(true)` if the server reports `revoked_current: true`
     /// (indicating the revoked session was the caller's active session).
     pub async fn revoke_session(&self, token: &str, session_id: Uuid) -> Result<bool, ClientError> {
         let resp = self
@@ -390,18 +394,8 @@ impl ApiClient {
             .send()
             .await
             .map_err(|err| ClientError::Network(err.to_string()))?;
-        let status = resp.status();
-        if status.is_success() {
-            let cookie_prefix = format!("{SESSION_COOKIE_NAME}=");
-            let revoked_current = resp.headers().get_all(SET_COOKIE).iter().any(|val| {
-                val.to_str()
-                    .ok()
-                    .is_some_and(|s| s.starts_with(&cookie_prefix) && s.contains("Max-Age=0"))
-            });
-            return Ok(revoked_current);
-        }
-        let text = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
-        Err(parse_error_body(status, &text))
+        let body: RevokeSessionResponse = decode_json(resp).await?;
+        Ok(body.revoked_current)
     }
 
     pub async fn get_me(&self, token: &str) -> Result<User, ClientError> {
@@ -1012,5 +1006,101 @@ mod tests {
                 "expected target {bad:?} to be rejected"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn revoke_session_reads_revoked_current_from_json_without_set_cookie() {
+        use axum::Json;
+        use axum::extract::Path as AxumPath;
+        use axum::http::header::SET_COOKIE;
+        use axum::response::IntoResponse;
+        use axum::routing::delete;
+        use tokio::net::TcpListener;
+
+        let self_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+
+        let app = axum::Router::new().route(
+            "/api/v1/sessions/{id}",
+            delete(move |AxumPath(id): AxumPath<Uuid>| async move {
+                if id == self_id {
+                    // Return 200 OK JSON with NO Set-Cookie header.
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({ "revoked_current": true })),
+                    )
+                        .into_response()
+                } else {
+                    // Return revoked_current: false even when a Set-Cookie clear header is present
+                    // to confirm the client relies solely on the JSON response body.
+                    (
+                        axum::http::StatusCode::OK,
+                        [(SET_COOKIE, "messenger_session=; Path=/; Max-Age=0")],
+                        Json(json!({ "revoked_current": false })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api = ApiClient::new(&format!("http://{addr}")).unwrap();
+        assert!(api.revoke_session("tok", self_id).await.unwrap());
+        assert!(!api.revoke_session("tok", other_id).await.unwrap());
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn change_password_surfaces_403_invalid_current_password() {
+        use axum::Json;
+        use axum::routing::post;
+        use tokio::net::TcpListener;
+
+        let app = axum::Router::new().route(
+            "/api/v1/auth/change-password",
+            post(|| async {
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": {
+                            "code": "invalid_current_password",
+                            "message": "current password is incorrect"
+                        }
+                    })),
+                )
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api = ApiClient::new(&format!("http://{addr}")).unwrap();
+        let err = api
+            .change_password("tok", "wrong-pass", "new-strong-password-123", true)
+            .await
+            .unwrap_err();
+        match err {
+            ClientError::Api {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 403);
+                assert_eq!(code, "invalid_current_password");
+                assert_eq!(message, "current password is incorrect");
+            }
+            other => panic!("expected ClientError::Api, got {other:?}"),
+        }
+
+        task.abort();
     }
 }

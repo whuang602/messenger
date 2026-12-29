@@ -22,6 +22,10 @@ export interface SessionsListResponse {
   sessions: SessionInfo[]
 }
 
+export interface RevokeSessionResponse {
+  revoked_current: boolean
+}
+
 export interface LogoutAllResponse {
   revoked_sessions: number
 }

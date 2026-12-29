@@ -32,8 +32,8 @@ use crate::models::MAX_IMAGE_BYTES;
 
 pub use admin::{AdminAuth, AdminRevokeSessionsResponse};
 pub use auth::{
-    AuthResponse, ChangePasswordResponse, LogoutAllResponse, SESSION_TTL_DAYS,
-    SessionsListResponse, UsersListResponse, WsTicketResponse,
+    AuthResponse, ChangePasswordResponse, LogoutAllResponse, RevokeSessionResponse,
+    SESSION_TTL_DAYS, SessionsListResponse, UsersListResponse, WsTicketResponse,
 };
 pub use conversations::ConversationsListResponse;
 pub use messages::{MessagesListResponse, SendMessageInput};

@@ -193,18 +193,25 @@ impl PostgresStore {
         }))
     }
 
-    /// Atomically updates `users.password_hash`, revokes all existing sessions for
-    /// `user_id`, and optionally inserts a rotated replacement session inside a
-    /// single PostgreSQL transaction.
+    /// Atomically verifies that `caller_token_hash` is still an active, unexpired session
+    /// for `user_id` and that `users.password_hash` still equals `expected_password_hash`,
+    /// then updates `users.password_hash`, revokes all existing sessions for `user_id`, and
+    /// optionally inserts a rotated replacement session inside a single PostgreSQL transaction.
     ///
-    /// Returns `Ok(None)` if `user_id` does not exist; otherwise returns
-    /// `Ok(Some((updated_credentials, deleted_tokens)))`.
+    /// Returns `Ok(None)` (rolling back the transaction) if the caller's session was revoked
+    /// or expired, or if `users.password_hash` no longer matches `expected_password_hash`.
+    /// Otherwise returns `Ok(Some(deleted_tokens))`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn change_password_and_rotate_sessions(
         &self,
         user_id: Uuid,
-        password_hash: &str,
+        caller_token_hash: &str,
+        expected_password_hash: &str,
+        new_password_hash: &str,
         new_session: Option<&Session>,
-    ) -> StorageResult<Option<(UserCredentials, Vec<String>)>> {
+        now: OffsetDateTime,
+        idle_cutoff: Option<OffsetDateTime>,
+    ) -> StorageResult<Option<Vec<String>>> {
         if let Some(session) = new_session
             && session.user_id != user_id
         {
@@ -215,29 +222,42 @@ impl PostgresStore {
 
         let mut tx = self.pool.begin().await?;
 
-        let user_row = sqlx::query(
+        let update_res = sqlx::query(
             "UPDATE users
              SET password_hash = $2
-             WHERE id = $1
-             RETURNING id, username, password_hash, created_at",
+             WHERE id = $1 AND password_hash = $3",
         )
         .bind(user_id)
-        .bind(password_hash)
+        .bind(new_password_hash)
+        .bind(expected_password_hash)
+        .execute(&mut *tx)
+        .await?;
+
+        if update_res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let caller_session_ok = sqlx::query(
+            "SELECT 1
+             FROM sessions
+             WHERE token = $1
+               AND user_id = $2
+               AND expires_at > $3
+               AND ($4::timestamptz IS NULL OR last_seen_at > $4)
+             FOR UPDATE",
+        )
+        .bind(caller_token_hash)
+        .bind(user_id)
+        .bind(now)
+        .bind(idle_cutoff)
         .fetch_optional(&mut *tx)
         .await?;
 
-        let Some(r) = user_row else {
+        if caller_session_ok.is_none() {
             tx.rollback().await?;
             return Ok(None);
-        };
-        let creds = UserCredentials {
-            user: User {
-                id: r.get("id"),
-                username: r.get("username"),
-                created_at: r.get("created_at"),
-            },
-            password_hash: r.get("password_hash"),
-        };
+        }
 
         let deleted_rows = sqlx::query(
             "DELETE FROM sessions
@@ -271,7 +291,7 @@ impl PostgresStore {
         }
 
         tx.commit().await?;
-        Ok(Some((creds, deleted_tokens)))
+        Ok(Some(deleted_tokens))
     }
 
     pub async fn create_session(&self, session: &Session) -> StorageResult<()> {

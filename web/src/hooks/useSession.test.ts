@@ -3,11 +3,14 @@ import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { ApiClientError, MessengerApi } from '../api.ts'
 import type { ChangePasswordResponse, SessionInfo, User } from '../types.ts'
 import {
+  LEGACY_STORAGE_SESSION,
   ROTATION_GRACE_WINDOW_MS,
+  STORAGE_SERVER_URL,
+  classifyPasswordChangeError,
   runPasswordChangeFlow,
 } from './helpers.ts'
 import type { ActiveSession, AuthSyncEvent, AuthSyncEventKind } from './helpers.ts'
-import { executePasswordChange, processAuthSyncEvent } from './useSession.ts'
+import { executePasswordChange, hydrateCookieSession, processAuthSyncEvent } from './useSession.ts'
 import { DisconnectProbeCoordinator } from './useWebSocketSync.ts'
 
 const ALICE: User = {
@@ -17,6 +20,31 @@ const ALICE: User = {
 }
 
 const realFetch = globalThis.fetch
+const originalWindow = (globalThis as { window?: unknown }).window
+
+function makeStorage(initial: Record<string, string> = {}): Storage {
+  const map = new Map(Object.entries(initial))
+  return {
+    get length() {
+      return map.size
+    },
+    clear() {
+      map.clear()
+    },
+    getItem(key: string) {
+      return map.get(key) ?? null
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null
+    },
+    removeItem(key: string) {
+      map.delete(key)
+    },
+    setItem(key: string, value: string) {
+      map.set(key, value)
+    },
+  }
+}
 
 async function flushMicrotasks(): Promise<void> {
   await Promise.resolve()
@@ -41,6 +69,11 @@ beforeEach(() => {
 afterEach(() => {
   mock.timers.reset()
   globalThis.fetch = realFetch
+  if (originalWindow === undefined) {
+    delete (globalThis as { window?: unknown }).window
+  } else {
+    ;(globalThis as { window?: unknown }).window = originalWindow
+  }
 })
 
 describe('multi-tab password rotation sync and disconnect probe deferral', () => {
@@ -267,9 +300,11 @@ describe('multi-tab password rotation sync and disconnect probe deferral', () =>
     assert.equal(tabBProbeCalls, 0)
     assert.equal(tabBCoordinator.hasDeferredProbe(), true)
 
-    // Tab A fails with wrong current password -> broadcasts session_rotation_aborted.
+    // Tab A fails with wrong current password (403 invalid_current_password) -> broadcasts session_rotation_aborted.
     nowMs += 100
-    changePwdRequest.reject(new ApiClientError(401, 'invalid_credentials', 'Current password is incorrect'))
+    changePwdRequest.reject(
+      new ApiClientError(403, 'invalid_current_password', 'Current password is incorrect'),
+    )
     await assert.rejects(changePromise, /Current password is incorrect/)
 
     await flushMicrotasks()
@@ -741,5 +776,217 @@ describe('cross-origin rotated-token session refresh and password form cleanup',
     assert.equal(formCleared, 1)
     assert.equal(successCalled, 0)
     assert.equal(refreshCalled, 0)
+  })
+})
+
+describe('startup cookie session hydration', () => {
+  it('skips GET /api/v1/users/me on cross-origin startup while purging legacy messenger.session', async () => {
+    const localStorage = makeStorage({
+      [LEGACY_STORAGE_SESSION]: JSON.stringify({ token: 'legacy-token' }),
+      [STORAGE_SERVER_URL]: 'https://remote.example.com',
+    })
+    const sessionStorage = makeStorage({
+      [LEGACY_STORAGE_SESSION]: JSON.stringify({ token: 'legacy-session-token' }),
+    })
+    ;(globalThis as { window?: unknown }).window = {
+      location: { origin: 'https://app.example.com', protocol: 'https:', host: 'app.example.com' },
+      localStorage,
+      sessionStorage,
+    }
+
+    let fetchCalls = 0
+    globalThis.fetch = (async () => {
+      fetchCalls += 1
+      throw new Error('GET /api/v1/users/me must not be called for cross-origin startup')
+    }) as typeof fetch
+
+    let adoptedUser: User | null = null
+    let finishCalls = 0
+
+    const adopted = await hydrateCookieSession({
+      serverUrl: 'https://remote.example.com',
+      signal: new AbortController().signal,
+      isStale: () => false,
+      hasSession: () => false,
+      onAdoptUser: (user) => {
+        adoptedUser = user
+      },
+      onFinishHydrating: () => {
+        finishCalls += 1
+      },
+    })
+
+    assert.equal(adopted, false)
+    assert.equal(fetchCalls, 0)
+    assert.equal(adoptedUser, null)
+    assert.equal(finishCalls, 1)
+    assert.equal(localStorage.getItem(LEGACY_STORAGE_SESSION), null)
+    assert.equal(sessionStorage.getItem(LEGACY_STORAGE_SESSION), null)
+    assert.equal(localStorage.getItem(STORAGE_SERVER_URL), 'https://remote.example.com')
+  })
+
+  it('probes GET /api/v1/users/me with credentials: include on same-origin startup and adopts the user', async () => {
+    const localStorage = makeStorage({
+      [LEGACY_STORAGE_SESSION]: JSON.stringify({ token: 'legacy-token' }),
+    })
+    ;(globalThis as { window?: unknown }).window = {
+      location: { origin: 'https://app.example.com', protocol: 'https:', host: 'app.example.com' },
+      localStorage,
+      sessionStorage: makeStorage(),
+    }
+
+    const fetchCalls: Array<{ url: string; credentials: RequestCredentials | undefined }> = []
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      fetchCalls.push({ url, credentials: init?.credentials })
+      return new Response(JSON.stringify(ALICE), { status: 200 })
+    }) as typeof fetch
+
+    const adoptedUsers: Array<{ user: User; serverUrl: string }> = []
+    let finishCalls = 0
+
+    const adopted = await hydrateCookieSession({
+      serverUrl: '',
+      signal: new AbortController().signal,
+      isStale: () => false,
+      hasSession: () => false,
+      onAdoptUser: (user, serverUrl) => {
+        adoptedUsers.push({ user, serverUrl })
+      },
+      onFinishHydrating: () => {
+        finishCalls += 1
+      },
+    })
+
+    assert.equal(adopted, true)
+    assert.deepEqual(fetchCalls, [{ url: '/api/v1/users/me', credentials: 'include' }])
+    assert.deepEqual(adoptedUsers, [{ user: ALICE, serverUrl: '' }])
+    assert.equal(finishCalls, 0)
+    assert.equal(localStorage.getItem(LEGACY_STORAGE_SESSION), null)
+  })
+})
+
+describe('password change structured error classification', () => {
+  it('keeps user signed in and maps 403 invalid_current_password to inline field error regardless of message text', async () => {
+    const broadcasts: Array<{ kind: AuthSyncEventKind; serverUrl: string }> = []
+    let authErrorCalls = 0
+    let clearSessionCalls = 0
+
+    const wrongPwdErr = new ApiClientError(403, 'invalid_current_password', 'Verification failed')
+
+    let caught: unknown
+    try {
+      await executePasswordChange({
+        current: { token: null, user: ALICE, serverUrl: '', revision: 1 },
+        currentPassword: 'wrong-password',
+        newPassword: 'new-strong-password',
+        keepCurrentSession: true,
+        usesCookieAuth: true,
+        changePassword: async () => {
+          throw wrongPwdErr
+        },
+        getEpoch: () => 2,
+        getSignal: () => new AbortController().signal,
+        setSuppressDisconnectProbe: () => {},
+        broadcastAuthEvent: (kind, serverUrl) => {
+          broadcasts.push({ kind, serverUrl })
+        },
+        onRotatedToken: () => {
+          assert.fail('must not rotate token on failure')
+        },
+        onReconnectWs: () => {
+          assert.fail('must not reconnect WS on failure')
+        },
+        onClearSession: () => {
+          clearSessionCalls += 1
+        },
+        onHandleAuthError: () => {
+          authErrorCalls += 1
+          return true
+        },
+      })
+    } catch (err) {
+      caught = err
+    }
+
+    assert.equal(caught, wrongPwdErr)
+    assert.equal(authErrorCalls, 0)
+    assert.equal(clearSessionCalls, 0)
+    assert.deepEqual(broadcasts, [
+      { kind: 'session_rotating', serverUrl: '' },
+      { kind: 'session_rotation_aborted', serverUrl: '' },
+    ])
+    assert.deepEqual(classifyPasswordChangeError(caught), {
+      kind: 'current_password',
+      message: 'Current password is incorrect.',
+    })
+  })
+
+  it('signs the user out on 401 unauthorized even when message text mentions current password or varies', async () => {
+    for (const message of [
+      'Session expired',
+      'Current password check aborted: session revoked',
+      'Token no longer valid',
+    ]) {
+      const broadcasts: Array<{ kind: AuthSyncEventKind; serverUrl: string }> = []
+      const authErrors: Array<{ err: unknown; epoch: number }> = []
+      const unauthorizedErr = new ApiClientError(401, 'unauthorized', message)
+
+      let caught: unknown
+      try {
+        await executePasswordChange({
+          current: { token: null, user: ALICE, serverUrl: '', revision: 1 },
+          currentPassword: 'old-password-123',
+          newPassword: 'new-strong-password',
+          keepCurrentSession: true,
+          usesCookieAuth: true,
+          changePassword: async () => {
+            throw unauthorizedErr
+          },
+          getEpoch: () => 5,
+          getSignal: () => new AbortController().signal,
+          setSuppressDisconnectProbe: () => {},
+          broadcastAuthEvent: (kind, serverUrl) => {
+            broadcasts.push({ kind, serverUrl })
+          },
+          onRotatedToken: () => {
+            assert.fail('must not rotate token on 401')
+          },
+          onReconnectWs: () => {
+            assert.fail('must not reconnect WS on 401')
+          },
+          onClearSession: () => {},
+          onHandleAuthError: (err, epoch) => {
+            authErrors.push({ err, epoch })
+            return true
+          },
+        })
+      } catch (err) {
+        caught = err
+      }
+
+      assert.equal(caught, unauthorizedErr)
+      assert.deepEqual(authErrors, [{ err: unauthorizedErr, epoch: 5 }])
+      // Because willLogout is true, session_rotation_aborted is not broadcast after logout.
+      assert.deepEqual(broadcasts, [{ kind: 'session_rotating', serverUrl: '' }])
+      assert.deepEqual(classifyPasswordChangeError(caught), { kind: 'unauthorized' })
+    }
+  })
+
+  it('maps non-auth errors to a form-level error message', () => {
+    assert.deepEqual(
+      classifyPasswordChangeError(new ApiClientError(429, 'rate_limited', 'slow down')),
+      {
+        kind: 'form',
+        message: 'Too many requests — please wait a moment and try again.',
+      },
+    )
+    assert.deepEqual(
+      classifyPasswordChangeError(new ApiClientError(400, 'invalid_input', 'Password too short')),
+      {
+        kind: 'form',
+        message: 'Password too short',
+      },
+    )
   })
 })

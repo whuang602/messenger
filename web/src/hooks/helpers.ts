@@ -165,6 +165,26 @@ export function applyLatestMessage(list: Conversation[], msg: Message): Conversa
   return changed ? next : list
 }
 
+export type PasswordChangeErrorTarget =
+  | { kind: 'current_password'; message: string }
+  | { kind: 'unauthorized' }
+  | { kind: 'form'; message: string }
+
+/**
+ * Classifies a `POST /api/v1/auth/change-password` error so SecurityModal shows an inline
+ * field error for `invalid_current_password` (403), defers silently on `401` (handled as
+ * session invalidation by `useSession`), and renders a form-level alert for other failures.
+ */
+export function classifyPasswordChangeError(err: unknown): PasswordChangeErrorTarget {
+  if (err instanceof ApiClientError && err.code === 'invalid_current_password') {
+    return { kind: 'current_password', message: 'Current password is incorrect.' }
+  }
+  if (isUnauthorized(err)) {
+    return { kind: 'unauthorized' }
+  }
+  return { kind: 'form', message: formatUserError(err, 'Could not update password.') }
+}
+
 export interface PasswordChangeFlowParams {
   onChangePassword: () => Promise<ChangePasswordResult>
   keepCurrentSession: boolean

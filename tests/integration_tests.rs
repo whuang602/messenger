@@ -6890,11 +6890,14 @@ async fn session_revoke_by_id_enforces_idor_closes_ws_and_invalidates_tickets() 
         .send()
         .await
         .unwrap();
-    assert_eq!(revoke_s1.status(), StatusCode::NO_CONTENT);
+    assert_eq!(revoke_s1.status(), StatusCode::OK);
     assert!(
         find_session_set_cookie_header(revoke_s1.headers()).is_none(),
         "revoking another session must not clear caller's own cookie"
     );
+    let revoke_s1_body: messenger_server::routes::RevokeSessionResponse =
+        revoke_s1.json().await.unwrap();
+    assert!(!revoke_s1_body.revoked_current);
 
     // s1 is gone from BOTH Postgres and db-engine.
     let hash_s1 = crypto::hash_session_token(&alice_s1.token);
@@ -6948,10 +6951,13 @@ async fn session_revoke_by_id_enforces_idor_closes_ws_and_invalidates_tickets() 
         .send()
         .await
         .unwrap();
-    assert_eq!(revoke_s2.status(), StatusCode::NO_CONTENT);
+    assert_eq!(revoke_s2.status(), StatusCode::OK);
     let clear_cookie = find_session_set_cookie_header(revoke_s2.headers())
         .expect("revoking current session must clear cookie");
     assert!(clear_cookie.contains("Max-Age=0"), "got {clear_cookie}");
+    let revoke_s2_body: messenger_server::routes::RevokeSessionResponse =
+        revoke_s2.json().await.unwrap();
+    assert!(revoke_s2_body.revoked_current);
 
     expect_ws_closed(&mut ws_a2).await;
     expect_ws_closed(&mut ws_a2_from_ticket).await;
@@ -7399,7 +7405,7 @@ async fn change_password_rate_limit_rotation_logout_everywhere_and_audit_parity(
     let alice_s2 = server.login("alice").await;
     let bob = server.register("bob").await;
 
-    // 1. Wrong `current_password` returns 401 and hits the login rate limiter (429 on 11th attempt).
+    // 1. Wrong `current_password` returns 403 (`invalid_current_password`) and hits the login rate limiter (429 on 11th attempt).
     for i in 0..10 {
         let bad = server
             .client
@@ -7412,7 +7418,12 @@ async fn change_password_rate_limit_rotation_logout_everywhere_and_audit_parity(
             .send()
             .await
             .unwrap();
-        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED, "attempt {i}");
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN, "attempt {i}");
+        let bad_body: Value = bad.json().await.unwrap();
+        assert_eq!(
+            bad_body["error"]["code"], "invalid_current_password",
+            "attempt {i}: {bad_body}"
+        );
     }
     let throttled = server
         .client
@@ -8099,18 +8110,18 @@ async fn cookie_auth_csrf_defense_tls_secure_flag_and_cors_credentials() {
             .status(),
         StatusCode::FORBIDDEN
     );
-    assert_eq!(
-        server
-            .client
-            .delete(server.url(&format!("/api/v1/sessions/{bob_other_session_id}")))
-            .header("cookie", &bob_cookie_header)
-            .header("origin", &same_origin)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+    let revoke_bob_other = server
+        .client
+        .delete(server.url(&format!("/api/v1/sessions/{bob_other_session_id}")))
+        .header("cookie", &bob_cookie_header)
+        .header("origin", &same_origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_bob_other.status(), StatusCode::OK);
+    let revoke_bob_other_body: messenger_server::routes::RevokeSessionResponse =
+        revoke_bob_other.json().await.unwrap();
+    assert!(!revoke_bob_other_body.revoked_current);
 
     // 1f. Bearer-authenticated mutating requests work WITHOUT `Origin` (CLI compatibility).
     assert_eq!(
@@ -8821,4 +8832,570 @@ async fn migrate_v7_upgrades_pre_v7_postgres_and_raw_custom_db_in_sync() {
         audit.discrepancies
     );
     store.shutdown().await;
+}
+
+#[tokio::test]
+async fn change_password_gates_on_live_session_and_expected_password_hash() {
+    use messenger_server::crypto;
+    use messenger_server::models::{Session, utc_now_micros};
+
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let initial_hash = server
+        .store
+        .get_user_credentials_by_username("alice")
+        .await
+        .unwrap()
+        .unwrap()
+        .password_hash
+        .unwrap();
+    let alice_token_hash = crypto::hash_session_token(&alice.token);
+
+    // 1. Revoke caller's session BEFORE `change_password_and_rotate_sessions` runs (simulating
+    //    a concurrent logout or admin revocation racing right after Argon2id verification).
+    server
+        .store
+        .delete_session(alice.user.id, &alice_token_hash)
+        .await
+        .unwrap();
+
+    let now = utc_now_micros();
+    let idle_cutoff = Some(now - time::Duration::days(7));
+    let attacker_hash = crypto::hash_password("AttackerOverridePassword123!").unwrap();
+    let resurrected_session = Session {
+        id: Uuid::new_v4(),
+        token: crypto::hash_session_token(&crypto::generate_session_token()),
+        user_id: alice.user.id,
+        user_agent: Some("ResurrectedClient/1.0".into()),
+        created_at: now,
+        last_seen_at: now,
+        expires_at: Some(now + time::Duration::days(30)),
+    };
+
+    let result_revoked = server
+        .store
+        .change_password_and_rotate_sessions(
+            alice.user.id,
+            &alice_token_hash,
+            &initial_hash,
+            attacker_hash.clone(),
+            Some(&resurrected_session),
+            now,
+            idle_cutoff,
+        )
+        .await
+        .unwrap();
+    assert!(
+        result_revoked.is_none(),
+        "change_password_and_rotate_sessions must return None when caller session was revoked"
+    );
+
+    // Password hash was NOT overwritten and session was NOT resurrected in either PG or db-engine.
+    let pg_creds = server
+        .store
+        .postgres()
+        .get_user_credentials_by_username("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let custom_creds = server
+        .store
+        .custom_db()
+        .get_user_credentials_by_username("alice".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pg_creds.password_hash.as_deref(), Some(initial_hash.as_str()));
+    assert_eq!(custom_creds.password_hash, pg_creds.password_hash);
+    assert!(
+        server
+            .store
+            .postgres()
+            .get_session(&resurrected_session.token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        server
+            .store
+            .custom_db()
+            .get_session(resurrected_session.token.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // HTTP endpoint rejects the revoked session with 401.
+    let http_revoked = server
+        .client
+        .post(server.url("/api/v1/auth/change-password"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "current_password": TEST_PASSWORD,
+            "new_password": "ShouldNeverApply999!",
+            "keep_current_session": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_revoked.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Active session, but password changed concurrently -> stale `expected_password_hash` returns None.
+    let alice_s2 = server.login("alice").await;
+    let s2_token_hash = crypto::hash_session_token(&alice_s2.token);
+    let concurrent_hash = crypto::hash_password("ConcurrentWinnerPassword456!").unwrap();
+    assert!(
+        server
+            .store
+            .update_user_password(alice.user.id, concurrent_hash.clone())
+            .await
+            .unwrap()
+    );
+
+    let now2 = utc_now_micros();
+    let stale_pw_session = Session {
+        id: Uuid::new_v4(),
+        token: crypto::hash_session_token(&crypto::generate_session_token()),
+        user_id: alice.user.id,
+        user_agent: Some("StalePwClient/1.0".into()),
+        created_at: now2,
+        last_seen_at: now2,
+        expires_at: Some(now2 + time::Duration::days(30)),
+    };
+    let result_stale_pw = server
+        .store
+        .change_password_and_rotate_sessions(
+            alice.user.id,
+            &s2_token_hash,
+            &initial_hash,
+            attacker_hash.clone(),
+            Some(&stale_pw_session),
+            now2,
+            Some(now2 - time::Duration::days(7)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result_stale_pw.is_none(),
+        "stale expected_password_hash must return None without overwriting concurrent password change"
+    );
+
+    let pg_creds_after = server
+        .store
+        .postgres()
+        .get_user_credentials_by_username("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let custom_creds_after = server
+        .store
+        .custom_db()
+        .get_user_credentials_by_username("alice".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pg_creds_after.password_hash.as_deref(),
+        Some(concurrent_hash.as_str())
+    );
+    assert_eq!(custom_creds_after.password_hash, pg_creds_after.password_hash);
+    assert!(
+        server
+            .store
+            .get_session(&stale_pw_session.token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        server
+            .store
+            .get_session(&s2_token_hash)
+            .await
+            .unwrap()
+            .is_some(),
+        "precondition failure must roll back and leave existing sessions untouched"
+    );
+
+    // 3. Caller session idle-expired relative to `idle_cutoff` -> returns None and rolls back.
+    let idle_expired_res = server
+        .store
+        .change_password_and_rotate_sessions(
+            alice.user.id,
+            &s2_token_hash,
+            &concurrent_hash,
+            attacker_hash,
+            Some(&stale_pw_session),
+            now2,
+            Some(now2 + time::Duration::seconds(1)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        idle_expired_res.is_none(),
+        "idle-expired caller session must return None"
+    );
+
+    let stats = server.stats().await;
+    assert_eq!(stats.write_errors, 0);
+    assert_eq!(stats.read_mismatches, 0);
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn cookie_csrf_and_allowed_origins_strip_default_ports_80_and_443() {
+    use axum::http::{HeaderMap, HeaderValue, Method};
+    use messenger_server::routes::{SESSION_COOKIE_NAME, build_router_with_cors, verify_cookie_csrf};
+
+    // 1. Direct CSRF unit checks for default ports (:443 for https, :80 for http) and ALLOWED_ORIGINS.
+    let mut https_headers = HeaderMap::new();
+    https_headers.insert("host", HeaderValue::from_static("chat.domain.com:443"));
+    https_headers.insert("origin", HeaderValue::from_static("https://chat.domain.com"));
+    assert!(
+        verify_cookie_csrf(&Method::POST, &https_headers, true, None).is_ok(),
+        "Host: chat.domain.com:443 must match Origin: https://chat.domain.com"
+    );
+
+    let mut http_headers = HeaderMap::new();
+    http_headers.insert("host", HeaderValue::from_static("app.example:80"));
+    http_headers.insert("origin", HeaderValue::from_static("http://app.example"));
+    assert!(
+        verify_cookie_csrf(&Method::POST, &http_headers, false, None).is_ok(),
+        "Host: app.example:80 must match Origin: http://app.example"
+    );
+
+    // Non-default port mismatch must still be rejected.
+    let mut non_default_port_headers = HeaderMap::new();
+    non_default_port_headers.insert("host", HeaderValue::from_static("chat.domain.com:8443"));
+    non_default_port_headers.insert("origin", HeaderValue::from_static("https://chat.domain.com"));
+    assert!(verify_cookie_csrf(&Method::POST, &non_default_port_headers, true, None).is_err());
+
+    let mut wrong_scheme_port_headers = HeaderMap::new();
+    wrong_scheme_port_headers.insert("host", HeaderValue::from_static("app.example:443"));
+    wrong_scheme_port_headers.insert("origin", HeaderValue::from_static("http://app.example"));
+    assert!(verify_cookie_csrf(&Method::POST, &wrong_scheme_port_headers, false, None).is_err());
+
+    // 2. End-to-end HTTP checks with ALLOWED_ORIGINS=https://chat.domain.com:443 and same-origin Host:443 / Host:80.
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let cookie_hdr = format!("{SESSION_COOKIE_NAME}={}", alice.token);
+
+    // 2a. Server behind TLS-terminating proxy (`secure_cookies = true`) receiving `Host: chat.domain.com:443`.
+    let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let https_addr = https_listener.local_addr().unwrap();
+    let https_state = AppState::with_admin_token(server.store.clone(), Some(ADMIN_TOKEN.into()))
+        .with_secure_cookies(true);
+    let https_app = build_router(https_state);
+    let https_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            https_listener,
+            https_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let resp_443 = server
+        .client
+        .post(format!("http://{https_addr}/api/v1/auth/ws-ticket"))
+        .header("host", "chat.domain.com:443")
+        .header("cookie", &cookie_hdr)
+        .header("origin", "https://chat.domain.com")
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_443.status(), StatusCode::OK);
+    https_task.abort();
+
+    // 2b. Plain HTTP server (`secure_cookies = false`) receiving `Host: app.example:80`.
+    let resp_80 = server
+        .client
+        .post(server.url("/api/v1/auth/ws-ticket"))
+        .header("host", "app.example:80")
+        .header("cookie", &cookie_hdr)
+        .header("origin", "http://app.example")
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_80.status(), StatusCode::OK);
+
+    // 2c. Explicit `ALLOWED_ORIGINS=https://chat.domain.com:443` accepts `Origin: https://chat.domain.com`
+    //     for both CSRF and CORS headers.
+    let allowed = messenger_server::config::parse_allowed_origins("https://chat.domain.com:443")
+        .unwrap()
+        .unwrap();
+    assert_eq!(allowed, vec!["https://chat.domain.com".to_string()]);
+    let cors_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cors_addr = cors_listener.local_addr().unwrap();
+    let cors_state = AppState::with_admin_token(server.store.clone(), Some(ADMIN_TOKEN.into()))
+        .with_allowed_origins(Some(allowed.clone()));
+    let cors_app = build_router_with_cors(cors_state, Some(&allowed));
+    let cors_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            cors_listener,
+            cors_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let cors_resp = server
+        .client
+        .post(format!("http://{cors_addr}/api/v1/auth/ws-ticket"))
+        .header("cookie", &cookie_hdr)
+        .header("origin", "https://chat.domain.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cors_resp.status(), StatusCode::OK);
+    assert_eq!(
+        cors_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://chat.domain.com")
+    );
+    cors_task.abort();
+}
+
+#[tokio::test]
+async fn websocket_activity_touches_session_on_send_and_mark_read_but_not_ping() {
+    use messenger_server::crypto;
+    use messenger_server::models::{Session, utc_now_micros};
+
+    let idle_ttl = time::Duration::milliseconds(2000);
+    let server = TestServer::start_with_state(Some(ADMIN_TOKEN), move |s| {
+        s.with_session_idle_ttl(idle_ttl)
+            .with_session_touch_interval(time::Duration::milliseconds(200))
+    })
+    .await;
+
+    // Register users first so Argon2id CPU time does not consume any of the short idle_ttl window.
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+
+    let now = utc_now_micros();
+    let mint_fresh_session = |user_id: Uuid, ua: &str| {
+        let raw = crypto::generate_session_token();
+        let hash = crypto::hash_session_token(&raw);
+        let session = Session {
+            id: Uuid::new_v4(),
+            token: hash.clone(),
+            user_id,
+            user_agent: Some(ua.into()),
+            created_at: now,
+            last_seen_at: now,
+            expires_at: Some(now + time::Duration::days(30)),
+        };
+        (raw, hash, session)
+    };
+    let (active_tok, active_hash, active_sess) = mint_fresh_session(alice.user.id, "WsActive/1.0");
+    let (passive_tok, passive_hash, passive_sess) =
+        mint_fresh_session(alice.user.id, "WsPassive/1.0");
+    let (bob_tok, _bob_hash, bob_sess) = mint_fresh_session(bob.user.id, "WsBob/1.0");
+    server.store.create_session(&active_sess).await.unwrap();
+    server.store.create_session(&passive_sess).await.unwrap();
+    server.store.create_session(&bob_sess).await.unwrap();
+
+    let mut ws_active = server.connect_ws(&active_tok).await;
+    let mut ws_passive = server.connect_ws(&passive_tok).await;
+    let mut ws_bob = server.connect_ws(&bob_tok).await;
+
+    let initial_active_seen = server
+        .store
+        .postgres()
+        .get_session(&active_hash)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_seen_at;
+    let initial_passive_seen = server
+        .store
+        .postgres()
+        .get_session(&passive_hash)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_seen_at;
+    let original_deadlines_max = initial_active_seen.max(initial_passive_seen) + idle_ttl;
+
+    // 1. Sleep past `session_touch_interval` (200ms) with generous margin so SendMessage
+    //    pushes the idle deadline well past the original deadline, then send passive `Ping`.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_ws_alive(&mut ws_active).await;
+    assert_ws_alive(&mut ws_passive).await;
+
+    let after_ping_active_pg = server
+        .store
+        .postgres()
+        .get_session(&active_hash)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_seen_at;
+    let after_ping_passive_pg = server
+        .store
+        .postgres()
+        .get_session(&passive_hash)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_seen_at;
+    assert_eq!(
+        after_ping_active_pg, initial_active_seen,
+        "passive Ping must NOT advance last_seen_at"
+    );
+    assert_eq!(
+        after_ping_passive_pg, initial_passive_seen,
+        "passive Ping must NOT advance last_seen_at"
+    );
+
+    // 2. Send a user-initiated `SendMessage` on `ws_active` past `session_touch_interval`.
+    //    This MUST advance `last_seen_at` in BOTH PG and db-engine and extend the idle deadline.
+    ws_send(
+        &mut ws_active,
+        json!({
+            "type": "send_message",
+            "client_msg_id": "ws-touch-1",
+            "recipient_id": bob.user.id,
+            "body": "hello from active ws",
+        }),
+    )
+    .await;
+    let conv_id = loop {
+        match next_ws_frame(&mut ws_active).await {
+            ServerWsMessage::MessageAck { message, .. } => break message.conversation_id,
+            ServerWsMessage::Delivered { .. } => continue,
+            other => panic!("expected MessageAck, got {other:?}"),
+        }
+    };
+    // Bob receives Alice's message and replies so Alice has an unread message to mark read later.
+    match next_ws_frame(&mut ws_bob).await {
+        ServerWsMessage::Message { .. } => {}
+        other => panic!("expected Message for bob, got {other:?}"),
+    }
+    ws_send(
+        &mut ws_bob,
+        json!({
+            "type": "send_message",
+            "client_msg_id": "bob-reply-1",
+            "conversation_id": conv_id,
+            "body": "reply from bob",
+        }),
+    )
+    .await;
+    let bob_msg_seq = loop {
+        match next_ws_frame(&mut ws_bob).await {
+            ServerWsMessage::MessageAck { message, .. } => break message.seq,
+            ServerWsMessage::Delivered { .. } => continue,
+            other => panic!("expected MessageAck for bob, got {other:?}"),
+        }
+    };
+    // Drain Bob's message (and any delivery frame) on `ws_active`.
+    loop {
+        match next_ws_frame(&mut ws_active).await {
+            ServerWsMessage::Message { message } if message.seq == bob_msg_seq => break,
+            ServerWsMessage::Delivered { .. } => continue,
+            other => panic!("unexpected frame on ws_active while waiting for bob reply: {other:?}"),
+        }
+    }
+
+    let after_send_pg = server
+        .store
+        .postgres()
+        .get_session(&active_hash)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_seen_at;
+    let after_send_custom = server
+        .store
+        .custom_db()
+        .get_session(active_hash.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .last_seen_at;
+    assert!(
+        after_send_pg > initial_active_seen,
+        "SendMessage past touch interval must advance last_seen_at"
+    );
+    assert_eq!(
+        after_send_pg, after_send_custom,
+        "last_seen_at must match between PG and db-engine after WS SendMessage"
+    );
+
+    // 3. Sleep just past the ORIGINAL idle deadline (still well before `after_send_pg + idle_ttl`).
+    let now = utc_now_micros();
+    let target = original_deadlines_max + time::Duration::milliseconds(80);
+    if target > now {
+        let wait_ms = (target - now).whole_milliseconds().max(1) as u64;
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    }
+
+    // `ws_passive` (which only sent Ping) is past its original idle deadline and closes on next frame.
+    ws_send(&mut ws_passive, json!({ "type": "ping" })).await;
+    expect_ws_closed(&mut ws_passive).await;
+
+    // `ws_active` stays alive past the original idle deadline and sending `MarkRead` advances `last_seen_at` again!
+    ws_send(
+        &mut ws_active,
+        json!({
+            "type": "mark_read",
+            "conversation_id": conv_id,
+            "seq": bob_msg_seq,
+        }),
+    )
+    .await;
+    // Wait for `ws_active` to receive its ReadUpdated frame (confirming MarkRead + touch completed).
+    loop {
+        match next_ws_frame(&mut ws_active).await {
+            ServerWsMessage::ReadUpdated {
+                conversation_id,
+                last_read_seq,
+                ..
+            } if conversation_id == conv_id && last_read_seq == bob_msg_seq => break,
+            ServerWsMessage::Delivered { .. } => continue,
+            other => {
+                panic!("unexpected frame on ws_active while waiting for ReadUpdated: {other:?}")
+            }
+        }
+    }
+    assert_ws_alive(&mut ws_active).await;
+
+    let after_mark_read_pg = server
+        .store
+        .postgres()
+        .get_session(&active_hash)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_seen_at;
+    let after_mark_read_custom = server
+        .store
+        .custom_db()
+        .get_session(active_hash.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .last_seen_at;
+    assert!(
+        after_mark_read_pg > after_send_pg,
+        "MarkRead past touch interval must advance last_seen_at again"
+    );
+    assert_eq!(
+        after_mark_read_pg, after_mark_read_custom,
+        "last_seen_at must match between PG and db-engine after WS MarkRead"
+    );
+
+    let stats = server.stats().await;
+    assert_eq!(stats.write_errors, 0);
+    assert_eq!(stats.read_mismatches, 0);
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+
+    let _ = ws_active.close(None).await;
+    let _ = ws_bob.close(None).await;
 }

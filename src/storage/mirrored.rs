@@ -584,20 +584,30 @@ impl MirroredStore {
         .await
     }
 
-    /// Atomically updates `user_id`'s password hash, deletes all existing sessions
-    /// for `user_id`, and optionally inserts `new_session` in a single PostgreSQL
+    /// Atomically verifies `caller_token_hash` (active and unexpired) and
+    /// `expected_password_hash`, updates `user_id`'s password hash, deletes all existing
+    /// sessions for `user_id`, and optionally inserts `new_session` in a single PostgreSQL
     /// transaction and a single `db-engine` `WriteBatch` under `lock_user(user_id)`.
     ///
-    /// Returns the number of previously active sessions revoked, or
-    /// `Err(StorageError::NotFound)` if the user does not exist.
+    /// Returns `Ok(Some(revoked_count))` on success, or `Ok(None)` without mirroring to
+    /// `db-engine` if the caller's session was revoked/expired or the password hash changed.
+    #[allow(clippy::too_many_arguments)]
     pub async fn change_password_and_rotate_sessions(
         &self,
         user_id: Uuid,
+        caller_token_hash: &str,
+        expected_password_hash: &str,
         new_password_hash: String,
         new_session: Option<&Session>,
-    ) -> StorageResult<u64> {
+        now: OffsetDateTime,
+        idle_cutoff: Option<OffsetDateTime>,
+    ) -> StorageResult<Option<u64>> {
         let this = self.clone();
+        let caller_token_hash = caller_token_hash.to_string();
+        let expected_password_hash = expected_password_hash.to_string();
         let new_session = new_session.map(normalize_session_for_storage);
+        let now = truncate_to_utc_micros(now);
+        let idle_cutoff = idle_cutoff.map(truncate_to_utc_micros);
         if let Some(ref s) = new_session
             && s.user_id != user_id
         {
@@ -608,16 +618,20 @@ impl MirroredStore {
         detached(async move {
             let _lock = this.lock_user(user_id).await;
             let t0 = Instant::now();
-            let Some((_creds, deleted_tokens)) = this
+            let Some(deleted_tokens) = this
                 .postgres
                 .change_password_and_rotate_sessions(
                     user_id,
+                    &caller_token_hash,
+                    &expected_password_hash,
                     &new_password_hash,
                     new_session.as_ref(),
+                    now,
+                    idle_cutoff,
                 )
                 .await?
             else {
-                return Err(StorageError::NotFound("user not found".into()));
+                return Ok(None);
             };
             let pg_elapsed = t0.elapsed();
             let revoked_count = deleted_tokens.len() as u64;
@@ -639,7 +653,7 @@ impl MirroredStore {
                 )
                 .await;
             }
-            Ok(revoked_count)
+            Ok(Some(revoked_count))
         })
         .await
     }
