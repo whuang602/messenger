@@ -11,3 +11,7 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # Keep postgres:16-alpine digest/patch updates without breaking major-version PGDATA migrations.
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]
