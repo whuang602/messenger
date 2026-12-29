@@ -156,7 +156,14 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
             password_source,
         } => auth::run_login(&ctx, username, password_source).await,
 
-        Command::Logout => auth::run_logout(&ctx).await,
+        Command::Logout { all, keep_current } => auth::run_logout(&ctx, all, keep_current).await,
+
+        Command::ChangePassword {
+            password_source,
+            logout_all,
+        } => auth::run_change_password(&ctx, password_source, logout_all).await,
+
+        Command::Sessions(sessions_cmd) => auth::run_sessions(&ctx, sessions_cmd).await,
 
         Command::Whoami => auth::run_whoami(&ctx).await,
 
@@ -208,6 +215,11 @@ async fn run(raw_args: Vec<String>) -> Result<u8, CliFailure> {
         }
 
         Command::AdminAudit { token_source } => admin::run_admin_audit(&ctx, token_source).await,
+
+        Command::AdminRevokeSessions {
+            target,
+            token_source,
+        } => admin::run_admin_revoke_sessions(&ctx, target, token_source).await,
 
         Command::Help(_) | Command::Version => unreachable!(),
     }

@@ -25,10 +25,14 @@ async fn custom_db_roundtrip_and_persistence() {
         created_at: utc_now_micros(),
     };
 
+    let session_now = utc_now_micros();
     let session = Session {
+        id: Uuid::new_v4(),
         token: Uuid::new_v4().to_string(),
         user_id: alice.id,
-        created_at: utc_now_micros(),
+        user_agent: Some("test-agent/1.0".into()),
+        created_at: session_now,
+        last_seen_at: session_now,
         expires_at: None,
     };
 
@@ -1334,10 +1338,14 @@ async fn pointer_based_latest_message_and_no_legacy_global_indexes() {
     store.put_user(alice.clone()).await.unwrap();
     store.put_user(bob.clone()).await.unwrap();
 
+    let session_now = utc_now_micros();
     let session = Session {
+        id: Uuid::new_v4(),
         token: Uuid::new_v4().to_string(),
         user_id: alice.id,
-        created_at: utc_now_micros(),
+        user_agent: None,
+        created_at: session_now,
+        last_seen_at: session_now,
         expires_at: None,
     };
     store.put_session(session).await.unwrap();
@@ -1398,10 +1406,14 @@ async fn online_compact_reclaims_dead_bytes_and_preserves_all_live_data() {
     let alice = make_user("alice");
     let bob = make_user("bob");
     let conv = make_conversation(alice.id, bob.id);
+    let kept_now = utc_now_micros();
     let kept_session = Session {
+        id: Uuid::new_v4(),
         token: "kept-session-token".into(),
         user_id: alice.id,
-        created_at: utc_now_micros(),
+        user_agent: None,
+        created_at: kept_now,
+        last_seen_at: kept_now,
         expires_at: None,
     };
     let png = b"\x89PNG\r\n\x1a\ncompact-attachment-payload".to_vec();
@@ -1434,11 +1446,15 @@ async fn online_compact_reclaims_dead_bytes_and_preserves_all_live_data() {
         // Accumulate obsolete records & tombstones via repeated updates and deletes.
         for i in 0..40 {
             let tmp_tok = format!("ephemeral-session-{i:03}-{}", "x".repeat(64));
+            let tmp_now = utc_now_micros();
             store
                 .put_session(Session {
+                    id: Uuid::new_v4(),
                     token: tmp_tok.clone(),
                     user_id: bob.id,
-                    created_at: utc_now_micros(),
+                    user_agent: None,
+                    created_at: tmp_now,
+                    last_seen_at: tmp_now,
                     expires_at: None,
                 })
                 .await
@@ -1623,10 +1639,14 @@ async fn concurrent_parallel_reads_alongside_concurrent_writes() {
                     .await
                     .unwrap();
                 let tok = format!("concurrent-session-{w}-{j}");
+                let tok_now = utc_now_micros();
                 s.put_session(Session {
+                    id: Uuid::new_v4(),
                     token: tok.clone(),
                     user_id: aid,
-                    created_at: utc_now_micros(),
+                    user_agent: None,
+                    created_at: tok_now,
+                    last_seen_at: tok_now,
                     expires_at: None,
                 })
                 .await
@@ -1672,4 +1692,626 @@ async fn put_conversation_sorts_and_deduplicates_members() {
     expected.sort();
     assert_eq!(stored.members, expected);
     store.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Session management, sanitization, redaction, hub & cookie helpers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sanitize_user_agent_strips_control_bidi_and_caps_utf8_bytes() {
+    use messenger_server::models::{MAX_USER_AGENT_BYTES, sanitize_user_agent};
+
+    assert_eq!(sanitize_user_agent(None), None);
+    assert_eq!(sanitize_user_agent(Some("")), None);
+    assert_eq!(sanitize_user_agent(Some("   \t\r\n  ")), None);
+    assert_eq!(
+        sanitize_user_agent(Some("\u{202E}\u{2066}\u{200B}\u{FEFF}\x00\x07")),
+        None
+    );
+
+    // Strips NUL, C0/C1 control chars, BiDi overrides/isolates, line separators; collapses tabs/newlines/spaces.
+    let dirty = "  Mozilla/5.0\t(X11;\r\nLinux\x07\x00 \u{202E}evil\u{2066}\u{2069}\u{2028}x86_64)   Chrome/120  ";
+    let clean = sanitize_user_agent(Some(dirty)).expect("non-empty sanitized UA");
+    assert_eq!(clean, "Mozilla/5.0 (X11; Linux evilx86_64) Chrome/120");
+    assert!(!clean.chars().any(|c| c.is_control()));
+    assert!(!clean.contains('\u{202E}'));
+    assert!(!clean.contains('\u{2066}'));
+    assert!(!clean.contains('\u{2069}'));
+    assert!(!clean.contains('\u{2028}'));
+
+    // Caps at MAX_USER_AGENT_BYTES on a valid UTF-8 boundary (multi-byte chars never split).
+    let long_ascii = "A".repeat(MAX_USER_AGENT_BYTES + 100);
+    let capped_ascii = sanitize_user_agent(Some(&long_ascii)).unwrap();
+    assert_eq!(capped_ascii.len(), MAX_USER_AGENT_BYTES);
+
+    let long_utf8 = format!("{}🚀{}", "a".repeat(MAX_USER_AGENT_BYTES - 2), "tail");
+    let capped_utf8 = sanitize_user_agent(Some(&long_utf8)).unwrap();
+    assert!(capped_utf8.len() <= MAX_USER_AGENT_BYTES);
+    assert_eq!(capped_utf8, "a".repeat(MAX_USER_AGENT_BYTES - 2));
+}
+
+#[test]
+fn session_debug_and_session_info_never_leak_token_or_hash() {
+    use messenger_server::crypto;
+    use messenger_server::routes::ChangePasswordResponse;
+
+    let raw_token = crypto::generate_session_token();
+    let token_hash = crypto::hash_session_token(&raw_token);
+    let now = utc_now_micros();
+    let session = Session {
+        id: Uuid::new_v4(),
+        token: token_hash.clone(),
+        user_id: Uuid::new_v4(),
+        user_agent: Some("messenger-cli/0.1".into()),
+        created_at: now,
+        last_seen_at: now,
+        expires_at: Some(now + time::Duration::days(30)),
+    };
+
+    let dbg = format!("{session:?}");
+    assert!(!dbg.contains(&raw_token));
+    assert!(!dbg.contains(&token_hash));
+    assert!(dbg.contains("[REDACTED]"));
+
+    let info_current = session.to_info(&token_hash);
+    assert!(info_current.is_current);
+    assert_eq!(info_current.id, session.id);
+    assert_eq!(info_current.user_agent.as_deref(), Some("messenger-cli/0.1"));
+
+    let info_other = session.to_info("different-hash");
+    assert!(!info_other.is_current);
+
+    let json_val = serde_json::to_value(&info_current).unwrap();
+    let json_str = serde_json::to_string(&info_current).unwrap();
+    assert!(json_val.get("token").is_none());
+    assert!(json_val.get("token_hash").is_none());
+    assert!(!json_str.contains(&raw_token));
+    assert!(!json_str.contains(&token_hash));
+
+    let cp_resp = ChangePasswordResponse {
+        revoked_sessions: 2,
+        session_rotated: true,
+        token: Some(raw_token.clone()),
+    };
+    let cp_dbg = format!("{cp_resp:?}");
+    assert!(!cp_dbg.contains(&raw_token));
+    assert!(cp_dbg.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn custom_db_session_inventory_touch_batch_delete_and_idle_sweep() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("sessions_phase2.db");
+
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    let now = utc_now_micros();
+
+    let s_old = Session {
+        id: Uuid::new_v4(),
+        token: "hash-alice-old".into(),
+        user_id: alice.id,
+        user_agent: Some("Desktop/1.0".into()),
+        created_at: now - time::Duration::days(10),
+        last_seen_at: now - time::Duration::days(9),
+        expires_at: Some(now + time::Duration::days(20)),
+    };
+    let s_mid = Session {
+        id: Uuid::new_v4(),
+        token: "hash-alice-mid".into(),
+        user_id: alice.id,
+        user_agent: Some("Laptop/2.0".into()),
+        created_at: now - time::Duration::days(2),
+        last_seen_at: now - time::Duration::hours(2),
+        expires_at: Some(now + time::Duration::days(28)),
+    };
+    let s_new = Session {
+        id: Uuid::new_v4(),
+        token: "hash-alice-new".into(),
+        user_id: alice.id,
+        user_agent: Some("Phone/3.0".into()),
+        created_at: now - time::Duration::minutes(10),
+        last_seen_at: now - time::Duration::minutes(10),
+        expires_at: Some(now + time::Duration::days(30)),
+    };
+    let s_abs_expired = Session {
+        id: Uuid::new_v4(),
+        token: "hash-alice-abs-exp".into(),
+        user_id: alice.id,
+        user_agent: None,
+        created_at: now - time::Duration::days(31),
+        last_seen_at: now - time::Duration::hours(1),
+        expires_at: Some(now - time::Duration::seconds(1)),
+    };
+    let s_bob = Session {
+        id: Uuid::new_v4(),
+        token: "hash-bob-active".into(),
+        user_id: bob.id,
+        user_agent: Some("BobClient/1.0".into()),
+        created_at: now - time::Duration::hours(1),
+        last_seen_at: now - time::Duration::hours(1),
+        expires_at: Some(now + time::Duration::days(29)),
+    };
+
+    {
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+        store.put_user(alice.clone()).await.unwrap();
+        store.put_user(bob.clone()).await.unwrap();
+        for s in [&s_old, &s_mid, &s_new, &s_abs_expired, &s_bob] {
+            store.put_session(s.clone()).await.unwrap();
+        }
+
+        // `list_user_sessions` filters to the user and sorts newest-first (`created_at DESC`).
+        let alice_sessions = store.list_user_sessions(alice.id).await.unwrap();
+        let alice_ids: Vec<Uuid> = alice_sessions.iter().map(|s| s.id).collect();
+        assert_eq!(
+            alice_ids,
+            vec![s_new.id, s_mid.id, s_old.id, s_abs_expired.id]
+        );
+        let bob_sessions = store.list_user_sessions(bob.id).await.unwrap();
+        assert_eq!(bob_sessions.len(), 1);
+        assert_eq!(bob_sessions[0].id, s_bob.id);
+
+        // `touch_session` monotonically advances `last_seen_at` and never regresses it.
+        let advanced = now;
+        store
+            .touch_session(s_mid.token.clone(), advanced)
+            .await
+            .unwrap();
+        let touched = store
+            .get_session(s_mid.token.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(touched.last_seen_at, advanced);
+
+        let regressed = now - time::Duration::hours(5);
+        store
+            .touch_session(s_mid.token.clone(), regressed)
+            .await
+            .unwrap();
+        let after_regress = store
+            .get_session(s_mid.token.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_regress.last_seen_at, advanced,
+            "touch_session must never regress last_seen_at"
+        );
+
+        // `delete_expired_sessions` sweeps both absolute-expired and idle-expired sessions.
+        let idle_cutoff = now - time::Duration::days(7);
+        let swept = store
+            .delete_expired_sessions(now, Some(idle_cutoff))
+            .await
+            .unwrap();
+        assert_eq!(swept, 2, "expected s_old (idle) and s_abs_expired (abs) swept");
+        assert!(store.get_session(s_old.token.clone()).await.unwrap().is_none());
+        assert!(
+            store
+                .get_session(s_abs_expired.token.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let remaining_alice: Vec<Uuid> = store
+            .list_user_sessions(alice.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(remaining_alice, vec![s_new.id, s_mid.id]);
+
+        // `delete_sessions` batch-deletes matching session records.
+        store
+            .delete_sessions(vec![s_mid.token.clone()])
+            .await
+            .unwrap();
+        let after_batch: Vec<Uuid> = store
+            .list_user_sessions(alice.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(after_batch, vec![s_new.id]);
+        assert_eq!(store.list_user_sessions(bob.id).await.unwrap().len(), 1);
+
+        // `touch_session` returns NotFound when the session is unexpectedly missing.
+        let missing_touch = store
+            .touch_session("nonexistent-session-token".into(), now)
+            .await;
+        assert!(
+            matches!(missing_touch, Err(messenger_server::storage::StorageError::NotFound(_))),
+            "expected NotFound for missing session touch, got {missing_touch:?}"
+        );
+
+        store.shutdown().await;
+    }
+
+    // Reopen from disk and confirm session state + indexes persisted cleanly.
+    let reopened = CustomDbStore::open(&db_path).expect("reopen custom db");
+    let alice_after = reopened.list_user_sessions(alice.id).await.unwrap();
+    assert_eq!(alice_after.len(), 1);
+    assert_eq!(alice_after[0].id, s_new.id);
+    assert_eq!(reopened.list_user_sessions(bob.id).await.unwrap().len(), 1);
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn custom_db_sync_sessions_v7_handles_raw_pre_v7_json_and_is_idempotent() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("sync_v7.db");
+
+    let alice = make_user("alice");
+    let now = utc_now_micros();
+    let created_at = now - time::Duration::hours(2);
+    let expires_at = now + time::Duration::days(29);
+
+    // Seed a raw pre-v7 JSON session directly in db-engine (no `id`, `user_agent`, or `last_seen_at`).
+    {
+        let engine = db_engine::Engine::open(&db_path).expect("open raw db-engine");
+        let legacy_json = serde_json::json!({
+            "token": "legacy-pre-v7-hash",
+            "user_id": alice.id,
+            "created_at": created_at.format(&time::format_description::well_known::Rfc3339).unwrap(),
+            "expires_at": expires_at.format(&time::format_description::well_known::Rfc3339).unwrap(),
+        });
+        engine
+            .set(
+                b"session:legacy-pre-v7-hash",
+                &serde_json::to_vec(&legacy_json).unwrap(),
+            )
+            .expect("write raw pre-v7 session");
+    }
+
+    let store = CustomDbStore::open(&db_path).expect("open");
+    store.put_user(alice.clone()).await.unwrap();
+    assert!(!store.is_session_v7_migrated().await.unwrap());
+
+    let canonical_pg = Session {
+        id: Uuid::new_v4(),
+        token: "legacy-pre-v7-hash".into(),
+        user_id: alice.id,
+        user_agent: None,
+        created_at,
+        last_seen_at: created_at,
+        expires_at: Some(expires_at),
+    };
+
+    let synced = store
+        .sync_sessions_for_migration_v7(vec![canonical_pg.clone()])
+        .await
+        .unwrap();
+    assert_eq!(synced, 1);
+    assert!(store.is_session_v7_migrated().await.unwrap());
+    assert_eq!(
+        store.get_session("legacy-pre-v7-hash".into()).await.unwrap(),
+        Some(canonical_pg.clone())
+    );
+    assert_eq!(
+        store.list_user_sessions(alice.id).await.unwrap(),
+        vec![canonical_pg.clone()]
+    );
+
+    // Second call is a no-op because `meta:session_v7_migrated` is recorded.
+    let synced_again = store.sync_sessions_for_migration_v7(vec![]).await.unwrap();
+    assert_eq!(synced_again, 0);
+    assert_eq!(
+        store.get_session("legacy-pre-v7-hash".into()).await.unwrap(),
+        Some(canonical_pg)
+    );
+    store.shutdown().await;
+}
+
+#[tokio::test]
+async fn custom_db_atomic_change_password_updates_hash_and_rotates_sessions() {
+    use messenger_server::models::UserCredentials;
+
+    let dir = tempdir().expect("tempdir");
+    let store = CustomDbStore::open(dir.path().join("change_pw.db")).expect("open");
+    let alice = make_user("alice");
+    let bob = make_user("bob");
+    store
+        .put_user_credentials(UserCredentials {
+            user: alice.clone(),
+            password_hash: Some("old-hash".into()),
+        })
+        .await
+        .unwrap();
+    store
+        .put_user_credentials(UserCredentials {
+            user: bob.clone(),
+            password_hash: Some("bob-hash".into()),
+        })
+        .await
+        .unwrap();
+
+    let now = utc_now_micros();
+    let old_a1 = Session {
+        id: Uuid::new_v4(),
+        token: "alice-old-1".into(),
+        user_id: alice.id,
+        user_agent: None,
+        created_at: now,
+        last_seen_at: now,
+        expires_at: Some(now + time::Duration::days(30)),
+    };
+    let old_a2 = Session {
+        id: Uuid::new_v4(),
+        token: "alice-old-2".into(),
+        user_id: alice.id,
+        user_agent: None,
+        created_at: now,
+        last_seen_at: now,
+        expires_at: Some(now + time::Duration::days(30)),
+    };
+    let bob_sess = Session {
+        id: Uuid::new_v4(),
+        token: "bob-keep".into(),
+        user_id: bob.id,
+        user_agent: None,
+        created_at: now,
+        last_seen_at: now,
+        expires_at: Some(now + time::Duration::days(30)),
+    };
+    store.put_session(old_a1.clone()).await.unwrap();
+    store.put_session(old_a2.clone()).await.unwrap();
+    store.put_session(bob_sess.clone()).await.unwrap();
+
+    let rotated = Session {
+        id: Uuid::new_v4(),
+        token: "alice-rotated".into(),
+        user_id: alice.id,
+        user_agent: Some("NewClient/1.0".into()),
+        created_at: now,
+        last_seen_at: now,
+        expires_at: Some(now + time::Duration::days(30)),
+    };
+
+    store
+        .change_password(
+            alice.id,
+            "new-hash".into(),
+            vec![old_a1.token.clone(), old_a2.token.clone()],
+            Some(rotated.clone()),
+        )
+        .await
+        .unwrap();
+
+    let creds = store
+        .get_user_credentials_by_username("alice".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(creds.password_hash.as_deref(), Some("new-hash"));
+    assert!(store.get_session(old_a1.token).await.unwrap().is_none());
+    assert!(store.get_session(old_a2.token).await.unwrap().is_none());
+    assert_eq!(
+        store.get_session(rotated.token.clone()).await.unwrap(),
+        Some(rotated.clone())
+    );
+    assert_eq!(
+        store.get_session(bob_sess.token.clone()).await.unwrap(),
+        Some(bob_sess)
+    );
+
+    // Missing user returns NotFound.
+    let err = store
+        .change_password(Uuid::new_v4(), "x".into(), vec![], None)
+        .await;
+    assert!(matches!(
+        err,
+        Err(messenger_server::storage::StorageError::NotFound(_))
+    ));
+    store.shutdown().await;
+}
+
+#[test]
+fn connection_hub_disconnect_user_and_except_session() {
+    let hub = ConnectionHub::new();
+    let alice = Uuid::new_v4();
+    let bob = Uuid::new_v4();
+
+    let (a1, _rx_a1, sh_a1) = hub.register_with_session(alice, "sess-keep");
+    let (_a2, _rx_a2, sh_a2) = hub.register_with_session(alice, "sess-drop-1");
+    let (_a3, _rx_a3, sh_a3) = hub.register_with_session(alice, "sess-drop-2");
+    let (b1, _rx_b1, sh_b1) = hub.register_with_session(bob, "bob-sess");
+
+    let dropped = hub.disconnect_user_except_session(alice, "sess-keep");
+    assert_eq!(dropped, 2);
+    assert!(!*sh_a1.borrow(), "kept session must remain open");
+    assert!(*sh_a2.borrow(), "non-kept session 1 must shut down");
+    assert!(*sh_a3.borrow(), "non-kept session 2 must shut down");
+    assert!(!*sh_b1.borrow(), "bob's session must be unaffected");
+    assert!(hub.is_online(alice));
+    assert!(hub.is_online(bob));
+
+    let dropped_all_alice = hub.disconnect_user(alice);
+    assert_eq!(dropped_all_alice, 1);
+    assert!(*sh_a1.borrow());
+    assert!(!hub.is_online(alice));
+    assert!(hub.is_online(bob));
+
+    hub.unregister(alice, a1);
+    hub.unregister(bob, b1);
+    assert!(!hub.is_online(bob));
+}
+
+#[test]
+fn extract_bearer_and_cookie_tokens_fail_closed_strictly() {
+    use axum::http::header::{AUTHORIZATION, COOKIE};
+    use axum::http::{HeaderMap, HeaderValue};
+    use messenger_server::routes::{
+        SESSION_COOKIE_NAME, extract_bearer_token, extract_cookie_token,
+    };
+
+    // Bearer: absent -> Ok(None)
+    let empty = HeaderMap::new();
+    assert_eq!(extract_bearer_token(&empty).unwrap(), None);
+
+    // Bearer: valid -> Ok(Some)
+    let mut valid_bearer = HeaderMap::new();
+    valid_bearer.insert(AUTHORIZATION, HeaderValue::from_static("Bearer tok_valid_123"));
+    assert_eq!(
+        extract_bearer_token(&valid_bearer).unwrap(),
+        Some("tok_valid_123".to_string())
+    );
+
+    // Bearer: duplicate headers -> Err
+    let mut dup_bearer = HeaderMap::new();
+    dup_bearer.append(AUTHORIZATION, HeaderValue::from_static("Bearer tok1"));
+    dup_bearer.append(AUTHORIZATION, HeaderValue::from_static("Bearer tok2"));
+    assert!(extract_bearer_token(&dup_bearer).is_err());
+
+    // Bearer: non-UTF8, non-Bearer, empty, whitespace, overlong (>256B) -> Err
+    let mut non_utf8 = HeaderMap::new();
+    non_utf8.insert(AUTHORIZATION, HeaderValue::from_bytes(b"Bearer \xff\xfe").unwrap());
+    assert!(extract_bearer_token(&non_utf8).is_err());
+
+    for bad in [
+        "Basic abc".to_string(),
+        "Bearer".to_string(),
+        "Bearer ".to_string(),
+        "Bearer  tok".to_string(),
+        "Bearer a b".to_string(),
+        format!("Bearer {}", "x".repeat(257)),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(AUTHORIZATION, HeaderValue::from_str(&bad).unwrap());
+        assert!(
+            extract_bearer_token(&h).is_err(),
+            "expected malformed bearer '{bad}' to fail closed"
+        );
+    }
+
+    // Cookie: absent or unrelated cookies -> Ok(None)
+    assert_eq!(extract_cookie_token(&empty).unwrap(), None);
+    let mut headers = HeaderMap::new();
+    headers.append(COOKIE, HeaderValue::from_static("theme=dark; lang=en"));
+    assert_eq!(extract_cookie_token(&headers).unwrap(), None);
+
+    // Cookie: single valid cookie -> Ok(Some)
+    headers.append(
+        COOKIE,
+        HeaderValue::from_str(&format!("foo=bar; {SESSION_COOKIE_NAME}=tok_abc123; baz=1"))
+            .unwrap(),
+    );
+    assert_eq!(
+        extract_cookie_token(&headers).unwrap(),
+        Some("tok_abc123".to_string())
+    );
+
+    // Cookie: empty/blank -> Err
+    let mut blank = HeaderMap::new();
+    blank.insert(
+        COOKIE,
+        HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}=   ")).unwrap(),
+    );
+    assert!(extract_cookie_token(&blank).is_err());
+
+    // Cookie: duplicate session cookies (including empty/malformed duplicates) -> Err
+    for dup_cookie in [
+        format!("{SESSION_COOKIE_NAME}=; {SESSION_COOKIE_NAME}=tok_valid"),
+        format!("{SESSION_COOKIE_NAME}=tok_valid; {SESSION_COOKIE_NAME}="),
+        format!("{SESSION_COOKIE_NAME}=tok1; {SESSION_COOKIE_NAME}=tok2"),
+        format!("{SESSION_COOKIE_NAME}=tok_valid; {SESSION_COOKIE_NAME}"),
+        format!("{SESSION_COOKIE_NAME}=a b"),
+        format!("{SESSION_COOKIE_NAME}={}", "x".repeat(257)),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(COOKIE, HeaderValue::from_str(&dup_cookie).unwrap());
+        assert!(
+            extract_cookie_token(&h).is_err(),
+            "expected malformed/duplicate cookie '{dup_cookie}' to fail closed"
+        );
+    }
+
+    // Cookie: duplicates spread across multiple Cookie headers -> Err
+    let mut multi_hdr = HeaderMap::new();
+    multi_hdr.append(
+        COOKIE,
+        HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}=tok1")).unwrap(),
+    );
+    multi_hdr.append(
+        COOKIE,
+        HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}=tok2")).unwrap(),
+    );
+    assert!(extract_cookie_token(&multi_hdr).is_err());
+}
+
+#[test]
+fn verify_cookie_csrf_enforces_headers_scheme_and_sfs_strictly() {
+    use axum::http::header::{HOST, ORIGIN};
+    use axum::http::{HeaderMap, HeaderValue, Method};
+    use messenger_server::routes::verify_cookie_csrf;
+
+    let https_only = vec!["https://app.example.com".to_string()];
+
+    // Duplicate Origin, Host, or Sec-Fetch-Site must fail closed.
+    let mut dup_origin = HeaderMap::new();
+    dup_origin.append(ORIGIN, HeaderValue::from_static("https://app.example.com"));
+    dup_origin.append(ORIGIN, HeaderValue::from_static("https://evil.example"));
+    dup_origin.insert(HOST, HeaderValue::from_static("app.example.com"));
+    assert!(verify_cookie_csrf(&Method::POST, &dup_origin, true, Some(&https_only)).is_err());
+
+    let mut dup_host = HeaderMap::new();
+    dup_host.insert(ORIGIN, HeaderValue::from_static("https://app.example.com"));
+    dup_host.append(HOST, HeaderValue::from_static("app.example.com"));
+    dup_host.append(HOST, HeaderValue::from_static("other.example.com"));
+    assert!(verify_cookie_csrf(&Method::POST, &dup_host, true, Some(&https_only)).is_err());
+
+    let mut dup_sfs = HeaderMap::new();
+    dup_sfs.insert(ORIGIN, HeaderValue::from_static("https://app.example.com"));
+    dup_sfs.insert(HOST, HeaderValue::from_static("app.example.com"));
+    dup_sfs.append("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    dup_sfs.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    assert!(verify_cookie_csrf(&Method::POST, &dup_sfs, true, Some(&https_only)).is_err());
+
+    // Reverse-proxy TLS (secure_cookies = true): http:// downgrade must be rejected even if Host matches.
+    let mut downgrade = HeaderMap::new();
+    downgrade.insert(ORIGIN, HeaderValue::from_static("http://app.example.com"));
+    downgrade.insert(HOST, HeaderValue::from_static("app.example.com"));
+    downgrade.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+    assert!(verify_cookie_csrf(&Method::POST, &downgrade, true, Some(&https_only)).is_err());
+
+    // Sec-Fetch-Site: same-site is rejected on Host fallback when ALLOWED_ORIGINS is unset...
+    let mut sfs_same_site_fallback = HeaderMap::new();
+    sfs_same_site_fallback.insert(ORIGIN, HeaderValue::from_static("http://app.example.com"));
+    sfs_same_site_fallback.insert(HOST, HeaderValue::from_static("app.example.com"));
+    sfs_same_site_fallback.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+    assert!(verify_cookie_csrf(&Method::POST, &sfs_same_site_fallback, false, None).is_err());
+
+    // ...but permitted when Origin is explicitly in ALLOWED_ORIGINS (cross-subdomain SPA).
+    let mut sfs_same_site_allowed = HeaderMap::new();
+    sfs_same_site_allowed.insert(ORIGIN, HeaderValue::from_static("https://app.example.com"));
+    sfs_same_site_allowed.insert(HOST, HeaderValue::from_static("api.example.com"));
+    sfs_same_site_allowed.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+    assert!(
+        verify_cookie_csrf(&Method::POST, &sfs_same_site_allowed, true, Some(&https_only)).is_ok()
+    );
+
+    // Sec-Fetch-Site: cross-site is ALWAYS rejected, even if Origin is allowlisted.
+    let mut sfs_cross = HeaderMap::new();
+    sfs_cross.insert(ORIGIN, HeaderValue::from_static("https://app.example.com"));
+    sfs_cross.insert(HOST, HeaderValue::from_static("app.example.com"));
+    sfs_cross.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    assert!(verify_cookie_csrf(&Method::POST, &sfs_cross, true, Some(&https_only)).is_err());
+}
+
+#[test]
+fn sanitize_user_agent_strips_zwj_variation_selectors_and_tags() {
+    use messenger_server::models::sanitize_user_agent;
+
+    // Invisible-only strings containing ZWJ, variation selectors, or Unicode tags return None.
+    assert_eq!(sanitize_user_agent(Some("\u{200D}\u{FE0F}\u{E0001}\u{E0061}")), None);
+    assert_eq!(sanitize_user_agent(Some("\u{FE00}\u{FE0F}\u{E0100}")), None);
+    // Visible strings have those invisible chars stripped cleanly.
+    assert_eq!(
+        sanitize_user_agent(Some("Mozilla\u{200D}/5.0\u{FE0F}\u{E0020}Firefox")),
+        Some("Mozilla/5.0Firefox".to_string())
+    );
 }

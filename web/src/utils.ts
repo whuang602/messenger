@@ -558,3 +558,87 @@ export function formatWsError(code: string, message: string): string {
   }
   return message || 'Request failed.'
 }
+
+export const MIN_PASSWORD_LEN = 8
+export const MAX_PASSWORD_LEN = 128
+
+/** Validates a new password against the server's length, byte-bound, NUL, and non-blank rules. */
+export function validateNewPassword(password: string): string | null {
+  if (password.includes('\0')) {
+    return 'Password must not contain NUL bytes.'
+  }
+  const bytes = utf8ByteLength(password)
+  if (bytes < MIN_PASSWORD_LEN) {
+    return `Password must be at least ${MIN_PASSWORD_LEN} characters.`
+  }
+  if (bytes > MAX_PASSWORD_LEN) {
+    return `Password must be at most ${MAX_PASSWORD_LEN} bytes.`
+  }
+  if (password.trim().length === 0) {
+    return 'Password must not be blank.'
+  }
+  return null
+}
+
+/**
+ * Turns a sanitized server `user_agent` string into a concise primary device/client label
+ * plus an optional raw detail line for power users.
+ */
+export function describeUserAgent(userAgent: string | null | undefined): {
+  label: string
+  detail: string | null
+} {
+  const raw = userAgent?.trim() ?? ''
+  if (!raw) {
+    return { label: 'Unknown device', detail: null }
+  }
+
+  // Non-browser clients (CLI, curl, custom agents) read best verbatim.
+  if (!raw.startsWith('Mozilla/')) {
+    return { label: raw, detail: null }
+  }
+
+  let browser = 'Web browser'
+  if (/Edg\//i.test(raw)) browser = 'Edge'
+  else if (/OPR\//i.test(raw)) browser = 'Opera'
+  else if (/Firefox\//i.test(raw)) browser = 'Firefox'
+  else if (/Chrome\//i.test(raw) || /CriOS\//i.test(raw)) browser = 'Chrome'
+  else if (/Safari\//i.test(raw)) browser = 'Safari'
+
+  let os = ''
+  if (/iPhone|iPad|iPod/i.test(raw)) os = 'iOS'
+  else if (/Android/i.test(raw)) os = 'Android'
+  else if (/Mac OS X|Macintosh/i.test(raw)) os = 'macOS'
+  else if (/Windows/i.test(raw)) os = 'Windows'
+  else if (/CrOS/i.test(raw)) os = 'ChromeOS'
+  else if (/Linux/i.test(raw)) os = 'Linux'
+
+  const label = os ? `${browser} on ${os}` : browser
+  return { label, detail: raw }
+}
+
+/** Concise human-friendly timestamp for session created/last-seen metadata. */
+export function formatSessionTimestamp(iso: string, now: Date = new Date()): string {
+  const date = new Date(iso)
+  const ms = date.getTime()
+  if (Number.isNaN(ms)) return '—'
+
+  const diffMs = now.getTime() - ms
+  if (diffMs >= 0 && diffMs < 60_000) {
+    return 'Just now'
+  }
+  if (diffMs >= 60_000 && diffMs < 60 * 60_000) {
+    return `${Math.floor(diffMs / 60_000)}m ago`
+  }
+  if (isSameCalendarDay(date, now)) {
+    return `Today, ${formatTimeShort(iso)}`
+  }
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  if (isSameCalendarDay(date, yesterday)) {
+    return `Yesterday, ${formatTimeShort(iso)}`
+  }
+  if (date.getFullYear() === now.getFullYear()) {
+    return date.toLocaleDateString([], { month: 'short', day: 'numeric' }) + `, ${formatTimeShort(iso)}`
+  }
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
+}

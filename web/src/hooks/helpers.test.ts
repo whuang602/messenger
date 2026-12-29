@@ -3,14 +3,15 @@ import { afterEach, describe, it } from 'node:test'
 import { ApiClientError } from '../api.ts'
 import type { Conversation, Message } from '../types.ts'
 import {
+  LEGACY_STORAGE_SESSION,
   STORAGE_SERVER_URL,
-  STORAGE_SESSION,
   applyLatestMessage,
+  createTabId,
   errorMessage,
   isUnauthorized,
-  loadSavedSession,
   omitKey,
-  parseSession,
+  parseAuthSyncEvent,
+  purgeLegacyStoredSession,
   readStoredServerUrl,
 } from './helpers.ts'
 
@@ -73,36 +74,85 @@ afterEach(() => {
 })
 
 describe('hooks/helpers', () => {
-  it('parses valid sessions and rejects malformed or incomplete JSON', () => {
-    const valid = {
-      token: 'tok-1',
-      user: { id: 'u1', username: 'alice', created_at: '2026-01-01T00:00:00Z' },
-      serverUrl: 'https://chat.example.com',
-    }
-    assert.deepEqual(parseSession(JSON.stringify(valid)), valid)
-    assert.equal(parseSession(null), null)
-    assert.equal(parseSession('{not-json'), null)
-    assert.equal(parseSession(JSON.stringify({ ...valid, token: '' })), null)
-    assert.equal(parseSession(JSON.stringify({ ...valid, user: { username: 'alice' } })), null)
-    assert.equal(parseSession(JSON.stringify({ ...valid, serverUrl: 42 })), null)
-  })
-
-  it('loads saved session only when serverUrl matches and discards mismatched entries', () => {
-    const saved = {
-      token: 'tok-1',
-      user: { id: 'u1', username: 'alice', created_at: '2026-01-01T00:00:00Z' },
-      serverUrl: 'https://a.example.com',
-    }
+  it('purges legacy messenger.session tokens from localStorage and sessionStorage without touching server URL', () => {
     const localStorage = makeStorage({
-      [STORAGE_SESSION]: JSON.stringify(saved),
+      [LEGACY_STORAGE_SESSION]: JSON.stringify({ token: 'old-secret-token' }),
       [STORAGE_SERVER_URL]: 'https://a.example.com///',
     })
-    ;(globalThis as { window?: unknown }).window = { localStorage }
+    const sessionStorage = makeStorage({
+      [LEGACY_STORAGE_SESSION]: JSON.stringify({ token: 'old-session-token' }),
+    })
+    ;(globalThis as { window?: unknown }).window = { localStorage, sessionStorage }
 
     assert.equal(readStoredServerUrl(), 'https://a.example.com')
-    assert.deepEqual(loadSavedSession('https://a.example.com'), saved)
-    assert.equal(loadSavedSession('https://b.example.com'), null)
-    assert.equal(localStorage.getItem(STORAGE_SESSION), null)
+    purgeLegacyStoredSession()
+    assert.equal(localStorage.getItem(LEGACY_STORAGE_SESSION), null)
+    assert.equal(sessionStorage.getItem(LEGACY_STORAGE_SESSION), null)
+    assert.equal(readStoredServerUrl(), 'https://a.example.com')
+  })
+
+  it('parses valid non-secret cross-tab auth sync events from strings and objects and rejects malformed input', () => {
+    const loginEvent = {
+      kind: 'login' as const,
+      serverUrl: '',
+      senderId: 'tab-1',
+      ts: 1700000000000,
+    }
+    const logoutEvent = {
+      kind: 'logout' as const,
+      serverUrl: 'https://chat.example.com',
+      senderId: 'tab-2',
+      ts: 1700000000100,
+    }
+    const rotatingEvent = {
+      kind: 'session_rotating' as const,
+      serverUrl: '',
+      senderId: 'tab-3',
+      ts: 1700000000150,
+    }
+    const rotatedEvent = {
+      kind: 'session_rotated' as const,
+      serverUrl: '',
+      senderId: 'tab-3',
+      ts: 1700000000200,
+    }
+    const abortedEvent = {
+      kind: 'session_rotation_aborted' as const,
+      serverUrl: '',
+      senderId: 'tab-3',
+      ts: 1700000000250,
+    }
+
+    assert.deepEqual(parseAuthSyncEvent(loginEvent), loginEvent)
+    assert.deepEqual(parseAuthSyncEvent(JSON.stringify(logoutEvent)), logoutEvent)
+    assert.deepEqual(parseAuthSyncEvent(JSON.stringify(rotatingEvent)), rotatingEvent)
+    assert.deepEqual(parseAuthSyncEvent(JSON.stringify(rotatedEvent)), rotatedEvent)
+    assert.deepEqual(parseAuthSyncEvent(JSON.stringify(abortedEvent)), abortedEvent)
+
+    // Strips any unexpected extra properties so secrets are never propagated.
+    assert.deepEqual(
+      parseAuthSyncEvent({ ...loginEvent, token: 'should-be-dropped' }),
+      loginEvent,
+    )
+    assert.deepEqual(
+      parseAuthSyncEvent({ ...rotatingEvent, token: 'should-be-dropped' }),
+      rotatingEvent,
+    )
+
+    assert.equal(parseAuthSyncEvent(null), null)
+    assert.equal(parseAuthSyncEvent(''), null)
+    assert.equal(parseAuthSyncEvent('{not-json'), null)
+    assert.equal(parseAuthSyncEvent({ ...loginEvent, kind: 'unknown' }), null)
+    assert.equal(parseAuthSyncEvent({ ...loginEvent, senderId: '' }), null)
+    assert.equal(parseAuthSyncEvent({ ...loginEvent, serverUrl: 42 }), null)
+    assert.equal(parseAuthSyncEvent({ ...loginEvent, ts: Number.NaN }), null)
+  })
+
+  it('creates unique non-empty tab identifiers', () => {
+    const a = createTabId()
+    const b = createTabId()
+    assert.ok(a.length > 0)
+    assert.notEqual(a, b)
   })
 
   it('omits keys without cloning when absent', () => {

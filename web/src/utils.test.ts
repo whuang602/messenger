@@ -8,10 +8,12 @@ import {
   MAX_GROUP_NAME_CHARS,
   MAX_GROUP_SELECTABLE_PEERS,
   conversationDisplayName,
+  describeUserAgent,
   formatBytes,
   formatConversationPreview,
   formatDateDivider,
   formatRelativeDate,
+  formatSessionTimestamp,
   formatUserError,
   formatWsError,
   groupNameFor,
@@ -32,6 +34,7 @@ import {
   upsertConversation,
   utf8ByteLength,
   validateGroupName,
+  validateNewPassword,
 } from './utils.ts'
 
 function msg(partial: Partial<UiMessage> & { id: string; seq: number }): UiMessage {
@@ -547,5 +550,45 @@ describe('error formatting helpers', () => {
     assert.match(formatWsError('storage_quota_exceeded', 'full'), /storage quota/i)
     assert.equal(formatWsError('forbidden', 'Not a member'), 'Not a member')
     assert.equal(formatWsError('unknown', ''), 'Request failed.')
+  })
+})
+
+describe('security display and password validation helpers', () => {
+  it('validates new passwords against length, byte cap, blank, and NUL rules', () => {
+    assert.equal(validateNewPassword('correct-horse-battery'), null)
+    assert.match(validateNewPassword('short') ?? '', /at least 8/i)
+    assert.match(validateNewPassword('        ') ?? '', /blank/i)
+    assert.match(validateNewPassword('a'.repeat(129)) ?? '', /at most 128/i)
+    assert.match(validateNewPassword('pass\0word123') ?? '', /NUL/i)
+  })
+
+  it('describes browser and CLI user agents cleanly', () => {
+    assert.deepEqual(describeUserAgent(null), { label: 'Unknown device', detail: null })
+    assert.deepEqual(describeUserAgent('   '), { label: 'Unknown device', detail: null })
+    assert.deepEqual(describeUserAgent('messenger-cli/0.1.0'), {
+      label: 'messenger-cli/0.1.0',
+      detail: null,
+    })
+
+    const chromeMac =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'
+    assert.deepEqual(describeUserAgent(chromeMac), {
+      label: 'Chrome on macOS',
+      detail: chromeMac,
+    })
+
+    const firefoxLinux = 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0'
+    assert.deepEqual(describeUserAgent(firefoxLinux), {
+      label: 'Firefox on Linux',
+      detail: firefoxLinux,
+    })
+  })
+
+  it('formats session timestamps cleanly for recent, today, yesterday, and invalid inputs', () => {
+    const now = new Date('2026-12-29T12:00:00Z')
+    assert.equal(formatSessionTimestamp('2026-12-29T11:59:45Z', now), 'Just now')
+    assert.equal(formatSessionTimestamp('2026-12-29T11:45:00Z', now), '15m ago')
+    assert.match(formatSessionTimestamp('2026-12-29T08:00:00Z', now), /^Today,/)
+    assert.equal(formatSessionTimestamp('not-a-date', now), '—')
   })
 })

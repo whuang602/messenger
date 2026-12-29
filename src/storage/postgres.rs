@@ -167,34 +167,200 @@ impl PostgresStore {
             .collect())
     }
 
+    pub async fn update_user_password(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+    ) -> StorageResult<Option<UserCredentials>> {
+        let row = sqlx::query(
+            "UPDATE users
+             SET password_hash = $2
+             WHERE id = $1
+             RETURNING id, username, password_hash, created_at",
+        )
+        .bind(user_id)
+        .bind(password_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| UserCredentials {
+            user: User {
+                id: r.get("id"),
+                username: r.get("username"),
+                created_at: r.get("created_at"),
+            },
+            password_hash: r.get("password_hash"),
+        }))
+    }
+
+    /// Atomically verifies that `caller_token_hash` is still an active, unexpired session
+    /// for `user_id` and that `users.password_hash` still equals `expected_password_hash`,
+    /// then updates `users.password_hash`, revokes all existing sessions for `user_id`, and
+    /// optionally inserts a rotated replacement session inside a single PostgreSQL transaction.
+    ///
+    /// Returns `Ok(None)` (rolling back the transaction) if the caller's session was revoked
+    /// or expired, or if `users.password_hash` no longer matches `expected_password_hash`.
+    /// Otherwise returns `Ok(Some(deleted_tokens))`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn change_password_and_rotate_sessions(
+        &self,
+        user_id: Uuid,
+        caller_token_hash: &str,
+        expected_password_hash: &str,
+        new_password_hash: &str,
+        new_session: Option<&Session>,
+        now: OffsetDateTime,
+        idle_cutoff: Option<OffsetDateTime>,
+    ) -> StorageResult<Option<Vec<String>>> {
+        if let Some(session) = new_session
+            && session.user_id != user_id
+        {
+            return Err(StorageError::InvalidInput(
+                "rotated session user_id must match target user".into(),
+            ));
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        let update_res = sqlx::query(
+            "UPDATE users
+             SET password_hash = $2
+             WHERE id = $1 AND password_hash = $3",
+        )
+        .bind(user_id)
+        .bind(new_password_hash)
+        .bind(expected_password_hash)
+        .execute(&mut *tx)
+        .await?;
+
+        if update_res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let caller_session_ok = sqlx::query(
+            "SELECT 1
+             FROM sessions
+             WHERE token = $1
+               AND user_id = $2
+               AND expires_at > $3
+               AND ($4::timestamptz IS NULL OR last_seen_at > $4)
+             FOR UPDATE",
+        )
+        .bind(caller_token_hash)
+        .bind(user_id)
+        .bind(now)
+        .bind(idle_cutoff)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if caller_session_ok.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let deleted_rows = sqlx::query(
+            "DELETE FROM sessions
+             WHERE user_id = $1
+             RETURNING token",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut deleted_tokens: Vec<String> =
+            deleted_rows.into_iter().map(|row| row.get("token")).collect();
+        deleted_tokens.sort();
+
+        if let Some(session) = new_session {
+            let expires_at = session
+                .expires_at
+                .unwrap_or_else(|| session.created_at + time::Duration::days(30));
+            sqlx::query(
+                "INSERT INTO sessions (id, token, user_id, user_agent, created_at, last_seen_at, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(session.id)
+            .bind(&session.token)
+            .bind(session.user_id)
+            .bind(&session.user_agent)
+            .bind(session.created_at)
+            .bind(session.last_seen_at)
+            .bind(expires_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(Some(deleted_tokens))
+    }
+
     pub async fn create_session(&self, session: &Session) -> StorageResult<()> {
         let expires_at = session
             .expires_at
             .unwrap_or_else(|| session.created_at + time::Duration::days(30));
         sqlx::query(
-            "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO sessions (id, token, user_id, user_agent, created_at, last_seen_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
+        .bind(session.id)
         .bind(&session.token)
         .bind(session.user_id)
+        .bind(&session.user_agent)
         .bind(session.created_at)
+        .bind(session.last_seen_at)
         .bind(expires_at)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
+    /// Inserts a session only when `users.password_hash` for `session.user_id` still
+    /// matches `expected_password_hash`, preventing a concurrent login verified
+    /// against an old password from minting a post-password-change session.
+    pub async fn create_session_if_password_hash_matches(
+        &self,
+        session: &Session,
+        expected_password_hash: &str,
+    ) -> StorageResult<bool> {
+        let expires_at = session
+            .expires_at
+            .unwrap_or_else(|| session.created_at + time::Duration::days(30));
+        let res = sqlx::query(
+            "INSERT INTO sessions (id, token, user_id, user_agent, created_at, last_seen_at, expires_at)
+             SELECT $1, $2, u.id, $3, $4, $5, $6
+             FROM users u
+             WHERE u.id = $7 AND u.password_hash = $8",
+        )
+        .bind(session.id)
+        .bind(&session.token)
+        .bind(&session.user_agent)
+        .bind(session.created_at)
+        .bind(session.last_seen_at)
+        .bind(expires_at)
+        .bind(session.user_id)
+        .bind(expected_password_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
     pub async fn get_session(&self, token: &str) -> StorageResult<Option<Session>> {
         let row = sqlx::query(
-            "SELECT token, user_id, created_at, expires_at FROM sessions WHERE token = $1",
+            "SELECT id, token, user_id, user_agent, created_at, last_seen_at, expires_at
+             FROM sessions
+             WHERE token = $1",
         )
         .bind(token)
         .fetch_optional(&self.pool)
         .await?;
 
         Ok(row.map(|r| Session {
+            id: r.get("id"),
             token: r.get("token"),
             user_id: r.get("user_id"),
+            user_agent: r.get("user_agent"),
             created_at: r.get("created_at"),
+            last_seen_at: r.get("last_seen_at"),
             expires_at: r.get("expires_at"),
         }))
     }
@@ -207,19 +373,146 @@ impl PostgresStore {
         Ok(())
     }
 
-    /// Deletes all sessions whose `expires_at` is at or before `now`, returning
-    /// the number of rows removed.
-    pub async fn delete_expired_sessions(&self, now: OffsetDateTime) -> StorageResult<u64> {
-        let res = sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
-        Ok(res.rows_affected())
+    /// Deletes a single session owned by `user_id` identified by public `session_id`,
+    /// returning its deleted `token` hash if found.
+    pub async fn delete_session_by_id(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+    ) -> StorageResult<Option<String>> {
+        let row = sqlx::query(
+            "DELETE FROM sessions
+             WHERE id = $1 AND user_id = $2
+             RETURNING token",
+        )
+        .bind(session_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.get("token")))
+    }
+
+    /// Deletes all sessions owned by `user_id` (optionally preserving `except_token_hash`),
+    /// returning the deleted `token` hashes sorted ascending for deterministic processing.
+    pub async fn delete_user_sessions(
+        &self,
+        user_id: Uuid,
+        except_token_hash: Option<&str>,
+    ) -> StorageResult<Vec<String>> {
+        let rows = match except_token_hash {
+            Some(keep) => {
+                sqlx::query(
+                    "DELETE FROM sessions
+                     WHERE user_id = $1 AND token <> $2
+                     RETURNING token",
+                )
+                .bind(user_id)
+                .bind(keep)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "DELETE FROM sessions
+                     WHERE user_id = $1
+                     RETURNING token",
+                )
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        let mut tokens: Vec<String> = rows.into_iter().map(|r| r.get("token")).collect();
+        tokens.sort();
+        Ok(tokens)
+    }
+
+    /// Monotonically advances `last_seen_at` for an active session.
+    /// Returns `true` if a row was updated.
+    pub async fn touch_session(
+        &self,
+        token: &str,
+        last_seen_at: OffsetDateTime,
+    ) -> StorageResult<bool> {
+        let res = sqlx::query(
+            "UPDATE sessions
+             SET last_seen_at = $2
+             WHERE token = $1 AND last_seen_at < $2",
+        )
+        .bind(token)
+        .bind(last_seen_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Lists all sessions owned by `user_id` sorted newest-first.
+    pub async fn list_user_sessions(&self, user_id: Uuid) -> StorageResult<Vec<Session>> {
+        let rows = sqlx::query(
+            "SELECT id, token, user_id, user_agent, created_at, last_seen_at, expires_at
+             FROM sessions
+             WHERE user_id = $1
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| Session {
+                id: r.get("id"),
+                token: r.get("token"),
+                user_id: r.get("user_id"),
+                user_agent: r.get("user_agent"),
+                created_at: r.get("created_at"),
+                last_seen_at: r.get("last_seen_at"),
+                expires_at: r.get("expires_at"),
+            })
+            .collect())
+    }
+
+    /// Deletes all sessions whose `expires_at` is at or before `now` (or whose
+    /// `last_seen_at` is at or before `idle_cutoff` when set), returning the
+    /// deleted `token` hashes sorted ascending so `db-engine` can mirror the exact set.
+    pub async fn delete_expired_sessions(
+        &self,
+        now: OffsetDateTime,
+        idle_cutoff: Option<OffsetDateTime>,
+    ) -> StorageResult<Vec<String>> {
+        let rows = match idle_cutoff {
+            Some(cutoff) => {
+                sqlx::query(
+                    "DELETE FROM sessions
+                     WHERE expires_at <= $1 OR last_seen_at <= $2
+                     RETURNING token",
+                )
+                .bind(now)
+                .bind(cutoff)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "DELETE FROM sessions
+                     WHERE expires_at <= $1
+                     RETURNING token",
+                )
+                .bind(now)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        let mut tokens: Vec<String> = rows.into_iter().map(|r| r.get("token")).collect();
+        tokens.sort();
+        Ok(tokens)
     }
 
     pub async fn list_sessions(&self) -> StorageResult<Vec<Session>> {
         let rows = sqlx::query(
-            "SELECT token, user_id, created_at, expires_at FROM sessions ORDER BY created_at ASC, token ASC",
+            "SELECT id, token, user_id, user_agent, created_at, last_seen_at, expires_at
+             FROM sessions
+             ORDER BY created_at ASC, token ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -227,9 +520,12 @@ impl PostgresStore {
         Ok(rows
             .into_iter()
             .map(|r| Session {
+                id: r.get("id"),
                 token: r.get("token"),
                 user_id: r.get("user_id"),
+                user_agent: r.get("user_agent"),
                 created_at: r.get("created_at"),
+                last_seen_at: r.get("last_seen_at"),
                 expires_at: r.get("expires_at"),
             })
             .collect())
@@ -1662,7 +1958,9 @@ impl PostgresStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> StorageResult<Vec<Session>> {
         let rows = sqlx::query(
-            "SELECT token, user_id, created_at, expires_at FROM sessions ORDER BY created_at ASC, token ASC",
+            "SELECT id, token, user_id, user_agent, created_at, last_seen_at, expires_at
+             FROM sessions
+             ORDER BY created_at ASC, token ASC",
         )
         .fetch_all(&mut **tx)
         .await?;
@@ -1670,9 +1968,12 @@ impl PostgresStore {
         Ok(rows
             .into_iter()
             .map(|r| Session {
+                id: r.get("id"),
                 token: r.get("token"),
                 user_id: r.get("user_id"),
+                user_agent: r.get("user_agent"),
                 created_at: r.get("created_at"),
+                last_seen_at: r.get("last_seen_at"),
                 expires_at: r.get("expires_at"),
             })
             .collect())

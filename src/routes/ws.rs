@@ -68,24 +68,36 @@ pub async fn ws_handler(
     Query(query): Query<WsQuery>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
-    let (user, token_hash, expires_at) = if let Some(raw_token) = extract_bearer_token(&headers) {
-        state.authenticate_session(&raw_token).await?
-    } else if let Some(ticket) = query
-        .ticket
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-    {
-        state.consume_ws_ticket(&ticket).await?
-    } else {
-        return Err(AppError::Unauthorized(
-            "missing Authorization: Bearer <token> or single-use ?ticket=".into(),
-        ));
-    };
+    let (user, token_hash, absolute_expires_at, last_seen_at) =
+        if let Some(raw_token) = extract_bearer_token(&headers)? {
+            let (user, _session_id, token_hash, absolute_expires_at, last_seen_at) =
+                state.authenticate_session(&raw_token).await?;
+            (user, token_hash, absolute_expires_at, last_seen_at)
+        } else if let Some(ticket) = query
+            .ticket
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+        {
+            state.consume_ws_ticket(&ticket).await?
+        } else {
+            return Err(AppError::Unauthorized(
+                "missing Authorization: Bearer <token> or single-use ?ticket=".into(),
+            ));
+        };
 
     Ok(ws
         .max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, user, token_hash, expires_at)))
+        .on_upgrade(move |socket| {
+            handle_socket(
+                socket,
+                state,
+                user,
+                token_hash,
+                absolute_expires_at,
+                last_seen_at,
+            )
+        }))
 }
 
 async fn handle_socket(
@@ -93,7 +105,8 @@ async fn handle_socket(
     state: AppState,
     user: User,
     session_token_hash: String,
-    expires_at: OffsetDateTime,
+    mut absolute_expires_at: Option<OffsetDateTime>,
+    mut last_seen_at: OffsetDateTime,
 ) {
     let user_id = user.id;
     let (mut ws_sender, mut ws_receiver) = socket.split();
@@ -126,9 +139,11 @@ async fn handle_socket(
     // Re-verify session existence and expiry AFTER registering in the hub so a logout
     // racing the HTTP 101 upgrade cannot leave a revoked socket open.
     let session_valid = match state.store.get_session(&session_token_hash).await {
-        Ok(Some(session)) => session
-            .expires_at
-            .is_some_and(|exp| exp > utc_now_micros()),
+        Ok(Some(session)) => {
+            absolute_expires_at = session.expires_at;
+            last_seen_at = last_seen_at.max(session.last_seen_at);
+            !state.session_is_expired(&session, utc_now_micros())
+        }
         Ok(None) => false,
         Err(err) => {
             tracing::warn!(
@@ -140,7 +155,22 @@ async fn handle_socket(
             false
         }
     };
-    if !session_valid || expires_at <= utc_now_micros() || *hub_shutdown_rx.borrow() {
+    let Some(mut effective_expires) =
+        state.session_effective_expires_at(absolute_expires_at, last_seen_at)
+    else {
+        let _ = send_frame(
+            &mut ws_sender,
+            &ServerWsMessage::Error {
+                client_msg_id: None,
+                code: "unauthorized".into(),
+                message: "session expired or revoked".into(),
+            },
+        )
+        .await;
+        close_ws_sink(&mut ws_sender).await;
+        return;
+    };
+    if !session_valid || effective_expires <= utc_now_micros() || *hub_shutdown_rx.borrow() {
         let _ = send_frame(
             &mut ws_sender,
             &ServerWsMessage::Error {
@@ -167,14 +197,14 @@ async fn handle_socket(
     // 2. Deliver any pending undelivered messages stored while the user was offline.
     // Only mark delivered AFTER the frame has been successfully written to the socket.
     let mut already_delivered = HashSet::<Uuid>::new();
-    if *hub_shutdown_rx.borrow() || expires_at <= utc_now_micros() {
+    if *hub_shutdown_rx.borrow() || effective_expires <= utc_now_micros() {
         close_ws_sink(&mut ws_sender).await;
         return;
     }
     match state.store.list_undelivered_messages(user_id).await {
         Ok(pending) => {
             for msg in pending {
-                if *hub_shutdown_rx.borrow() || expires_at <= utc_now_micros() {
+                if *hub_shutdown_rx.borrow() || effective_expires <= utc_now_micros() {
                     close_ws_sink(&mut ws_sender).await;
                     return;
                 }
@@ -227,6 +257,7 @@ async fn handle_socket(
     let start = Instant::now();
     let last_seen_ms = Arc::new(AtomicU64::new(0));
     let (local_shutdown_tx, local_shutdown_rx) = watch::channel(false);
+    let (expires_tx, expires_rx) = watch::channel(effective_expires);
 
     // 3. Sequential per-connection command worker so disconnecting mid-send never aborts
     // an in-flight Postgres + db-engine write, while keeping message & read-cursor ordering
@@ -234,6 +265,7 @@ async fn handle_socket(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<PendingCommand>(INBOUND_SEND_QUEUE_CAPACITY);
     let worker_state = state.clone();
     let mut worker_hub_shutdown = hub_shutdown_rx.clone();
+    let worker_token_hash = session_token_hash;
     tokio::spawn(async move {
         loop {
             let cmd = tokio::select! {
@@ -244,8 +276,23 @@ async fn handle_socket(
                     None => break,
                 },
             };
-            if *worker_hub_shutdown.borrow() || expires_at <= utc_now_micros() {
+            let now = utc_now_micros();
+            if *worker_hub_shutdown.borrow() || effective_expires <= now {
                 break;
+            }
+            // Touch active WebSocket-only sessions on user-initiated SendMessage / MarkRead
+            // frames (never on Ping / Pong heartbeats) and advance the live expiry deadline.
+            if let Some(new_last_seen) = worker_state
+                .maybe_touch_session(user_id, &worker_token_hash, last_seen_at, now)
+                .await
+            {
+                last_seen_at = new_last_seen;
+                if let Some(new_effective) = worker_state
+                    .session_effective_expires_at(absolute_expires_at, last_seen_at)
+                {
+                    effective_expires = new_effective;
+                    let _ = expires_tx.send(effective_expires);
+                }
             }
             match cmd {
                 PendingCommand::SendMessage {
@@ -325,6 +372,7 @@ async fn handle_socket(
     let mut writer_hub_shutdown = hub_shutdown_rx.clone();
     let writer_last_seen = Arc::clone(&last_seen_ms);
     let writer_shutdown_tx = local_shutdown_tx.clone();
+    let writer_expires_rx = expires_rx.clone();
     let writer_task = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -353,7 +401,7 @@ async fn handle_socket(
                         already_delivered.clear();
                         cleared_dedup = true;
                     }
-                    if expires_at <= utc_now_micros() {
+                    if *writer_expires_rx.borrow() <= utc_now_micros() {
                         tracing::info!(user_id = %user_id, conn_id, "closing websocket after session expiry");
                         break;
                     }
@@ -404,6 +452,7 @@ async fn handle_socket(
     let mut reader_hub_shutdown = hub_shutdown_rx;
     let reader_last_seen = Arc::clone(&last_seen_ms);
     let reader_shutdown_tx = local_shutdown_tx;
+    let reader_expires_rx = expires_rx;
     let reader_task = tokio::spawn(async move {
         loop {
             let next_msg = tokio::select! {
@@ -415,7 +464,7 @@ async fn handle_socket(
                 _ = wait_shutdown(&mut reader_hub_shutdown) => break,
             };
 
-            if expires_at <= utc_now_micros() {
+            if *reader_expires_rx.borrow() <= utc_now_micros() {
                 tracing::info!(user_id = %user_id, conn_id, "closing websocket reader after session expiry");
                 break;
             }

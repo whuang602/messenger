@@ -10,7 +10,7 @@ cargo install --path . --bin messenger
 
 ## Authentication & Profiles
 
-Sessions are stored per named profile in owner-only `0600` files under `~/.config/messenger/profiles/` (atomic writes, symlink/permission checks on load).
+Sessions are stored per named profile in owner-only `0600` files under `~/.config/messenger/sessions/` (atomic writes, symlink/permission checks on load).
 
 Passwords and registration invite codes are **never** accepted as CLI arguments (rejected to prevent exposure via `ps`/shell history). Supply passwords via:
 - Interactive hidden terminal prompt (default; disables echo via `stty` and restores it cleanly on exit or Ctrl-C/`SIGTERM`)
@@ -29,7 +29,19 @@ MESSENGER_INVITE_CODE="..." messenger --server https://127.0.0.1:8080 --profile 
 messenger --server https://127.0.0.1:8080 --profile bob register bob --invite-code-file ~/.config/messenger/invite.txt
 messenger --server https://127.0.0.1:8080 --ca-cert ./ca.pem --profile alice login alice
 messenger --profile alice logout
+messenger --profile alice logout --all --keep-current
+messenger --profile alice logout --all
+messenger --profile alice sessions
+messenger --profile alice sessions revoke <session-id>
+messenger --profile alice change-password
+messenger --profile alice change-password --logout-all
 ```
+
+### Session Management & Password Changes
+
+- `messenger sessions` lists all active sessions (`ID`, `CURRENT`, `LAST SEEN`, `CREATED`, `EXPIRES`, `CLIENT`) without exposing raw tokens or token hashes; `messenger sessions revoke <session-id>` revokes a single session (and removes the local profile file if you revoke the current session).
+- `messenger logout --all` revokes every active session and removes the local profile; add `--keep-current` to revoke all other devices while keeping the current CLI profile active.
+- `messenger change-password` reads the current and new passwords securely via hidden terminal prompt, `MESSENGER_CURRENT_PASSWORD` / `MESSENGER_NEW_PASSWORD`, `--password-stdin` (current password on line 1, new password on line 2), or `--current-password-file` / `--new-password-file`. By default it rotates the current session token and atomically updates the `0600` local profile file; pass `--logout-all` to revoke every session and remove the local profile.
 
 ### TLS Pinning & Cleartext Warnings
 
@@ -92,6 +104,7 @@ Admin endpoints require `ADMIN_TOKEN` (supplied via `ADMIN_TOKEN`, `--admin-toke
 messenger --profile alice health
 ADMIN_TOKEN="..." messenger --server http://127.0.0.1:8080 admin validation
 ADMIN_TOKEN="..." messenger --server http://127.0.0.1:8080 admin audit
+ADMIN_TOKEN="..." messenger --server http://127.0.0.1:8080 admin revoke-sessions @bob
 ```
 
-Add `--json` to any command for machine-readable output (sensitive bearer tokens are omitted from `register`/`login` JSON output).
+Add `--json` to any command for machine-readable output (sensitive bearer tokens are omitted from `register`/`login`/`change-password` JSON output).

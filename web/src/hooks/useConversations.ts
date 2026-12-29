@@ -52,12 +52,12 @@ export interface ConversationsController {
     convId: string,
     lastReadSeq: number,
     currentUserId: string,
-    token: string,
+    token: string | null,
   ) => void
   applyConversationUpdated: (incoming: Conversation) => void
   applyConversationRemoved: (convId: string) => void
-  refreshDirectoryOnly: (token: string, signal?: AbortSignal) => Promise<boolean>
-  refreshDirectoryAndConversations: (token: string, signal?: AbortSignal) => Promise<boolean>
+  refreshDirectoryOnly: (token: string | null, signal?: AbortSignal) => Promise<boolean>
+  refreshDirectoryAndConversations: (token: string | null, signal?: AbortSignal) => Promise<boolean>
   handleRefreshDirectory: () => Promise<void>
   handleRefreshDirectoryOnly: () => Promise<void>
   handleSelectConversation: (convId: string) => void
@@ -224,7 +224,7 @@ export function useConversations({
 
   /** Refreshes only the user directory (never touches conversations). */
   const refreshDirectoryOnly = useCallback(
-    async (token: string, signal?: AbortSignal): Promise<boolean> => {
+    async (token: string | null, signal?: AbortSignal): Promise<boolean> => {
       const epoch = sessionEpochRef.current
       try {
         const sig = signal ?? sessionAbortRef.current.signal
@@ -241,7 +241,7 @@ export function useConversations({
   )
 
   const refreshDirectoryAndConversations = useCallback(
-    async (token: string, signal?: AbortSignal): Promise<boolean> => {
+    async (token: string | null, signal?: AbortSignal): Promise<boolean> => {
       const epoch = sessionEpochRef.current
       const snapshotGen = convMutationGenRef.current
       try {
@@ -252,7 +252,7 @@ export function useConversations({
           api.listConversations(token, sig),
         ])
         if (epoch !== sessionEpochRef.current || signal?.aborted) return false
-        updateSessionUser(token, me)
+        updateSessionUser(me)
         setUsers(allUsers)
 
         const fetchedById = new Map(convs.map((c) => [c.id, c]))
@@ -428,7 +428,7 @@ export function useConversations({
   )
 
   const applyReadUpdated = useCallback(
-    (cid: string, lastReadSeq: number, currentUserId: string, token: string) => {
+    (cid: string, lastReadSeq: number, currentUserId: string, token: string | null) => {
       const conv = conversationsRef.current.find((c) => c.id === cid)
       const prevSent = lastSentReadSeqRef.current.get(cid) ?? 0
       const effectiveReadSeq = Math.max(prevSent, conv?.last_read_seq ?? 0, lastReadSeq)

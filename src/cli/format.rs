@@ -5,7 +5,10 @@ use time::{OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use crate::cli::client::HealthStatus;
-use crate::models::{Conversation, ConversationKind, ConversationSummary, Message, User};
+use crate::models::{
+    Conversation, ConversationKind, ConversationSummary, Message, SessionInfo, User,
+};
+use crate::routes::AdminRevokeSessionsResponse;
 use crate::storage::{AuditReport, ValidationStats};
 
 static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
@@ -705,6 +708,50 @@ pub fn format_audit_report(report: &AuditReport) -> String {
     out
 }
 
+fn format_local_datetime(ts: OffsetDateTime) -> String {
+    format!("{} {}", format_local_date(ts), format_local_time(ts))
+}
+
+pub fn format_sessions(sessions: &[SessionInfo]) -> String {
+    if sessions.is_empty() {
+        return "No active sessions.".into();
+    }
+    let mut lines = Vec::with_capacity(sessions.len() + 1);
+    lines.push(format!(
+        "{:<38} {:<8} {:<17} {:<17} {:<17} CLIENT",
+        "ID", "CURRENT", "LAST SEEN", "CREATED", "EXPIRES"
+    ));
+    for s in sessions {
+        let current = if s.is_current { "yes" } else { "no" };
+        let last_seen = format_local_datetime(s.last_seen_at);
+        let created = format_local_datetime(s.created_at);
+        let expires = s
+            .expires_at
+            .map(format_local_datetime)
+            .unwrap_or_else(|| "never".to_string());
+        let client = s
+            .user_agent
+            .as_deref()
+            .map(|ua| sanitize_terminal_text(ua, false))
+            .filter(|ua| !ua.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!(
+            "{:<38} {:<8} {:<17} {:<17} {:<17} {}",
+            s.id, current, last_seen, created, expires, client
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn format_admin_revoke_sessions(resp: &AdminRevokeSessionsResponse) -> String {
+    format!(
+        "User ID:                 {}\n\
+         Revoked sessions:        {}\n\
+         Disconnected WebSockets: {}",
+        resp.user_id, resp.revoked_sessions, resp.disconnected_ws
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,5 +960,56 @@ mod tests {
         let watch_line = format_watch_group_message("Design \x1b[31mTeam\x1b[0m", &msg, &users);
         assert!(!watch_line.contains('\x1b'));
         assert!(watch_line.contains("[Design Team] @alice: hello team"));
+    }
+
+    #[test]
+    fn formats_sessions_and_sanitizes_user_agent() {
+        use crate::models::utc_now_micros;
+
+        assert_eq!(format_sessions(&[]), "No active sessions.");
+
+        let now = utc_now_micros();
+        let s1 = SessionInfo {
+            id: Uuid::new_v4(),
+            user_agent: Some("messenger-cli/0.1.0 \x1b[31mEVIL\x1b[0m\u{202e}".into()),
+            created_at: now,
+            last_seen_at: now,
+            expires_at: Some(now + time::Duration::days(30)),
+            is_current: true,
+        };
+        let s2 = SessionInfo {
+            id: Uuid::new_v4(),
+            user_agent: None,
+            created_at: now,
+            last_seen_at: now,
+            expires_at: None,
+            is_current: false,
+        };
+
+        let rendered = format_sessions(&[s1.clone(), s2.clone()]);
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(rendered.contains("ID"));
+        assert!(rendered.contains("CURRENT"));
+        assert!(rendered.contains("LAST SEEN"));
+        assert!(rendered.contains("CREATED"));
+        assert!(rendered.contains("EXPIRES"));
+        assert!(rendered.contains("CLIENT"));
+        assert!(rendered.contains(&s1.id.to_string()));
+        assert!(rendered.contains("messenger-cli/0.1.0 EVIL"));
+        assert!(rendered.contains("yes"));
+        assert!(rendered.contains(&s2.id.to_string()));
+        assert!(rendered.contains("never"));
+        assert!(rendered.contains("no"));
+
+        let uid = Uuid::new_v4();
+        let admin_out = format_admin_revoke_sessions(&AdminRevokeSessionsResponse {
+            user_id: uid,
+            revoked_sessions: 3,
+            disconnected_ws: 2,
+        });
+        assert!(admin_out.contains(&uid.to_string()));
+        assert!(admin_out.contains("Revoked sessions:        3"));
+        assert!(admin_out.contains("Disconnected WebSockets: 2"));
     }
 }

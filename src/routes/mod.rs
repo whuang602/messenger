@@ -30,11 +30,17 @@ use tower_http::trace::TraceLayer;
 use crate::error::AppError;
 use crate::models::MAX_IMAGE_BYTES;
 
-pub use admin::AdminAuth;
-pub use auth::{AuthResponse, SESSION_TTL_DAYS, UsersListResponse, WsTicketResponse};
+pub use admin::{AdminAuth, AdminRevokeSessionsResponse};
+pub use auth::{
+    AuthResponse, ChangePasswordResponse, LogoutAllResponse, RevokeSessionResponse,
+    SESSION_TTL_DAYS, SessionsListResponse, UsersListResponse, WsTicketResponse,
+};
 pub use conversations::ConversationsListResponse;
 pub use messages::{MessagesListResponse, SendMessageInput};
-pub use state::{AppState, AuthContext, extract_bearer_token};
+pub use state::{
+    AppState, AuthContext, DEFAULT_SESSION_TOUCH_INTERVAL, HEADER_X_AUTH_MODE,
+    SESSION_COOKIE_NAME, extract_bearer_token, extract_cookie_token, verify_cookie_csrf,
+};
 
 /// HTTP request timeouts (mitigates slow-body Slowloris).
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,10 +61,16 @@ pub fn build_router_with_cors(state: AppState, allowed_origins: Option<&[String]
 }
 
 pub fn build_router_with_options(
-    state: AppState,
+    mut state: AppState,
     allowed_origins: Option<&[String]>,
     static_dir: Option<&FsPath>,
 ) -> Router {
+    if state.allowed_origins.is_none()
+        && let Some(origins) = allowed_origins
+        && !origins.is_empty()
+    {
+        state = state.with_allowed_origins(Some(origins.to_vec()));
+    }
     let cors = build_cors_layer(allowed_origins);
     let trace = TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
         tracing::info_span!(
@@ -74,7 +86,11 @@ pub fn build_router_with_options(
         .route("/api/v1/users/register", post(auth::register_user))
         .route("/api/v1/auth/login", post(auth::login_user))
         .route("/api/v1/auth/logout", post(auth::logout_user))
+        .route("/api/v1/auth/logout-all", post(auth::logout_all))
+        .route("/api/v1/auth/change-password", post(auth::change_password))
         .route("/api/v1/auth/ws-ticket", post(auth::create_ws_ticket))
+        .route("/api/v1/sessions", get(auth::list_sessions))
+        .route("/api/v1/sessions/{id}", delete(auth::revoke_session))
         .route("/api/v1/users/me", get(auth::get_me))
         .route("/api/v1/users", get(auth::list_users))
         .route(
@@ -123,7 +139,11 @@ pub fn build_router_with_options(
             "/api/v1/storage/validation",
             get(admin::get_storage_validation),
         )
-        .route("/api/v1/storage/audit", post(admin::run_storage_audit));
+        .route("/api/v1/storage/audit", post(admin::run_storage_audit))
+        .route(
+            "/api/v1/admin/users/{id}/revoke-sessions",
+            post(admin::revoke_user_sessions),
+        );
 
     if let Some(dir) = static_dir {
         let canonical_root = std::fs::canonicalize(dir).ok().map(Arc::new);
@@ -362,15 +382,26 @@ fn build_cors_layer(allowed_origins: Option<&[String]>) -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([AUTHORIZATION, CONTENT_TYPE, HEADER_X_FILENAME])
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            HEADER_X_FILENAME,
+            HEADER_X_AUTH_MODE,
+        ])
         .expose_headers([HEADER_X_CONTENT_SHA256, ETAG, CONTENT_DISPOSITION]);
 
     match allowed_origins {
         Some(origins) if !origins.is_empty() => {
             let parsed: Vec<HeaderValue> = origins
                 .iter()
-                .filter_map(|o| match o.parse::<HeaderValue>() {
-                    Ok(v) => Some(v),
+                .filter_map(|o| match crate::config::parse_and_normalize_origin(o) {
+                    Ok(norm) => match norm.parse::<HeaderValue>() {
+                        Ok(v) => Some(v),
+                        Err(err) => {
+                            tracing::error!(origin = %o, error = %err, "ignoring invalid CORS origin");
+                            None
+                        }
+                    },
                     Err(err) => {
                         tracing::error!(origin = %o, error = %err, "ignoring invalid CORS origin");
                         None
@@ -378,6 +409,7 @@ fn build_cors_layer(allowed_origins: Option<&[String]>) -> CorsLayer {
                 })
                 .collect();
             base.allow_origin(AllowOrigin::list(parsed))
+                .allow_credentials(true)
         }
         _ => base.allow_origin(Any),
     }
@@ -408,6 +440,16 @@ mod tests {
             username: "alice".into(),
             created_at: utc_now_micros(),
         };
+        let auth_ctx = AuthContext {
+            user: user.clone(),
+            session_id: Uuid::new_v4(),
+            token_hash: "super-secret-token-hash-value".into(),
+            via_cookie: true,
+        };
+        let ctx_dbg = format!("{auth_ctx:?}");
+        assert!(!ctx_dbg.contains("super-secret-token-hash-value"));
+        assert!(ctx_dbg.contains("[REDACTED]"));
+
         let auth_resp = AuthResponse {
             user,
             token: "raw-super-secret-bearer-token".into(),

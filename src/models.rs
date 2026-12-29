@@ -86,15 +86,21 @@ pub fn sanitize_attachment_filename(raw: Option<&str>, content_type: &str) -> St
     }
 }
 
+/// Converts `dt` to UTC and truncates sub-microsecond nanoseconds so timestamps
+/// match PostgreSQL `TIMESTAMPTZ` microsecond precision identically in both stores.
+pub fn truncate_to_utc_micros(dt: OffsetDateTime) -> OffsetDateTime {
+    let utc = dt.to_offset(time::UtcOffset::UTC);
+    let nanos = (utc.nanosecond() / 1_000) * 1_000;
+    utc.replace_nanosecond(nanos)
+        .expect("valid microsecond UTC timestamp")
+}
+
 /// Returns the current UTC timestamp truncated to microsecond precision.
 ///
 /// PostgreSQL `TIMESTAMPTZ` stores microsecond precision, so truncating here ensures
 /// exact 1-to-1 equality between PostgreSQL and `db-engine` records.
 pub fn utc_now_micros() -> OffsetDateTime {
-    let now = OffsetDateTime::now_utc();
-    let nanos = (now.nanosecond() / 1_000) * 1_000;
-    now.replace_nanosecond(nanos)
-        .expect("valid microsecond UTC timestamp")
+    truncate_to_utc_micros(OffsetDateTime::now_utc())
 }
 
 /// Validates and normalizes a username.
@@ -270,12 +276,87 @@ impl std::fmt::Debug for UserCredentials {
     }
 }
 
+/// Maximum UTF-8 byte length stored for a sanitized session `user_agent` label.
+pub const MAX_USER_AGENT_BYTES: usize = 256;
+
+fn is_disallowed_user_agent_char(c: char) -> bool {
+    c.is_control()
+        || is_disallowed_group_name_char(c)
+        || matches!(
+            c,
+            '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0000}'..='\u{E01EF}'
+        )
+}
+
+/// Sanitizes an optional client `User-Agent` (or client label) into a safe,
+/// single-line UTF-8 string with control and invisible/BiDi characters stripped
+/// and length capped at [`MAX_USER_AGENT_BYTES`].
+pub fn sanitize_user_agent(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let mut cleaned = String::new();
+    let mut last_was_space = false;
+
+    for ch in raw.chars() {
+        let mapped = if ch == '\t' || ch == '\r' || ch == '\n' {
+            ' '
+        } else if is_disallowed_user_agent_char(ch) {
+            continue;
+        } else {
+            ch
+        };
+
+        if mapped.is_whitespace() {
+            if cleaned.is_empty() || last_was_space {
+                continue;
+            }
+            if cleaned.len() + 1 > MAX_USER_AGENT_BYTES {
+                break;
+            }
+            cleaned.push(' ');
+            last_was_space = true;
+        } else {
+            let ch_len = mapped.len_utf8();
+            if cleaned.len() + ch_len > MAX_USER_AGENT_BYTES {
+                break;
+            }
+            cleaned.push(mapped);
+            last_was_space = false;
+        }
+    }
+
+    let trimmed = cleaned.trim_end();
+    if trimmed.is_empty() || !has_visible_message_content(trimmed) {
+        None
+    } else if trimmed.len() == cleaned.len() {
+        Some(cleaned)
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn default_session_id() -> Uuid {
+    Uuid::new_v4()
+}
+
+fn default_last_seen_at() -> OffsetDateTime {
+    utc_now_micros()
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(default = "default_session_id")]
+    pub id: Uuid,
     pub token: String,
     pub user_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    #[serde(
+        default = "default_last_seen_at",
+        with = "time::serde::rfc3339"
+    )]
+    pub last_seen_at: OffsetDateTime,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -287,11 +368,48 @@ pub struct Session {
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
+            .field("id", &self.id)
             .field("token", &"[REDACTED]")
             .field("user_id", &self.user_id)
+            .field("user_agent", &self.user_agent)
             .field("created_at", &self.created_at)
+            .field("last_seen_at", &self.last_seen_at)
             .field("expires_at", &self.expires_at)
             .finish()
+    }
+}
+
+/// Public session metadata returned by `GET /api/v1/sessions`.
+///
+/// Intentionally omits both raw session tokens and SHA-256 token hashes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_seen_at: OffsetDateTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub expires_at: Option<OffsetDateTime>,
+    pub is_current: bool,
+}
+
+impl Session {
+    pub fn to_info(&self, current_token_hash: &str) -> SessionInfo {
+        SessionInfo {
+            id: self.id,
+            user_agent: self.user_agent.clone(),
+            created_at: self.created_at,
+            last_seen_at: self.last_seen_at,
+            expires_at: self.expires_at,
+            is_current: self.token == current_token_hash,
+        }
     }
 }
 

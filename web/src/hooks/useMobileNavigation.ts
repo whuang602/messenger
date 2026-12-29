@@ -18,7 +18,7 @@ export interface MobileNavigationCallbacks {
 }
 
 export interface UseMobileNavigationOptions {
-  sessionToken: string | null
+  isAuthenticated: boolean
   callbacksRef: RefObject<MobileNavigationCallbacks>
 }
 
@@ -26,6 +26,7 @@ export interface MobileNavigationController {
   mobileChatOpen: boolean
   sidebarCollapsed: boolean
   parityOpen: boolean
+  securityModalOpen: boolean
   groupModalOpen: boolean
   groupInfoOpen: boolean
   anyOverlayOpen: boolean
@@ -42,16 +43,19 @@ export interface MobileNavigationController {
   handleCloseGroupInfo: () => void
   handleOpenParity: () => void
   handleCloseParity: () => void
+  handleOpenSecurity: () => void
+  handleCloseSecurity: () => void
   resetNavigation: () => void
 }
 
 export function useMobileNavigation({
-  sessionToken,
+  isAuthenticated,
   callbacksRef,
 }: UseMobileNavigationOptions): MobileNavigationController {
   const [mobileChatOpen, setMobileChatOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(readStoredSidebarCollapsed)
   const [parityOpen, setParityOpen] = useState(false)
+  const [securityModalOpen, setSecurityModalOpen] = useState(false)
   const [groupModalOpen, setGroupModalOpen] = useState(false)
   const [groupInfoOpen, setGroupInfoOpen] = useState(false)
 
@@ -59,10 +63,12 @@ export function useMobileNavigation({
   const mobileChatOpenRef = useRef(false)
   const sidebarCollapsedRef = useRef(sidebarCollapsed)
   const parityOpenRef = useRef(false)
+  const securityModalOpenRef = useRef(false)
   const groupModalOpenRef = useRef(false)
   const groupInfoOpenRef = useRef(false)
   const pushedChatHistoryRef = useRef(false)
   const pushedParityHistoryRef = useRef(false)
+  const pushedSecurityHistoryRef = useRef(false)
   const pushedGroupModalHistoryRef = useRef(false)
   const pushedGroupInfoHistoryRef = useRef(false)
   const ignoringProgrammaticPopRef = useRef(0)
@@ -89,6 +95,9 @@ export function useMobileNavigation({
   useEffect(() => {
     parityOpenRef.current = parityOpen
   }, [parityOpen])
+  useEffect(() => {
+    securityModalOpenRef.current = securityModalOpen
+  }, [securityModalOpen])
   useEffect(() => {
     groupModalOpenRef.current = groupModalOpen
   }, [groupModalOpen])
@@ -130,6 +139,7 @@ export function useMobileNavigation({
       (!isMobileLayout() || mobileChatOpenRef.current) &&
       document.visibilityState === 'visible' &&
       !parityOpenRef.current &&
+      !securityModalOpenRef.current &&
       !groupModalOpenRef.current &&
       !groupInfoOpenRef.current
     )
@@ -284,13 +294,38 @@ export function useMobileNavigation({
     callbacksRef.current.onOverlayClosed()
   }, [callbacksRef, popHistoryEntries])
 
+  const handleOpenSecurity = useCallback(() => {
+    if (!securityModalOpenRef.current && !pushedSecurityHistoryRef.current) {
+      try {
+        window.history.pushState({ messengerView: 'security' }, '')
+        pushedSecurityHistoryRef.current = true
+      } catch {
+        // Ignore restricted history API
+      }
+    }
+    securityModalOpenRef.current = true
+    setSecurityModalOpen(true)
+  }, [])
+
+  const handleCloseSecurity = useCallback(() => {
+    securityModalOpenRef.current = false
+    setSecurityModalOpen(false)
+    if (pushedSecurityHistoryRef.current) {
+      pushedSecurityHistoryRef.current = false
+      popHistoryEntries(1)
+    }
+    callbacksRef.current.onOverlayClosed()
+  }, [callbacksRef, popHistoryEntries])
+
   const resetNavigation = useCallback(() => {
     mobileChatOpenRef.current = false
     parityOpenRef.current = false
+    securityModalOpenRef.current = false
     groupModalOpenRef.current = false
     groupInfoOpenRef.current = false
     pushedChatHistoryRef.current = false
     pushedParityHistoryRef.current = false
+    pushedSecurityHistoryRef.current = false
     pushedGroupModalHistoryRef.current = false
     pushedGroupInfoHistoryRef.current = false
     ignoringProgrammaticPopRef.current = 0
@@ -301,6 +336,7 @@ export function useMobileNavigation({
     }
     setMobileChatOpen(false)
     setParityOpen(false)
+    setSecurityModalOpen(false)
     setGroupModalOpen(false)
     setGroupInfoOpen(false)
   }, [])
@@ -335,6 +371,13 @@ export function useMobileNavigation({
     const onPopState = () => {
       if (ignoringProgrammaticPopRef.current > 0) {
         ignoringProgrammaticPopRef.current -= 1
+        return
+      }
+      if (securityModalOpenRef.current) {
+        pushedSecurityHistoryRef.current = false
+        securityModalOpenRef.current = false
+        setSecurityModalOpen(false)
+        callbacksRef.current.onOverlayClosed()
         return
       }
       if (parityOpenRef.current) {
@@ -373,10 +416,17 @@ export function useMobileNavigation({
   // Global shortcuts: Cmd/Ctrl+K focuses conversation search (expanding sidebar or returning
   // on mobile), and Cmd/Ctrl+\ toggles desktop sidebar collapse.
   useEffect(() => {
-    if (!sessionToken) return
+    if (!isAuthenticated) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
-      if (parityOpenRef.current || groupModalOpenRef.current || groupInfoOpenRef.current) return
+      if (
+        parityOpenRef.current ||
+        securityModalOpenRef.current ||
+        groupModalOpenRef.current ||
+        groupInfoOpenRef.current
+      ) {
+        return
+      }
       const key = e.key.toLowerCase()
       if (key === '\\') {
         if (isMobileLayout()) return
@@ -413,15 +463,16 @@ export function useMobileNavigation({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [callbacksRef, popHistoryEntries, sessionToken, setSidebarCollapsed, toggleSidebarCollapsed])
+  }, [callbacksRef, isAuthenticated, popHistoryEntries, setSidebarCollapsed, toggleSidebarCollapsed])
 
   return {
     mobileChatOpen,
     sidebarCollapsed,
     parityOpen,
+    securityModalOpen,
     groupModalOpen,
     groupInfoOpen,
-    anyOverlayOpen: parityOpen || groupModalOpen || groupInfoOpen,
+    anyOverlayOpen: parityOpen || securityModalOpen || groupModalOpen || groupInfoOpen,
     sidebarSearchRef,
     isChatPaneVisible,
     toggleSidebarCollapsed,
@@ -435,6 +486,8 @@ export function useMobileNavigation({
     handleCloseGroupInfo,
     handleOpenParity,
     handleCloseParity,
+    handleOpenSecurity,
+    handleCloseSecurity,
     resetNavigation,
   }
 }

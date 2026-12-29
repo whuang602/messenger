@@ -69,7 +69,7 @@ export class MessengerSocket {
 
   constructor(
     baseUrl: string,
-    token: string,
+    token: string | null,
     callbacks: SocketCallbacks,
     options: SocketOptions = {},
   ) {

@@ -46,6 +46,7 @@ interface SidebarProps {
   onStartDirectChat: (peer: User) => Promise<void>
   onOpenCreateGroup: () => void
   onRefreshDirectory: () => Promise<void>
+  onOpenSecurity: () => void
   onOpenParity: () => void
   onLogout: () => void | Promise<void>
 }
@@ -71,6 +72,7 @@ export function Sidebar({
   onStartDirectChat,
   onOpenCreateGroup,
   onRefreshDirectory,
+  onOpenSecurity,
   onOpenParity,
   onLogout,
 }: SidebarProps) {
@@ -524,6 +526,7 @@ export function Sidebar({
             loggingOut={loggingOut}
             onThemeModeChange={onThemeModeChange}
             onAccentChange={onAccentChange}
+            onOpenSecurity={onOpenSecurity}
             onOpenParity={onOpenParity}
             onLogout={handleLogoutClick}
           />

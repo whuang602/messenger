@@ -6,7 +6,34 @@ export interface User {
 
 export interface AuthResponse {
   user: User
-  token: string
+  token?: string
+}
+
+export interface SessionInfo {
+  id: string
+  user_agent?: string | null
+  created_at: string
+  last_seen_at: string
+  expires_at?: string | null
+  is_current: boolean
+}
+
+export interface SessionsListResponse {
+  sessions: SessionInfo[]
+}
+
+export interface RevokeSessionResponse {
+  revoked_current: boolean
+}
+
+export interface LogoutAllResponse {
+  revoked_sessions: number
+}
+
+export interface ChangePasswordResponse {
+  revoked_sessions: number
+  session_rotated: boolean
+  token?: string
 }
 
 export type ConversationKind = 'direct' | 'group'

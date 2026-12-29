@@ -456,4 +456,227 @@ describe('MessengerApi', () => {
       return true
     })
   })
+
+  it('uses HttpOnly cookie mode on same-origin requests and omits Bearer when token is empty', async () => {
+    const authRes = {
+      user: { id: 'u1', username: 'alice', created_at: '2026-01-01T00:00:00Z' },
+    }
+    const calls = mockFetch(200, authRes)
+    const api = new MessengerApi('')
+
+    assert.equal(api.usesCookieAuth(), true)
+
+    await api.register('alice', 'correct-horse-battery')
+    await api.login('alice', 'correct-horse-battery')
+    await api.getMe(null)
+    await api.createWsTicket(null)
+    await api.logout(null)
+
+    for (const call of calls) {
+      assert.equal(call.init.credentials, 'include')
+      const headers = call.init.headers as Record<string, string>
+      assert.equal(headers.Authorization, undefined)
+    }
+    assert.equal((calls[0].init.headers as Record<string, string>)['X-Auth-Mode'], 'cookie')
+    assert.equal((calls[1].init.headers as Record<string, string>)['X-Auth-Mode'], 'cookie')
+    assert.equal((calls[2].init.headers as Record<string, string>)['X-Auth-Mode'], undefined)
+    assert.equal(calls[3].url, '/api/v1/auth/ws-ticket')
+    assert.equal(calls[3].init.method, 'POST')
+    assert.equal(calls[4].url, '/api/v1/auth/logout')
+  })
+
+  it('detects same-origin vs cross-origin server URLs for X-Auth-Mode and fetch credentials', async () => {
+    g.window = { location: { origin: 'https://chat.example.com', protocol: 'https:', host: 'chat.example.com' } }
+    const sameOriginApi = new MessengerApi('https://chat.example.com/')
+    const crossOriginApi = new MessengerApi('https://other.example.com/')
+    assert.equal(sameOriginApi.usesCookieAuth(), true)
+    assert.equal(crossOriginApi.usesCookieAuth(), false)
+
+    const calls = mockFetch(200, {
+      user: { id: 'u1', username: 'alice', created_at: '2026-01-01T00:00:00Z' },
+    })
+    await sameOriginApi.login('alice', 'correct-horse-battery')
+    await crossOriginApi.login('alice', 'correct-horse-battery')
+
+    assert.equal(calls[0].init.credentials, 'include')
+    assert.equal((calls[0].init.headers as Record<string, string>)['X-Auth-Mode'], 'cookie')
+    assert.equal(calls[1].init.credentials, 'omit')
+    assert.equal((calls[1].init.headers as Record<string, string>)['X-Auth-Mode'], undefined)
+  })
+
+  it('sends credentials: include on same-origin and credentials: omit on cross-origin image upload and download', async () => {
+    g.window = { location: { origin: 'https://chat.example.com', protocol: 'https:', host: 'chat.example.com' } }
+    const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'pic.png', {
+      type: 'image/png',
+    })
+    const meta = {
+      id: 'att-1',
+      conversation_id: 'c1',
+      uploader_id: 'u1',
+      content_type: 'image/png',
+      filename: 'pic.png',
+      byte_size: 4,
+      sha256: 'abc',
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const uploadCalls = mockFetch(201, meta)
+    const sameOriginApi = new MessengerApi('')
+    const crossOriginApi = new MessengerApi('https://other.example.com')
+
+    await sameOriginApi.uploadImage(null, 'c1', file)
+    await crossOriginApi.uploadImage('tok-cross', 'c1', file)
+    assert.equal(uploadCalls[0].init.credentials, 'include')
+    assert.equal((uploadCalls[0].init.headers as Record<string, string>).Authorization, undefined)
+    assert.equal(uploadCalls[1].init.credentials, 'omit')
+    assert.equal((uploadCalls[1].init.headers as Record<string, string>).Authorization, 'Bearer tok-cross')
+
+    const downloadCalls: Call[] = []
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      downloadCalls.push({ url, init })
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'Content-Type': 'image/png', 'X-Content-SHA256': 'hash123' },
+      })
+    }) as typeof fetch
+    await sameOriginApi.downloadAttachment(null, 'att-1')
+    await crossOriginApi.downloadAttachment('tok-cross', 'att-1')
+    assert.equal(downloadCalls[0].init.credentials, 'include')
+    assert.equal((downloadCalls[0].init.headers as Record<string, string>).Authorization, undefined)
+    assert.equal(downloadCalls[1].init.credentials, 'omit')
+    assert.equal((downloadCalls[1].init.headers as Record<string, string>).Authorization, 'Bearer tok-cross')
+  })
+
+  it('lists and revokes sessions (200 JSON) and logs out other or all devices', async () => {
+    const sessions = [
+      {
+        id: 'sess-1',
+        user_agent: 'Mozilla/5.0 Chrome/131.0',
+        created_at: '2026-12-28T10:00:00Z',
+        last_seen_at: '2026-12-29T09:00:00Z',
+        expires_at: '2027-01-27T10:00:00Z',
+        is_current: true,
+      },
+      {
+        id: 'sess/2',
+        user_agent: 'messenger-cli/0.1.0',
+        created_at: '2026-12-27T08:00:00Z',
+        last_seen_at: '2026-12-28T12:00:00Z',
+        expires_at: '2027-01-26T08:00:00Z',
+        is_current: false,
+      },
+    ]
+    const api = new MessengerApi('')
+
+    const listCalls = mockFetch(200, { sessions })
+    const fetched = await api.listSessions()
+    assert.deepEqual(fetched, sessions)
+    assert.equal(listCalls[0].url, '/api/v1/sessions')
+    assert.equal(listCalls[0].init.method, 'GET')
+    assert.equal(listCalls[0].init.credentials, 'include')
+    assert.equal((listCalls[0].init.headers as Record<string, string>).Authorization, undefined)
+
+    const revokeOtherCalls = mockFetch(200, { revoked_current: false })
+    const revokeOther = await api.revokeSession('sess/2')
+    assert.deepEqual(revokeOther, { revoked_current: false })
+    assert.equal(revokeOtherCalls[0].url, '/api/v1/sessions/sess%2F2')
+    assert.equal(revokeOtherCalls[0].init.method, 'DELETE')
+    assert.equal(revokeOtherCalls[0].init.credentials, 'include')
+
+    const revokeCurrentCalls = mockFetch(200, { revoked_current: true })
+    const revokeCurrent = await api.revokeSession('sess-1')
+    assert.deepEqual(revokeCurrent, { revoked_current: true })
+    assert.equal(revokeCurrentCalls[0].url, '/api/v1/sessions/sess-1')
+    assert.equal(revokeCurrentCalls[0].init.method, 'DELETE')
+
+    const logoutAllCalls = mockFetch(200, { revoked_sessions: 2 })
+    const keepRes = await api.logoutAll(true)
+    const allRes = await api.logoutAll(false)
+    assert.deepEqual(keepRes, { revoked_sessions: 2 })
+    assert.deepEqual(allRes, { revoked_sessions: 2 })
+    assert.equal(logoutAllCalls[0].url, '/api/v1/auth/logout-all')
+    assert.equal(logoutAllCalls[0].init.method, 'POST')
+    assert.equal(logoutAllCalls[0].init.body, JSON.stringify({ keep_current: true }))
+    assert.equal(logoutAllCalls[1].init.body, JSON.stringify({ keep_current: false }))
+  })
+
+  it('changes password with X-Auth-Mode: cookie and credentials: include on same-origin and omit cross-origin', async () => {
+    const cookieRes = { revoked_sessions: 2, session_rotated: true }
+    const sameOriginCalls = mockFetch(200, cookieRes)
+    const sameOriginApi = new MessengerApi('')
+    const res = await sameOriginApi.changePassword('old-password', 'new-strong-password', true)
+    assert.deepEqual(res, cookieRes)
+    assert.equal(sameOriginCalls[0].url, '/api/v1/auth/change-password')
+    assert.equal(sameOriginCalls[0].init.method, 'POST')
+    assert.equal(sameOriginCalls[0].init.credentials, 'include')
+    assert.equal(
+      (sameOriginCalls[0].init.headers as Record<string, string>)['X-Auth-Mode'],
+      'cookie',
+    )
+    assert.equal(
+      (sameOriginCalls[0].init.headers as Record<string, string>).Authorization,
+      undefined,
+    )
+    assert.equal(
+      sameOriginCalls[0].init.body,
+      JSON.stringify({
+        current_password: 'old-password',
+        new_password: 'new-strong-password',
+        keep_current_session: true,
+      }),
+    )
+
+    const crossOriginCalls = mockFetch(200, {
+      revoked_sessions: 1,
+      session_rotated: true,
+      token: 'rotated-bearer-token',
+    })
+    const crossOriginApi = new MessengerApi('https://remote.example.com')
+    const crossRes = await crossOriginApi.changePassword('old-password', 'new-strong-password', false, {
+      token: 'old-bearer',
+    })
+    assert.equal(crossRes.token, 'rotated-bearer-token')
+    assert.equal(crossOriginCalls[0].init.credentials, 'omit')
+    assert.equal(
+      (crossOriginCalls[0].init.headers as Record<string, string>)['X-Auth-Mode'],
+      undefined,
+    )
+    assert.equal(
+      (crossOriginCalls[0].init.headers as Record<string, string>).Authorization,
+      'Bearer old-bearer',
+    )
+
+    mockFetch(403, {
+      error: { code: 'invalid_current_password', message: 'Current password is incorrect' },
+    })
+    await assert.rejects(
+      sameOriginApi.changePassword('wrong-password', 'new-strong-password', true),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiClientError)
+        assert.equal(err.status, 403)
+        assert.equal(err.code, 'invalid_current_password')
+        return true
+      },
+    )
+  })
+
+  it('keeps Authorization: Bearer on admin parity endpoints even in same-origin mode', async () => {
+    const calls = mockFetch(200, {
+      writes_attempted: 1,
+      writes_succeeded: 1,
+      write_errors: 0,
+      reads_checked: 1,
+      reads_matched: 1,
+      read_mismatches: 0,
+      read_errors: 0,
+      avg_postgres_write_ms: 1,
+      avg_custom_db_write_ms: 1,
+      avg_postgres_read_ms: 1,
+      avg_custom_db_read_ms: 1,
+      custom_db_file_bytes: 1024,
+      recent_discrepancies: [],
+    })
+    const api = new MessengerApi('')
+    await api.getStorageValidation('admin-secret')
+    assert.equal((calls[0].init.headers as Record<string, string>).Authorization, 'Bearer admin-secret')
+  })
 })
