@@ -578,6 +578,21 @@ async fn prompt_hidden_password(prompt: &str) -> Result<zeroize::Zeroizing<Strin
 }
 
 #[cfg(unix)]
+fn resolve_stty_path() -> &'static str {
+    for candidate in ["/bin/stty", "/usr/bin/stty"] {
+        if std::path::Path::new(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "stty"
+}
+
+#[cfg(unix)]
+fn stty_command() -> std::process::Command {
+    std::process::Command::new(resolve_stty_path())
+}
+
+#[cfg(unix)]
 async fn prompt_hidden_secret(
     prompt: &str,
     secret_name: &str,
@@ -598,7 +613,7 @@ async fn prompt_hidden_secret(
             }
             self.active = false;
             if let Some(ref state) = self.saved_state {
-                let restored = std::process::Command::new("stty")
+                let restored = stty_command()
                     .arg(state)
                     .stdin(Stdio::inherit())
                     .status()
@@ -608,7 +623,7 @@ async fn prompt_hidden_secret(
                     return;
                 }
             }
-            let _ = std::process::Command::new("stty")
+            let _ = stty_command()
                 .arg("echo")
                 .stdin(Stdio::inherit())
                 .status();
@@ -627,7 +642,7 @@ async fn prompt_hidden_secret(
         .map_err(|err| CliFailure::error(format!("failed to install SIGINT handler: {err}")))?;
     let mut sigterm = signal(SignalKind::terminate()).ok();
 
-    let saved_state = std::process::Command::new("stty")
+    let saved_state = stty_command()
         .arg("-g")
         .stdin(Stdio::inherit())
         .output()
@@ -637,7 +652,7 @@ async fn prompt_hidden_secret(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let disabled = std::process::Command::new("stty")
+    let disabled = stty_command()
         .arg("-echo")
         .stdin(Stdio::inherit())
         .status()

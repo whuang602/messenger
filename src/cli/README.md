@@ -5,7 +5,7 @@ The native Rust CLI binary (`messenger`) provides both scriptable one-shot comma
 ## Install
 
 ```bash
-cargo install --path . --bin messenger
+cargo install --path . --bin messenger --locked
 ```
 
 ## Authentication & Profiles

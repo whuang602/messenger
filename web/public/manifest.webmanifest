@@ -2,7 +2,7 @@
   "id": "./",
   "name": "Messenger",
   "short_name": "Messenger",
-  "description": "Real-time 1-1 chat client backed by Rust messenger-server.",
+  "description": "Real-time direct and group messaging client with lossless image sharing",
   "lang": "en",
   "start_url": "./",
   "scope": "./",

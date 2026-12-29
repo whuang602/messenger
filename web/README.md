@@ -16,8 +16,8 @@ Responsive React + TypeScript + Vite web frontend for `messenger-server` with ze
 
 ## Requirements
 
-- **Node.js >= 22.0.0** (enforced via `engines` + `engine-strict`).
-- Supply-chain policy in [`.npmrc`](./.npmrc): `save-exact=true`, `ignore-scripts=true`, `registry=https://registry.npmjs.org/`, `engine-strict=true`.
+- **Node.js >= 22.18.0** (enforced via `engines` + `engine-strict`).
+- Supply-chain policy in [`.npmrc`](./.npmrc): `save-exact=true`, `ignore-scripts=true`, `registry=https://registry.npmjs.org/`, `engine-strict=true`, `audit=true`, `audit-level=low`.
 
 ## Local Development
 
@@ -25,7 +25,7 @@ Responsive React + TypeScript + Vite web frontend for `messenger-server` with ze
 # From repo root, start PostgreSQL & messenger-server (or run ./scripts/bootstrap.sh --start)
 docker compose up -d
 export DATABASE_URL="postgres://messenger:messenger_dev_password@localhost:5432/messenger"
-cargo run
+cargo run --locked
 
 # In web/, install pinned deps and launch Vite dev server (loopback only by default)
 cd web

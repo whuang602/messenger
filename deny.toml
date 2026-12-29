@@ -1,0 +1,50 @@
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+unused-ignored-advisory = "allow"
+ignore = [
+    # rsa@0.9.10 appears in Cargo.lock only via optional sqlx-mysql, which is disabled and uncompiled.
+    { id = "RUSTSEC-2023-0071", reason = "inactive optional sqlx/mysql dependency; not compiled" },
+    # libsqlite3-sys@0.30.1 appears in Cargo.lock only via optional sqlx-sqlite, which is disabled and uncompiled.
+    { id = "RUSTSEC-2026-0459", reason = "inactive optional sqlx/sqlite dependency; not compiled" },
+]
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "openssl-sys", reason = "TLS is standardized on rustls with ring" },
+    { crate = "native-tls", reason = "TLS is standardized on rustls with ring" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "rev"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/whuang602/database.git"]

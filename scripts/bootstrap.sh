@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fresh-machine bootstrap script for messenger-server, the Rust CLI, and the web client.
 #
-# Installs/verifies required toolchains (Git, C compiler, Rust >= 1.89, Node.js >= 22),
+# Installs/verifies required toolchains (Git, C compiler, Rust >= 1.89, Node.js >= 22.18),
 # provisions PostgreSQL (Docker Compose or native), builds web/dist and Rust binaries,
 # and optionally starts the server immediately.
 #
@@ -18,6 +18,13 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 MIN_RUST_MAJOR=1
 MIN_RUST_MINOR=89
 MIN_NODE_MAJOR=22
+MIN_NODE_MINOR=18
+
+# Pinned NodeSource signing key fingerprints (verified before trusting repo metadata).
+NODESOURCE_APT_KEY_URL="https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key"
+NODESOURCE_APT_KEY_FPR="6F71F525282841EEDAF851B42F59B5F99B1BE0B4"
+NODESOURCE_RPM_KEY_URL="https://rpm.nodesource.com/gpgkey/ns-operations-public.key"
+NODESOURCE_RPM_KEY_FPR="242B813831AF09562B6C46F76B88DA4E3AF28A14"
 
 PG_MODE="auto"       # auto | docker | native | skip
 BUILD_WEB=1
@@ -68,12 +75,12 @@ Options:
   --install-cli     Also install the \`messenger\` CLI into ~/.cargo/bin
   --start           Start messenger-server immediately after setup finishes
   --check           Check installed dependencies only (make no changes)
-  -y, --yes         Non-interactive package installs (pass -y to apt/dnf/pacman)
+  -y, --yes         Non-interactive package installs (pass -y/--noconfirm to apt/dnf/pacman)
   -h, --help        Show this help text
 
 Environment overrides:
   DATABASE_URL           Full PostgreSQL URL (default: postgres://messenger:...@localhost:5432/messenger)
-  PG_USER / PG_PASSWORD  Local PostgreSQL credentials (used for native Postgres provisioning)
+  PG_USER / PG_PASSWORD  Local PostgreSQL credentials (used for Docker Compose & native Postgres provisioning)
   PG_DB / PG_PORT        Local PostgreSQL database name and port
   MESSENGER_BIND_ADDR    Bind address when using --start (default: 127.0.0.1:8080)
   CUSTOM_DB_PATH         Path to mirrored db-engine file (default: ./messenger_custom.db)
@@ -201,14 +208,22 @@ install_sys_packages() {
       if [[ "$YES_MODE" -eq 1 ]]; then
         run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"
       else
-        run_sudo apt-get install -y "${pkgs[@]}"
+        run_sudo apt-get install "${pkgs[@]}"
       fi
       ;;
     dnf)
-      run_sudo dnf install -y "${pkgs[@]}"
+      if [[ "$YES_MODE" -eq 1 ]]; then
+        run_sudo dnf install -y "${pkgs[@]}"
+      else
+        run_sudo dnf install "${pkgs[@]}"
+      fi
       ;;
     pacman)
-      run_sudo pacman -Sy --noconfirm --needed "${pkgs[@]}"
+      if [[ "$YES_MODE" -eq 1 ]]; then
+        run_sudo pacman -S --noconfirm --needed "${pkgs[@]}"
+      else
+        run_sudo pacman -S --needed "${pkgs[@]}"
+      fi
       ;;
     brew)
       brew install "${pkgs[@]}"
@@ -238,11 +253,13 @@ rust_version_ok() {
 
 node_version_ok() {
   have node && have npm || return 1
-  local raw maj
+  local raw maj min
   raw="$(node -v)"
   raw="${raw#v}"
   maj="${raw%%.*}"
-  (( maj >= MIN_NODE_MAJOR ))
+  min="${raw#*.}"
+  min="${min%%.*}"
+  version_ge "$maj" "$min" "$MIN_NODE_MAJOR" "$MIN_NODE_MINOR"
 }
 
 docker_compose_cmd() {
@@ -323,6 +340,87 @@ ensure_base_tools() {
   ok "Base build tools installed"
 }
 
+sha256_file() {
+  local path="$1"
+  if have sha256sum; then
+    sha256sum "$path" | awk '{print $1}'
+  elif have shasum; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    die "Neither sha256sum nor shasum is available to verify downloaded binaries."
+  fi
+}
+
+is_musl_linux() {
+  have ldd || return 1
+  local ldd_out=""
+  ldd_out="$(ldd --version 2>&1 || true)"
+  [[ "$ldd_out" == *[Mm][Uu][Ss][Ll]* ]]
+}
+
+detect_rustup_target() {
+  local arch
+  arch="$(uname -m)"
+  case "${OS}:${arch}" in
+    Linux:x86_64)
+      if is_musl_linux; then
+        printf 'x86_64-unknown-linux-musl'
+      else
+        printf 'x86_64-unknown-linux-gnu'
+      fi
+      ;;
+    Linux:aarch64|Linux:arm64)
+      if is_musl_linux; then
+        printf 'aarch64-unknown-linux-musl'
+      else
+        printf 'aarch64-unknown-linux-gnu'
+      fi
+      ;;
+    Linux:armv7l)
+      printf 'armv7-unknown-linux-gnueabihf'
+      ;;
+    Darwin:x86_64)
+      printf 'x86_64-apple-darwin'
+      ;;
+    Darwin:arm64|Darwin:aarch64)
+      printf 'aarch64-apple-darwin'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+install_rustup_verified() {
+  local target
+  target="$(detect_rustup_target)" || die "Unsupported platform (${OS}/$(uname -m)) for automated rustup-init download. Install Rust >= ${MIN_RUST_MAJOR}.${MIN_RUST_MINOR} manually from https://rustup.rs and re-run."
+
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  (
+    trap 'rm -rf "$tmpdir"' EXIT
+    local base_url="https://static.rust-lang.org/rustup/dist/${target}"
+    local bin_path="${tmpdir}/rustup-init"
+    local sha_path="${tmpdir}/rustup-init.sha256"
+    local expected actual
+
+    info "Downloading rustup-init (${target}) and verifying SHA-256 checksum..."
+    curl --proto '=https' --tlsv1.2 -fsS "${base_url}/rustup-init" -o "$bin_path"
+    curl --proto '=https' --tlsv1.2 -fsS "${base_url}/rustup-init.sha256" -o "$sha_path"
+
+    expected="$(awk '{print $1; exit}' "$sha_path" | tr '[:upper:]' '[:lower:]')"
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "Invalid SHA-256 checksum format in ${base_url}/rustup-init.sha256"
+    actual="$(sha256_file "$bin_path" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$actual" != "$expected" ]]; then
+      die "SHA-256 mismatch for rustup-init (expected ${expected}, got ${actual})"
+    fi
+    ok "Verified rustup-init SHA-256 (${actual})"
+
+    chmod 700 "$bin_path"
+    "$bin_path" -y --profile minimal --default-toolchain stable
+  )
+}
+
 ensure_rust() {
   # Include default cargo bin path in case rustup was installed in a prior shell.
   if [[ -d "${HOME}/.cargo/bin" && ":$PATH:" != *":${HOME}/.cargo/bin:"* ]]; then
@@ -348,13 +446,114 @@ ensure_rust() {
     rustup toolchain install stable --profile minimal
     rustup default stable
   else
-    info "Installing Rust toolchain via rustup..."
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-    export PATH="${HOME}/.cargo/bin:${PATH}"
+    install_rustup_verified
+    if [[ ":$PATH:" != *":${HOME}/.cargo/bin:"* ]]; then
+      export PATH="${HOME}/.cargo/bin:${PATH}"
+    fi
   fi
 
   rust_version_ok || die "Rust >= ${MIN_RUST_MAJOR}.${MIN_RUST_MINOR} is still unavailable after installation (found: $(rustc --version 2>/dev/null || echo none))"
   ok "Rust toolchain ready: $(rustc --version)"
+}
+
+verify_gpg_key_fingerprint() {
+  local key_file="$1"
+  local expected_fpr="$2"
+  local gpg_home gpg_out found_fprs
+  gpg_home="$(mktemp -d)"
+  chmod 700 "$gpg_home"
+  if ! gpg_out="$(gpg --batch --no-options --homedir "$gpg_home" --show-keys --with-fingerprint --with-colons "$key_file" 2>&1)"; then
+    rm -rf "$gpg_home"
+    die "Failed to parse downloaded GPG key (${key_file}): ${gpg_out}"
+  fi
+  rm -rf "$gpg_home"
+  found_fprs="$(printf '%s\n' "$gpg_out" \
+    | awk -F: '$1 == "pub" { want=1; next } want && $1 == "fpr" { print toupper($10); want=0 }')"
+  if [[ "$found_fprs" != "$expected_fpr" ]]; then
+    die "GPG key fingerprint mismatch (expected only ${expected_fpr}, got: ${found_fprs:-none})"
+  fi
+}
+
+configure_nodesource_apt() {
+  local arch
+  arch="$(dpkg --print-architecture)"
+  case "$arch" in
+    amd64|arm64) ;;
+    *) die "Unsupported Debian/Ubuntu architecture '${arch}' for NodeSource Node.js >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}. Install Node.js >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR} manually or use --no-web." ;;
+  esac
+
+  install_sys_packages ca-certificates curl gnupg
+
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  (
+    trap 'rm -rf "$tmpdir"' EXIT
+    local key_asc="${tmpdir}/nodesource.asc"
+    local key_gpg="${tmpdir}/nodesource.gpg"
+    local gpg_home="${tmpdir}/gnupg"
+    install -d -m 0700 "$gpg_home"
+
+    info "Downloading and verifying NodeSource APT signing key..."
+    curl --proto '=https' --tlsv1.2 -fsSL "$NODESOURCE_APT_KEY_URL" -o "$key_asc"
+    verify_gpg_key_fingerprint "$key_asc" "$NODESOURCE_APT_KEY_FPR"
+    ok "Verified NodeSource APT GPG key (${NODESOURCE_APT_KEY_FPR})"
+
+    gpg --batch --no-options --homedir "$gpg_home" --dearmor -o "$key_gpg" "$key_asc"
+    run_sudo install -d -m 0755 /usr/share/keyrings
+    run_sudo install -m 0644 "$key_gpg" /usr/share/keyrings/nodesource.gpg
+  )
+
+  # Remove any legacy/conflicting NodeSource sources file before writing nodesource.list.
+  run_sudo rm -f /etc/apt/sources.list.d/nodesource.sources
+  printf 'deb [arch=%s signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main\n' "$arch" \
+    | run_sudo tee /etc/apt/sources.list.d/nodesource.list >/dev/null
+  run_sudo chmod 0644 /etc/apt/sources.list.d/nodesource.list
+
+  printf 'Package: nodejs\nPin: origin deb.nodesource.com\nPin-Priority: 600\n' \
+    | run_sudo tee /etc/apt/preferences.d/nodejs >/dev/null
+  run_sudo chmod 0644 /etc/apt/preferences.d/nodejs
+
+  # Force apt-get update on the next install_sys_packages call so NodeSource packages are indexed.
+  APT_UPDATED=0
+}
+
+configure_nodesource_dnf() {
+  install_sys_packages ca-certificates curl gnupg2
+
+  local arch
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|aarch64) ;;
+    *) die "Unsupported RPM architecture '${arch}' for NodeSource Node.js 22. Install Node.js >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR} manually or use --no-web." ;;
+  esac
+
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  (
+    trap 'rm -rf "$tmpdir"' EXIT
+    local key_asc="${tmpdir}/nodesource-rpm.key"
+
+    info "Downloading and verifying NodeSource RPM signing key..."
+    curl --proto '=https' --tlsv1.2 -fsSL "$NODESOURCE_RPM_KEY_URL" -o "$key_asc"
+    verify_gpg_key_fingerprint "$key_asc" "$NODESOURCE_RPM_KEY_FPR"
+    ok "Verified NodeSource RPM GPG key (${NODESOURCE_RPM_KEY_FPR})"
+
+    run_sudo install -d -m 0755 /etc/pki/rpm-gpg
+    run_sudo install -m 0644 "$key_asc" /etc/pki/rpm-gpg/RPM-GPG-KEY-nodesource
+  )
+
+  run_sudo tee /etc/yum.repos.d/nodesource-nodejs.repo >/dev/null <<EOF
+[nodesource-nodejs]
+name=Node.js Packages for Linux RPM based distros - ${arch}
+baseurl=https://rpm.nodesource.com/pub_22.x/nodistro/nodejs/${arch}
+priority=9
+enabled=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-nodesource
+module_hotfixes=1
+EOF
+  run_sudo chmod 0644 /etc/yum.repos.d/nodesource-nodejs.repo
+  run_sudo dnf makecache --disablerepo='*' --enablerepo='nodesource-nodejs'
 }
 
 ensure_node() {
@@ -372,22 +571,21 @@ ensure_node() {
 
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     if have node; then
-      warn "Node.js too old: $(node -v) (need >= v${MIN_NODE_MAJOR})"
+      warn "Node.js too old: $(node -v) (need >= v${MIN_NODE_MAJOR}.${MIN_NODE_MINOR})"
     else
-      warn "Node.js missing (need >= v${MIN_NODE_MAJOR}; or re-run with --no-web)"
+      warn "Node.js missing (need >= v${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}; or re-run with --no-web)"
     fi
     return 1
   fi
 
-  info "Installing Node.js >= ${MIN_NODE_MAJOR}..."
+  info "Installing Node.js >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}..."
   case "$PKG_MGR" in
     apt)
-      install_sys_packages ca-certificates curl gnupg
-      curl -fsSL https://deb.nodesource.com/setup_22.x | run_sudo bash -
+      configure_nodesource_apt
       install_sys_packages nodejs
       ;;
     dnf)
-      curl -fsSL https://rpm.nodesource.com/setup_22.x | run_sudo bash -
+      configure_nodesource_dnf
       install_sys_packages nodejs
       ;;
     pacman)
@@ -398,11 +596,11 @@ ensure_node() {
       prepend_brew_keg_bin "node@22"
       ;;
     *)
-      die "Please install Node.js >= ${MIN_NODE_MAJOR} manually (https://nodejs.org) or re-run with --no-web."
+      die "Please install Node.js >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR} manually (https://nodejs.org) or re-run with --no-web."
       ;;
   esac
 
-  node_version_ok || die "Node.js >= ${MIN_NODE_MAJOR} is still unavailable after installation."
+  node_version_ok || die "Node.js >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR} is still unavailable after installation."
   ok "Node.js ready: $(node -v) (npm $(npm -v))"
 }
 
@@ -506,11 +704,15 @@ provision_postgres_native() {
   [[ "$ready" -eq 1 ]] || die "Native PostgreSQL failed to start on ${PG_HOST}:${PG_PORT}"
 
   # Idempotently create role (with CREATEDB so integration tests work) and database.
-  # Validate identifier characters before interpolating into SQL and pipe SQL over stdin
-  # so PG_PASSWORD never appears in process listings (argv).
+  # Validate identifier characters before interpolating into SQL, base64-encode PG_PASSWORD
+  # so it can never break out of SQL quotes/dollar-quoting, and pipe SQL over stdin so
+  # PG_PASSWORD never appears in process listings (argv).
   [[ "$PG_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || die "Unsafe PG_USER identifier: $PG_USER"
   [[ "$PG_DB" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]   || die "Unsafe PG_DB identifier: $PG_DB"
-  local escaped_pass="${PG_PASSWORD//\'/\'\'}"
+  have base64 || die "base64 command is required for safe PostgreSQL password provisioning."
+  local pass_b64
+  pass_b64="$(printf '%s' "$PG_PASSWORD" | base64 | tr -d '\r\n')"
+  [[ "$pass_b64" =~ ^[A-Za-z0-9+/=]+$ ]] || die "Failed to base64-encode PG_PASSWORD"
 
   info "Ensuring PostgreSQL role '${PG_USER}' and database '${PG_DB}' exist..."
   local psql_admin=()
@@ -522,23 +724,27 @@ provision_postgres_native() {
 
   "${psql_admin[@]}" <<SQL >/dev/null
 DO \$\$
+DECLARE
+  target_pass text := convert_from(decode('${pass_b64}', 'base64'), 'UTF8');
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${PG_USER}') THEN
-    CREATE ROLE "${PG_USER}" WITH LOGIN CREATEDB PASSWORD '${escaped_pass}';
+    EXECUTE format('CREATE ROLE %I WITH LOGIN CREATEDB PASSWORD %L', '${PG_USER}', target_pass);
   ELSE
-    ALTER ROLE "${PG_USER}" WITH LOGIN CREATEDB PASSWORD '${escaped_pass}';
+    EXECUTE format('ALTER ROLE %I WITH LOGIN CREATEDB', '${PG_USER}');
   END IF;
 END
 \$\$;
 SQL
 
   "${psql_admin[@]}" <<SQL >/dev/null
-SELECT 'CREATE DATABASE "${PG_DB}" OWNER "${PG_USER}"'
+SELECT format('CREATE DATABASE %I OWNER %I', '${PG_DB}', '${PG_USER}')
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '${PG_DB}')
 \gexec
 SQL
 
-  PGPASSWORD="$PG_PASSWORD" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -c "SELECT 1;" >/dev/null
+  if ! PGPASSWORD="$PG_PASSWORD" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -c "SELECT 1;" >/dev/null 2>&1; then
+    die "Failed to authenticate as PostgreSQL role '${PG_USER}' on ${PG_HOST}:${PG_PORT}/${PG_DB} (if the role already existed with a different password, it was not overwritten; export PG_PASSWORD or DATABASE_URL, or check pg_hba.conf)."
+  fi
   ok "Native PostgreSQL ready at ${PG_HOST}:${PG_PORT}/${PG_DB}"
 }
 
@@ -591,10 +797,10 @@ build_web_frontend() {
     info "Skipping web frontend build (--no-web)"
     return 0
   fi
-  info "Installing web dependencies (npm ci) and building web/dist..."
+  info "Installing web dependencies (npm ci --ignore-scripts) and building web/dist..."
   (
     cd "${REPO_ROOT}/web"
-    npm ci
+    npm ci --ignore-scripts
     npm run build
   )
   ok "Web frontend built at web/dist"
@@ -611,7 +817,7 @@ build_rust_binaries() {
   info "Building Rust binaries (messenger-server, messenger) [${target_sub}]..."
   (
     cd "$REPO_ROOT"
-    cargo build --bins ${profile_flag[@]+"${profile_flag[@]}"}
+    cargo build --locked --bins ${profile_flag[@]+"${profile_flag[@]}"}
   )
   ok "Built ${REPO_ROOT}/target/${target_sub}/messenger-server and messenger"
 
@@ -700,7 +906,7 @@ CLI binary:
   ${REPO_ROOT}/target/${target_sub}/messenger --help
 
 Run the full test suite:
-  TEST_DATABASE_URL="${display_db_url}" cargo test
+  TEST_DATABASE_URL="${display_db_url}" cargo test --locked
 EOF
 }
 
