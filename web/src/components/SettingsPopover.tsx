@@ -148,6 +148,7 @@ export function SettingsPopover(props: SettingsPopoverProps) {
             <div className="settings-label">Theme</div>
             <SegmentedControl
               compact
+              variant="ripple"
               options={THEME_CHOICES}
               value={themeMode}
               ariaLabel="Color theme"
