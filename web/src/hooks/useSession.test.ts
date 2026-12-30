@@ -488,6 +488,49 @@ describe('multi-tab password rotation sync and disconnect probe deferral', () =>
     assert.equal(graceUntil, 0)
     assert.deepEqual(cleared, [{ reason: 'remote_logout', broadcast: false }])
   })
+
+  it('ignores cross-origin auth sync events whose serverUrl does not match the active server', () => {
+    const seen = new Set<string>()
+    let graceCalls = 0
+    let clearCalls = 0
+    let remoteCalls = 0
+
+    const handled = processAuthSyncEvent({
+      event: {
+        kind: 'logout',
+        serverUrl: 'https://other.example.com',
+        senderId: 'tab-other',
+        ts: Date.now(),
+      },
+      tabId: 'tab-self',
+      serverUrl: '',
+      handledSyncKeys: seen,
+      hasSession: true,
+      usesCookieAuth: true,
+      setRotationGraceUntil: () => {
+        graceCalls += 1
+      },
+      onClearSession: () => {
+        clearCalls += 1
+      },
+      onRemoteLogin: () => {
+        remoteCalls += 1
+      },
+      onRemoteSessionRotated: () => {
+        remoteCalls += 1
+      },
+      onRemoteRotationAborted: () => {
+        remoteCalls += 1
+      },
+    })
+
+    assert.equal(handled, 'ignored')
+    assert.equal(seen.size, 0)
+    assert.equal(graceCalls, 0)
+    assert.equal(clearCalls, 0)
+    assert.equal(remoteCalls, 0)
+  })
+
   it('defers an already-in-flight 401 probe if session_rotating arrives before the 401 resolves', async () => {
     let nowMs = 1_700_000_000_000
     let graceUntil = 0
@@ -988,44 +1031,5 @@ describe('password change structured error classification', () => {
         message: 'Password too short',
       },
     )
-  })
-
-  it('ignores cross-origin auth sync events whose serverUrl does not match the active server', () => {
-    let cleared = 0
-    let hydrated = 0
-    let rotationMarked = 0
-
-    const handled = processAuthSyncEvent({
-      event: {
-        kind: 'logout',
-        serverUrl: 'https://other.example.com',
-        senderId: 'tab-other',
-        ts: Date.now(),
-      },
-      tabId: 'tab-self',
-      serverUrl: '',
-      hasSession: true,
-      usesCookieAuth: true,
-      onClearSession: () => {
-        cleared += 1
-      },
-      onHydrateCookie: () => {
-        hydrated += 1
-      },
-      onMarkRotationInFlight: () => {
-        rotationMarked += 1
-      },
-      onEndRotationGrace: () => {
-        rotationMarked += 1
-      },
-      onRefreshAfterRotation: () => {
-        hydrated += 1
-      },
-    })
-
-    assert.equal(handled, 'ignored')
-    assert.equal(cleared, 0)
-    assert.equal(hydrated, 0)
-    assert.equal(rotationMarked, 0)
   })
 })
