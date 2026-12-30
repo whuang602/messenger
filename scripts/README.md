@@ -25,7 +25,8 @@ One-command fresh-machine setup for **Linux (Ubuntu/Debian, Fedora/RHEL, Arch), 
 | `--pg=<mode>` | PostgreSQL setup mode: `auto` (default: reuse -> Docker -> Podman -> native), `docker`, `podman`, `native`, or `skip` |
 | `--release` | Build optimized release binaries (`cargo build --locked --release`) |
 | `--no-web` | Skip building `web/dist` (API/CLI-only server) |
-| `--install-cli` | Install the `messenger` CLI binary into `~/.cargo/bin` |
+| `--install-cli` | Install the `messenger` CLI wrapper into `~/.local/bin` and add it to `PATH` (enabled by default) |
+| `--no-cli` | Skip installing the `messenger` CLI wrapper into `~/.local/bin` and `PATH` |
 | `--start` | Start `messenger-server` automatically after setup completes (logs `https://` when `TLS_CERT_PATH` and `TLS_KEY_PATH` are set) |
 | `--check` | Read-only check of installed tools, versions, and PostgreSQL reachability |
 | `-y`, `--yes` | Non-interactive mode: skip the target picker and pass `-y` / `--noconfirm` to package managers |
@@ -39,6 +40,12 @@ One-command fresh-machine setup for **Linux (Ubuntu/Debian, Fedora/RHEL, Arch), 
   - `pi` defaults to `--pg=native --release`.
   - `steamos` defaults to `--pg=podman` (and stays in debug mode unless `--release` is passed).
 
+### CLI Installation on `PATH`
+
+- After building the Rust binaries, `bootstrap.sh` automatically installs a managed `messenger` CLI wrapper into `~/.local/bin/messenger` (configurable via `CLI_INSTALL_DIR`) and appends an idempotent `# >>> messenger cli path >>>` block to your shell profile (`~/.bashrc`, `~/.zshrc`, or `~/.profile`) so `messenger` works directly without `cargo run --bin messenger` or rebuilding via `cargo install`.
+- On Steam Deck / Distrobox setups, the installed `~/.local/bin/messenger` wrapper is container-aware: invoking `messenger` from the host transparently runs `distrobox enter messenger -- ...`, while invoking it inside the Distrobox executes the compiled binary directly.
+- Existing non-managed binaries at `~/.local/bin/messenger` are never overwritten. Pass `--no-cli` to skip CLI wrapper installation.
+
 ### Steam Deck / Immutable Linux (`--target=steamos`)
 
 Immutable hosts like SteamOS keep `/` read-only and small (~5 GB) while keeping `/home` writable and large. Running `--target=steamos` avoids touching the host root filesystem entirely:
@@ -47,9 +54,9 @@ Immutable hosts like SteamOS keep `/` read-only and small (~5 GB) while keeping 
 2. **Host prerequisites**: Verifies `podman` and `distrobox` (also checking `~/.local/bin`); exits with user-local installation instructions if either is missing.
 3. **Rootless Podman PostgreSQL**: Starts a digest-pinned `docker.io/library/postgres:16-alpine` container bound strictly to `127.0.0.1:${PG_PORT}:5432` with `--security-opt=no-new-privileges` and a named Podman volume (`PG_VOLUME_NAME`, default `messenger-pgdata`) stored under `$HOME`. `PG_PASSWORD` is passed by env-var name (`-e POSTGRES_PASSWORD`, `-e PGPASSWORD`) so credentials never appear in `ps`/argv.
 4. **Debian 13 Distrobox handoff**: Creates or reuses a Distrobox container (`DISTROBOX_NAME`, default `messenger`; `DISTROBOX_IMAGE`, default `docker.io/library/debian:13`) that shares `$HOME` and host networking (`127.0.0.1:5432` and WireGuard `wg0`), then re-invokes `scripts/bootstrap.sh` inside the container with `BOOTSTRAP_IN_DISTROBOX=1 --target=linux --pg=skip` to install build dependencies and compile `web/dist` and Rust binaries.
-5. **Running binaries**: Because the compiled binaries link against the Distrobox container's glibc, invoke them through `distrobox enter messenger -- ...` (printed at the end of bootstrap). Manage Postgres on the host with `podman start messenger-postgres` / `podman stop messenger-postgres`.
+5. **Running binaries**: The installed `messenger` wrapper in `~/.local/bin` automatically enters Distrobox when run on the host; invoke `messenger-server` or `cargo` through `distrobox enter messenger -- ...` (since binaries link against the container's glibc). Manage Postgres on the host with `podman start messenger-postgres` / `podman stop messenger-postgres`.
 
-Customizable environment variables for Podman / Distrobox: `PG_CONTAINER_NAME` (`messenger-postgres`), `PG_VOLUME_NAME` (`messenger-pgdata`), `PG_IMAGE` (digest-pinned `postgres:16-alpine`), `DISTROBOX_NAME` (`messenger`), and `DISTROBOX_IMAGE` (`docker.io/library/debian:13`).
+Customizable environment variables for Podman / Distrobox / CLI: `PG_CONTAINER_NAME` (`messenger-postgres`), `PG_VOLUME_NAME` (`messenger-pgdata`), `PG_IMAGE` (digest-pinned `postgres:16-alpine`), `DISTROBOX_NAME` (`messenger`), `DISTROBOX_IMAGE` (`docker.io/library/debian:13`), and `CLI_INSTALL_DIR` (`~/.local/bin`).
 
 ### Supply-Chain & Self-Hosted Deployment Notes
 
@@ -57,12 +64,34 @@ Customizable environment variables for Podman / Distrobox: `PG_CONTAINER_NAME` (
 - **Safe PostgreSQL provisioning**: Native provisioning base64-encodes `PG_PASSWORD` before interpolation and decodes inside PostgreSQL via `format(...)` over stdin without overwriting existing roles' passwords; Podman provisioning passes `POSTGRES_PASSWORD` and `PGPASSWORD` strictly through process environment variables.
 - Pair `--target=pi` (or `--pg=native --release` / `--target=steamos --release`) with native TLS (`TLS_CERT_PATH` / `TLS_KEY_PATH`) and `DATA_ENCRYPTION_KEY` (see [`../src/README.md`](../src/README.md)) for encrypted LAN or WireGuard/Tailscale deployments.
 
-## `test_bootstrap.sh`
+## `uninstall.sh`
 
-Automated offline regression test suite for `bootstrap.sh` covering target auto-detection, flag validation, interactive TTY picker & non-interactive skipping, rootless Podman PostgreSQL lifecycle/secret hygiene/`--pg=auto` fallback, SteamOS Distrobox handoff + host mutation traps, TLS `https://` launch logging, and Linux/macOS backwards compatibility.
+Safe, repeatable cleanup script for messenger bootstrap artifacts (never modifies `/`, never runs `sudo`/`pacman`/`steamos-readonly`, and never deletes system toolchains or the git repository).
 
 ```bash
-bash -n scripts/bootstrap.sh scripts/test_bootstrap.sh
-shellcheck -S warning scripts/bootstrap.sh scripts/test_bootstrap.sh
+./scripts/uninstall.sh --dry-run            # Preview what would be removed without making changes
+./scripts/uninstall.sh                      # Interactive uninstall (preserves DB volumes & custom DB)
+./scripts/uninstall.sh --yes                # Non-interactive uninstall (preserves DB volumes & custom DB)
+./scripts/uninstall.sh --purge-data --yes   # Also delete Podman/Docker DB volumes and messenger_custom.db
+```
+
+| Flag | Behavior |
+| --- | --- |
+| `--dry-run` | Show planned removals without deleting or modifying any files or containers |
+| `--purge-data` | Also remove PostgreSQL data volumes (`PG_VOLUME_NAME` / Docker Compose volumes) and `CUSTOM_DB_PATH` |
+| `--keep-postgres` | Leave Podman and Docker Compose PostgreSQL containers untouched |
+| `--keep-distrobox` | Leave the Distrobox container untouched |
+| `--keep-builds` | Leave local `target/`, `web/dist`, and `web/node_modules` directories untouched |
+| `-y`, `--yes` | Skip confirmation prompt (required when stdin/stdout is not a TTY) |
+
+`uninstall.sh` only removes `~/.local/bin/messenger` when marked as managed by `bootstrap.sh` (or symlinked into this repo) and strips only the `# >>> messenger cli path >>>` block from shell profiles.
+
+## `test_bootstrap.sh`
+
+Automated offline regression test suite for `bootstrap.sh` and `uninstall.sh` covering target auto-detection, flag validation, interactive TTY picker & non-interactive skipping, rootless Podman PostgreSQL lifecycle/secret hygiene/`--pg=auto` fallback, SteamOS Distrobox handoff + host mutation traps, CLI PATH wrapper installation, `uninstall.sh` safety & cleanup, TLS `https://` launch logging, and Linux/macOS backwards compatibility.
+
+```bash
+bash -n scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
+shellcheck -S warning scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
 ./scripts/test_bootstrap.sh
 ```

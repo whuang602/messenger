@@ -40,10 +40,11 @@ BUILD_WEB=1
 RELEASE_MODE=0
 RELEASE_EXPLICIT=0
 START_SERVER=0
-INSTALL_CLI=0
+INSTALL_CLI=1
 CHECK_ONLY=0
 YES_MODE=0
 BOOTSTRAP_IN_DISTROBOX="${BOOTSTRAP_IN_DISTROBOX:-0}"
+CLI_INSTALL_DIR="${CLI_INSTALL_DIR:-${HOME}/.local/bin}"
 
 # System probe paths (overridable for automated shell tests).
 OS_RELEASE_FILE="${BOOTSTRAP_OS_RELEASE_FILE:-/etc/os-release}"
@@ -97,7 +98,8 @@ Options:
   --pg=<mode>       PostgreSQL setup mode: auto (default), docker, podman, native, or skip
   --no-web          Skip Node.js check and web/ frontend build
   --release         Build optimized release binaries (target/release/*)
-  --install-cli     Also install the \`messenger\` CLI into ~/.cargo/bin
+  --install-cli     Install the \`messenger\` CLI into ~/.local/bin and PATH (enabled by default)
+  --no-cli          Skip installing the \`messenger\` CLI wrapper into ~/.local/bin and PATH
   --start           Start messenger-server immediately after setup finishes
   --check           Check installed dependencies only (make no changes)
   -y, --yes         Non-interactive installs (skip target prompt; pass -y/--noconfirm)
@@ -118,6 +120,7 @@ Environment overrides:
   PG_IMAGE               Podman Postgres image (default: digest-pinned postgres:16-alpine)
   DISTROBOX_NAME         Distrobox container name for --target=steamos (default: messenger)
   DISTROBOX_IMAGE        Distrobox container image (default: docker.io/library/debian:13)
+  CLI_INSTALL_DIR        Directory for the \`messenger\` CLI wrapper (default: ~/.local/bin)
   MESSENGER_BIND_ADDR    Bind address when using --start (default: 127.0.0.1:8080)
   CUSTOM_DB_PATH         Path to mirrored db-engine file (default: ./messenger_custom.db)
   TLS_CERT_PATH          Optional TLS certificate path (enables https:// log output in --start)
@@ -177,6 +180,7 @@ parse_args() {
       --no-web)      BUILD_WEB=0 ;;
       --release)     RELEASE_MODE=1; RELEASE_EXPLICIT=1 ;;
       --install-cli) INSTALL_CLI=1 ;;
+      --no-cli)      INSTALL_CLI=0 ;;
       --start)       START_SERVER=1 ;;
       --check)       CHECK_ONLY=1 ;;
       -y|--yes)      YES_MODE=1 ;;
@@ -1178,7 +1182,7 @@ distrobox_container_exists() {
   local target_name="$1"
   local list_out=""
   list_out="$(distrobox list --no-color 2>/dev/null || true)"
-  printf '%s\n' "$list_out" | awk -F'|' -v target="$target_name" '
+  awk -F'|' -v target="$target_name" '
     NR == 1 { next }
     {
       name = $2
@@ -1189,7 +1193,7 @@ distrobox_container_exists() {
       }
     }
     END { exit(found ? 0 : 1) }
-  '
+  ' <<< "$list_out"
 }
 
 steamos_check_host() {
@@ -1265,6 +1269,7 @@ export_runtime_env_vars() {
   export PG_CONTAINER_NAME
   export PG_VOLUME_NAME
   export DISTROBOX_NAME
+  export CLI_INSTALL_DIR
   export MESSENGER_BIND_ADDR
   export CUSTOM_DB_PATH
 
@@ -1351,7 +1356,7 @@ EOF
   local inner_args=("--target=linux" "--pg=skip")
   [[ "$RELEASE_MODE" -eq 1 ]] && inner_args+=("--release")
   [[ "$BUILD_WEB" -eq 0 ]]    && inner_args+=("--no-web")
-  [[ "$INSTALL_CLI" -eq 1 ]]  && inner_args+=("--install-cli")
+  [[ "$INSTALL_CLI" -eq 0 ]]  && inner_args+=("--no-cli")
   [[ "$START_SERVER" -eq 1 ]] && inner_args+=("--start")
   [[ "$YES_MODE" -eq 1 ]]     && inner_args+=("--yes")
 
@@ -1379,6 +1384,197 @@ build_web_frontend() {
   ok "Web frontend built at web/dist"
 }
 
+shell_single_quote() {
+  local s="$1" q="'"
+  printf "'%s'" "${s//$q/$q\\$q$q}"
+}
+
+validate_cli_install_dir() {
+  local dir="$1"
+  [[ -n "$dir" ]] || die "CLI_INSTALL_DIR cannot be empty."
+  case "$dir" in
+    *$'\n'*|*$'\r'*|*:*)
+      die "Unsafe CLI_INSTALL_DIR (cannot contain newlines or colons): '${dir}'"
+      ;;
+  esac
+  local trimmed="${dir%/}"
+  [[ -z "$trimmed" ]] && trimmed="/"
+  case "$trimmed" in
+    /|/bin|/sbin|/usr|/usr/bin|/usr/sbin|/etc|/lib|/lib64)
+      die "Refusing to use system directory as CLI_INSTALL_DIR: '${dir}'"
+      ;;
+  esac
+}
+
+file_has_managed_cli_marker() {
+  local path="$1" marker="$2"
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  awk -v marker="$marker" '
+    NR <= 5 && $0 == marker { found = 1; exit 0 }
+    NR > 5 { exit 1 }
+    END { exit(found ? 0 : 1) }
+  ' "$path" 2>/dev/null
+}
+
+ensure_cli_dir_in_shell_rc() {
+  local cli_dir="$1"
+  local path_start="# >>> messenger cli path >>>"
+  local path_end="# <<< messenger cli path <<<"
+  local sq_dir sq_colon_dir desired_export
+  sq_dir="$(shell_single_quote "$cli_dir")"
+  sq_colon_dir="$(shell_single_quote ":${cli_dir}:")"
+  desired_export="  *) export PATH=${sq_dir}\":\$PATH\" ;;"
+
+  if [[ ":$PATH:" != *":${cli_dir}:"* ]]; then
+    export PATH="${cli_dir}:${PATH}"
+  fi
+
+  local rc_targets=()
+  local candidate
+  for candidate in "${HOME}/.bashrc" "${HOME}/.bash_profile" "${HOME}/.zshrc" "${HOME}/.profile"; do
+    if [[ -f "$candidate" || -L "$candidate" ]]; then
+      rc_targets+=("$candidate")
+    fi
+  done
+
+  if [[ "${#rc_targets[@]}" -eq 0 ]]; then
+    case "${SHELL:-}" in
+      *zsh)  rc_targets=("${HOME}/.zshrc") ;;
+      *bash) rc_targets=("${HOME}/.bashrc") ;;
+      *)     rc_targets=("${HOME}/.profile") ;;
+    esac
+  fi
+
+  local rc_file updated=0
+  for rc_file in "${rc_targets[@]}"; do
+    if [[ -L "$rc_file" ]]; then
+      warn "Skipping symlinked shell rc ${rc_file} (add ${cli_dir} to PATH manually)."
+      continue
+    fi
+    if [[ -f "$rc_file" ]] && grep -qF -- "$path_start" "$rc_file" 2>/dev/null; then
+      if grep -qF -- "$desired_export" "$rc_file" 2>/dev/null; then
+        continue
+      fi
+      # Managed block exists for an older CLI_INSTALL_DIR; replace it safely if balanced.
+      local mode="" tmp_rc=""
+      mode="$(stat -c '%a' "$rc_file" 2>/dev/null || stat -f '%Lp' "$rc_file" 2>/dev/null || true)"
+      tmp_rc="$(mktemp "${rc_file}.messenger-bootstrap.XXXXXX")"
+      if ! awk -v start="$path_start" -v end="$path_end" '
+        $0 == start { skipping = 1; next }
+        skipping && $0 == end { skipping = 0; next }
+        !skipping { print }
+        END { if (skipping) exit 2 }
+      ' "$rc_file" > "$tmp_rc"; then
+        rm -f -- "$tmp_rc"
+        warn "Skipping ${rc_file}: unclosed managed PATH block (missing '${path_end}'); left untouched."
+        continue
+      fi
+      {
+        printf '\n%s\n' "$path_start"
+        printf 'case ":$PATH:" in\n'
+        printf '  *%s*) ;;\n' "$sq_colon_dir"
+        printf '%s\n' "$desired_export"
+        printf 'esac\n'
+        printf '%s\n' "$path_end"
+      } >> "$tmp_rc"
+      if [[ -n "$mode" ]]; then
+        chmod "$mode" "$tmp_rc" 2>/dev/null || true
+      fi
+      if ! mv -f -- "$tmp_rc" "$rc_file"; then
+        rm -f -- "$tmp_rc"
+        die "Failed to update ${rc_file}"
+      fi
+      updated=1
+      ok "Updated ${cli_dir} PATH entry in ${rc_file}"
+      continue
+    fi
+    {
+      printf '\n%s\n' "$path_start"
+      printf 'case ":$PATH:" in\n'
+      printf '  *%s*) ;;\n' "$sq_colon_dir"
+      printf '%s\n' "$desired_export"
+      printf 'esac\n'
+      printf '%s\n' "$path_end"
+    } >> "$rc_file"
+    updated=1
+    ok "Added ${cli_dir} to PATH in ${rc_file}"
+  done
+
+  if [[ "$updated" -eq 0 ]]; then
+    ok "${cli_dir} PATH entry already configured in shell profile"
+  fi
+}
+
+install_cli_to_path() {
+  local target_sub="$1"
+  local cli_bin="${REPO_ROOT}/target/${target_sub}/messenger"
+  [[ -x "$cli_bin" ]] || die "CLI binary not found at ${cli_bin}"
+
+  validate_cli_install_dir "$CLI_INSTALL_DIR"
+  mkdir -p -- "$CLI_INSTALL_DIR"
+  local abs_cli_dir
+  abs_cli_dir="$(cd -- "$CLI_INSTALL_DIR" && pwd)"
+  validate_cli_install_dir "$abs_cli_dir"
+  CLI_INSTALL_DIR="$abs_cli_dir"
+
+  local wrapper_path="${CLI_INSTALL_DIR}/messenger"
+  local managed_marker="# messenger-bootstrap-managed"
+
+  if [[ -e "$wrapper_path" || -L "$wrapper_path" ]]; then
+    local is_managed=0
+    if [[ -L "$wrapper_path" ]]; then
+      local link_target=""
+      link_target="$(readlink "$wrapper_path" 2>/dev/null || true)"
+      if [[ "$link_target" == "${REPO_ROOT}/"* ]]; then
+        is_managed=1
+      fi
+    elif file_has_managed_cli_marker "$wrapper_path" "$managed_marker"; then
+      is_managed=1
+    fi
+    if [[ "$is_managed" -eq 0 ]]; then
+      warn "Skipping CLI PATH install: ${wrapper_path} already exists and is not managed by messenger bootstrap."
+      return 0
+    fi
+  fi
+
+  local quoted_bin quoted_box tmp_wrapper
+  quoted_bin="$(printf '%q' "$cli_bin")"
+  if [[ "$BOOTSTRAP_IN_DISTROBOX" == "1" ]]; then
+    validate_container_name "DISTROBOX_NAME" "$DISTROBOX_NAME"
+    quoted_box="$(printf '%q' "$DISTROBOX_NAME")"
+  fi
+
+  tmp_wrapper="$(mktemp "${CLI_INSTALL_DIR}/.messenger.tmp.XXXXXX")"
+
+  if [[ "$BOOTSTRAP_IN_DISTROBOX" == "1" ]]; then
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf '%s\n' "$managed_marker"
+      printf 'set -euo pipefail\n'
+      printf 'if [[ -n "${CONTAINER_ID:-}" || -f "${BOOTSTRAP_CONTAINERENV_FILE:-/run/.containerenv}" || -f "${BOOTSTRAP_DOCKERENV_FILE:-/.dockerenv}" ]]; then\n'
+      printf '  exec -- %s "$@"\n' "$quoted_bin"
+      printf 'fi\n'
+      printf 'if ! command -v distrobox >/dev/null 2>&1 && [[ -x "${HOME}/.local/bin/distrobox" ]]; then\n'
+      printf '  export PATH="${HOME}/.local/bin:${PATH}"\n'
+      printf 'fi\n'
+      printf 'exec distrobox enter %s -- %s "$@"\n' "$quoted_box" "$quoted_bin"
+    } > "$tmp_wrapper"
+  else
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf '%s\n' "$managed_marker"
+      printf 'set -euo pipefail\n'
+      printf 'exec -- %s "$@"\n' "$quoted_bin"
+    } > "$tmp_wrapper"
+  fi
+
+  chmod 0755 "$tmp_wrapper"
+  mv -f -- "$tmp_wrapper" "$wrapper_path"
+  ok "Installed 'messenger' CLI wrapper to ${wrapper_path}"
+
+  ensure_cli_dir_in_shell_rc "$CLI_INSTALL_DIR"
+}
+
 build_rust_binaries() {
   local profile_flag=()
   local target_sub="debug"
@@ -1395,12 +1591,9 @@ build_rust_binaries() {
   ok "Built ${REPO_ROOT}/target/${target_sub}/messenger-server and messenger"
 
   if [[ "$INSTALL_CLI" -eq 1 ]]; then
-    info "Installing 'messenger' CLI into ~/.cargo/bin..."
-    (
-      cd "$REPO_ROOT"
-      cargo install --path . --bin messenger --locked
-    )
-    ok "Installed 'messenger' CLI into ~/.cargo/bin"
+    install_cli_to_path "$target_sub"
+  else
+    info "Skipping CLI PATH install (--no-cli)"
   fi
 }
 
@@ -1434,7 +1627,7 @@ start_server() {
 }
 
 print_completion_summary() {
-  local target_sub="debug" release_hint="" static_line_box="" static_line_std=""
+  local target_sub="debug" release_hint="" static_line_box="" static_line_std="" cli_hint=""
   if [[ "$RELEASE_MODE" -eq 1 ]]; then
     target_sub="release"
     release_hint=" --release"
@@ -1449,13 +1642,23 @@ print_completion_summary() {
     display_db_url="$DATABASE_URL"
   fi
 
+  local distrobox_wrapper_note=""
+  if [[ "$INSTALL_CLI" -eq 1 ]]; then
+    cli_hint="  messenger --help   (installed at ${CLI_INSTALL_DIR}/messenger; open a new shell if PATH was just updated)"
+    distrobox_wrapper_note=" (the 'messenger' CLI wrapper in ${CLI_INSTALL_DIR} handles this automatically)"
+  elif [[ "$BOOTSTRAP_IN_DISTROBOX" == "1" ]]; then
+    cli_hint="  distrobox enter ${DISTROBOX_NAME} -- \"${REPO_ROOT}/target/${target_sub}/messenger\" --help"
+  else
+    cli_hint="  \"${REPO_ROOT}/target/${target_sub}/messenger\" --help"
+  fi
+
   if [[ "$BOOTSTRAP_IN_DISTROBOX" == "1" ]]; then
     cat <<EOF
 
 Bootstrap complete (Distrobox container '${DISTROBOX_NAME}')!
 
-Note: Binaries compiled inside Distrobox link against the container's glibc, so run them
-via 'distrobox enter ${DISTROBOX_NAME} -- ...'. Host PostgreSQL is managed via:
+Note: Binaries compiled inside Distrobox link against the container's glibc, so server/cargo
+commands run via 'distrobox enter ${DISTROBOX_NAME} -- ...'${distrobox_wrapper_note}. Host PostgreSQL is managed via:
   podman start ${PG_CONTAINER_NAME}
   podman stop ${PG_CONTAINER_NAME}
 
@@ -1468,11 +1671,14 @@ ${static_line_box}    "${REPO_ROOT}/target/${target_sub}/messenger-server"
 Or re-run with --start:
   ./scripts/bootstrap.sh --target=steamos${release_hint} --start
 
-CLI binary:
-  distrobox enter ${DISTROBOX_NAME} -- "${REPO_ROOT}/target/${target_sub}/messenger" --help
+CLI:
+${cli_hint}
 
 Run the full test suite:
   distrobox enter ${DISTROBOX_NAME} -- env TEST_DATABASE_URL="${display_db_url}" cargo test --locked
+
+To uninstall later:
+  ./scripts/uninstall.sh --dry-run
 EOF
     return 0
   fi
@@ -1489,11 +1695,14 @@ ${static_line_std}  "${REPO_ROOT}/target/${target_sub}/messenger-server"
 Or re-run with --start:
   ./scripts/bootstrap.sh${release_hint} --start
 
-CLI binary:
-  "${REPO_ROOT}/target/${target_sub}/messenger" --help
+CLI:
+${cli_hint}
 
 Run the full test suite:
   TEST_DATABASE_URL="${display_db_url}" cargo test --locked
+
+To uninstall later:
+  ./scripts/uninstall.sh --dry-run
 EOF
 }
 

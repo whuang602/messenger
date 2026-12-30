@@ -137,12 +137,16 @@ case "\$sub" in
       "\${POSTGRES_USER:-}" "\${POSTGRES_PASSWORD:-}" "\${POSTGRES_DB:-}" > "\${STATE}/podman_run_env.log"
     cname=""
     pmap=""
+    vmap=""
     while [[ \$# -gt 0 ]]; do
       if [[ "\$1" == "--name" ]]; then
         cname="\${2:-}"
         shift 2
       elif [[ "\$1" == "-p" ]]; then
         pmap="\${2:-}"
+        shift 2
+      elif [[ "\$1" == "-v" ]]; then
+        vmap="\${2:-}"
         shift 2
       else
         shift
@@ -152,7 +156,25 @@ case "\$sub" in
     if [[ -n "\$pmap" ]]; then
       printf '%s\n' "\${pmap%:*}" > "\${STATE}/container_\${cname}_port"
     fi
+    if [[ -n "\$vmap" ]]; then
+      touch "\${STATE}/volume_\${vmap%%:*}_exists"
+    fi
     echo "cid-123456"
+    ;;
+  rm)
+    cname="\${!#}"
+    rm -f "\${STATE}/container_\${cname}_exists" "\${STATE}/container_\${cname}_running" "\${STATE}/container_\${cname}_port"
+    ;;
+  volume)
+    action="\${1:-}"
+    vname="\${2:-}"
+    if [[ "\$action" == "exists" ]]; then
+      [[ -f "\${STATE}/volume_\${vname}_exists" ]]
+    elif [[ "\$action" == "rm" ]]; then
+      rm -f "\${STATE}/volume_\${vname}_exists"
+    else
+      exit 1
+    fi
     ;;
   exec)
     if [[ "\${1:-}" == "-e" ]]; then
@@ -219,6 +241,19 @@ case "\$sub" in
       fi
     done
     printf 'abc123456789 | %s | Created | docker.io/library/debian:13\n' "\$cname" >> "\${STATE}/distrobox_list.txt"
+    ;;
+  rm)
+    cname="\${!#}"
+    if [[ -f "\${STATE}/distrobox_list.txt" ]]; then
+      awk -F'|' -v target="\$cname" '
+        NR == 1 { print; next }
+        {
+          n = \$2; gsub(/^[[:space:]]+|[[:space:]]+\$/, "", n)
+          if (n != target) print
+        }
+      ' "\${STATE}/distrobox_list.txt" > "\${STATE}/distrobox_list.tmp"
+      mv "\${STATE}/distrobox_list.tmp" "\${STATE}/distrobox_list.txt"
+    fi
     ;;
   enter)
     printf 'BOOTSTRAP_IN_DISTROBOX=%s\nPG_PASSWORD=%s\nDATA_ENCRYPTION_KEY=%s\nADMIN_TOKEN=%s\nREGISTRATION_INVITE_CODE=%s\nDATABASE_URL=%s\n' \
@@ -751,7 +786,7 @@ EOF
     export DATA_ENCRYPTION_KEY="$secret_key"
     export ADMIN_TOKEN="$secret_admin"
     export REGISTRATION_INVITE_CODE="$secret_invite"
-    bash "$BOOTSTRAP" --release --no-web --install-cli --yes 2>&1
+    bash "$BOOTSTRAP" --release --no-web --no-cli --yes 2>&1
   )"
 
   [[ ! -f "${dir}/state/traps.log" ]] || fail "SteamOS flow invoked forbidden host command: $(cat "${dir}/state/traps.log")"
@@ -764,7 +799,7 @@ EOF
     "creates Debian 13 Distrobox 'messenger' despite 'messenger-old' and 'my-messenger' existing"
   assert_contains "$dbx_argv" "enter messenger -- env BOOTSTRAP_IN_DISTROBOX=1 DISTROBOX_NAME=messenger PG_CONTAINER_NAME=messenger-postgres" \
     "re-execs bootstrap.sh inside Distrobox with BOOTSTRAP_IN_DISTROBOX=1"
-  assert_contains "$dbx_argv" "--target=linux --pg=skip --release --no-web --install-cli --yes" \
+  assert_contains "$dbx_argv" "--target=linux --pg=skip --release --no-web --no-cli --yes" \
     "forwards flags cleanly into Distrobox"
 
   # Verify ZERO secrets leaked into distrobox argv, and ALL secrets inherited via environment!
@@ -882,7 +917,8 @@ EOF
     print_completion_summary
   )"
   assert_contains "$out" "distrobox enter messenger -- env" "Distrobox summary wraps server command"
-  assert_contains "$out" "distrobox enter messenger -- " "Distrobox summary wraps CLI command"
+  assert_contains "$out" "messenger --help" "Distrobox summary highlights messenger CLI on PATH"
+  assert_contains "$out" "./scripts/uninstall.sh --dry-run" "Distrobox summary references uninstall.sh"
   assert_contains "$out" "podman start messenger-postgres" "Distrobox summary documents podman Postgres lifecycle"
   assert_contains "$out" "./scripts/bootstrap.sh --target=steamos --release --start" "Distrobox summary preserves --release in re-run hint"
   assert_not_contains "$out" "STATIC_DIR=" "Distrobox summary omits STATIC_DIR when BUILD_WEB=0"
@@ -965,6 +1001,295 @@ EOF
   pass "start_server() http/https TLS logging and Linux/macOS backwards compatibility"
 }
 
+# ---------- 7. CLI PATH Wrapper Installation (Standard & Distrobox) ----------
+test_cli_path_installation() {
+  local dir
+  dir="$(make_case_dir cli_path)"
+  mkdir -p "${dir}/repo/target/release" "${dir}/home"
+  printf '# existing user config\nexport FOO=bar\n' > "${dir}/home/.bashrc"
+
+  write_stub "${dir}/repo/target/release/messenger" <<'EOF'
+#!/usr/bin/env bash
+printf 'CLI_DIRECT:%s\n' "$*"
+EOF
+
+  # 7a. Standard host installs managed wrapper + adds idempotent PATH block to ~/.bashrc
+  (
+    export HOME="${dir}/home"
+    export CLI_INSTALL_DIR="${dir}/home/.local/bin"
+    export BOOTSTRAP_IN_DISTROBOX=0
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    # shellcheck disable=SC2034
+    REPO_ROOT="${dir}/repo"
+    install_cli_to_path "release" >/dev/null
+    # Re-run to verify idempotency (no duplicate PATH block)
+    install_cli_to_path "release" >/dev/null
+  )
+
+  [[ -x "${dir}/home/.local/bin/messenger" ]] || fail "standard CLI wrapper not executable"
+  local cli_out
+  cli_out="$("${dir}/home/.local/bin/messenger" status --json)"
+  assert_eq "CLI_DIRECT:status --json" "$cli_out" "standard CLI wrapper forwards args directly to binary"
+
+  local block_count
+  block_count="$(grep -cF '# >>> messenger cli path >>>' "${dir}/home/.bashrc")"
+  assert_eq "1" "$block_count" "PATH block appended exactly once to ~/.bashrc"
+
+  # 7b. Distrobox host installs Distrobox-aware wrapper (calls distrobox enter on host, direct inside container)
+  write_stub "${dir}/bin/distrobox" <<'EOF'
+#!/usr/bin/env bash
+printf 'DBX_WRAP:%s\n' "$*"
+EOF
+  (
+    export HOME="${dir}/home"
+    export CLI_INSTALL_DIR="${dir}/home/.local/bin"
+    export BOOTSTRAP_IN_DISTROBOX=1
+    export DISTROBOX_NAME="messenger"
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    # shellcheck disable=SC2034
+    REPO_ROOT="${dir}/repo"
+    install_cli_to_path "release" >/dev/null
+  )
+
+  # Inside container (CONTAINER_ID set) -> invokes binary directly without nesting distrobox
+  cli_out="$(CONTAINER_ID="messenger" PATH="${dir}/bin:/usr/bin:/bin" "${dir}/home/.local/bin/messenger" --version)"
+  assert_eq "CLI_DIRECT:--version" "$cli_out" "Distrobox CLI wrapper runs binary directly inside container"
+
+  # On host (explicitly isolated from real container marker files) -> wraps with distrobox enter messenger -- ...
+  cli_out="$(
+    CONTAINER_ID="" \
+    BOOTSTRAP_CONTAINERENV_FILE="${dir}/no_containerenv" \
+    BOOTSTRAP_DOCKERENV_FILE="${dir}/no_dockerenv" \
+    PATH="${dir}/bin:/usr/bin:/bin" \
+    "${dir}/home/.local/bin/messenger" send hi
+  )"
+  assert_contains "$cli_out" "DBX_WRAP:enter messenger -- ${dir}/repo/target/release/messenger send hi" \
+    "Distrobox CLI wrapper delegates to distrobox enter on host"
+
+  # On host when distrobox ONLY lives in ~/.local/bin (not in PATH) -> wrapper still finds it
+  write_stub "${dir}/home/.local/bin/distrobox" <<'EOF'
+#!/usr/bin/env bash
+printf 'LOCAL_DBX_WRAP:%s\n' "$*"
+EOF
+  cli_out="$(
+    HOME="${dir}/home" \
+    CONTAINER_ID="" \
+    BOOTSTRAP_CONTAINERENV_FILE="${dir}/no_containerenv" \
+    BOOTSTRAP_DOCKERENV_FILE="${dir}/no_dockerenv" \
+    PATH="/usr/bin:/bin" \
+    "${dir}/home/.local/bin/messenger" ping
+  )"
+  assert_contains "$cli_out" "LOCAL_DBX_WRAP:enter messenger -- ${dir}/repo/target/release/messenger ping" \
+    "Distrobox CLI wrapper finds distrobox in ~/.local/bin even when absent from PATH"
+  rm -f -- "${dir}/home/.local/bin/distrobox"
+
+  # 7c. Special characters in CLI_INSTALL_DIR are POSIX /bin/sh safe (no command injection!)
+  local tricky_dir="${dir}/home/my \$pwn \"bin\" *glob"
+  local inject_marker="${dir}/injected_should_not_exist"
+  mkdir -p -- "$tricky_dir"
+  (
+    export HOME="${dir}/home"
+    export CLI_INSTALL_DIR="$tricky_dir"
+    export BOOTSTRAP_IN_DISTROBOX=0
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    # shellcheck disable=SC2034
+    REPO_ROOT="${dir}/repo"
+    install_cli_to_path "release" >/dev/null
+  )
+  local sh_path_out
+  sh_path_out="$(HOME="${dir}/home" PATH="/usr/bin:/bin" /bin/sh -c '. "$1" && printf "%s\n" "$PATH"' _ "${dir}/home/.bashrc")"
+  [[ ! -e "$inject_marker" ]] || fail "rc block executed injected command"
+  assert_contains "$sh_path_out" "$tricky_dir" "POSIX /bin/sh safely exports CLI_INSTALL_DIR containing spaces/quotes/dollar/glob"
+
+  # Restore standard CLI_INSTALL_DIR and verify managed block updates cleanly without duplicating
+  (
+    export HOME="${dir}/home"
+    export CLI_INSTALL_DIR="${dir}/home/.local/bin"
+    export BOOTSTRAP_IN_DISTROBOX=0
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    # shellcheck disable=SC2034
+    REPO_ROOT="${dir}/repo"
+    install_cli_to_path "release" >/dev/null
+  )
+  block_count="$(grep -cF '# >>> messenger cli path >>>' "${dir}/home/.bashrc")"
+  assert_eq "1" "$block_count" "re-pointing CLI_INSTALL_DIR updates managed rc block in place without duplicating"
+
+  # 7d. Refuses to clobber an unmanaged third-party binary named 'messenger'
+  printf '#!/usr/bin/env bash\necho CUSTOM_USER_TOOL\n' > "${dir}/home/.local/bin/messenger"
+  chmod +x "${dir}/home/.local/bin/messenger"
+  local warn_out
+  warn_out="$(
+    export HOME="${dir}/home"
+    export CLI_INSTALL_DIR="${dir}/home/.local/bin"
+    export BOOTSTRAP_IN_DISTROBOX=0
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    # shellcheck disable=SC2034
+    REPO_ROOT="${dir}/repo"
+    install_cli_to_path "release" 2>&1
+  )"
+  assert_contains "$warn_out" "not managed by messenger bootstrap" "warns when unmanaged CLI binary exists"
+  assert_eq "CUSTOM_USER_TOOL" "$("${dir}/home/.local/bin/messenger")" "unmanaged CLI binary preserved untouched"
+
+  pass "CLI PATH wrapper installation (standard, Distrobox ~/.local/bin, POSIX quoting, rc update, unmanaged protection)"
+}
+
+# ---------- 8. scripts/uninstall.sh Verification ----------
+test_uninstall_script() {
+  local dir uninstall_script
+  dir="$(make_case_dir uninstall)"
+  uninstall_script="${SCRIPT_DIR}/uninstall.sh"
+  [[ -f "$uninstall_script" ]] || fail "scripts/uninstall.sh not found"
+
+  install_host_mutation_traps "${dir}/bin" "${dir}/state/traps.log"
+  install_podman_stub "${dir}/bin" "${dir}/state"
+  install_distrobox_stub "${dir}/home/.local/bin" "${dir}/state"
+
+  # Seed a fake repo copy + Cargo.toml + build artifacts + custom DB + managed CLI + cargo metadata + rc files + Podman & Distrobox state
+  mkdir -p "${dir}/fake_repo/scripts" "${dir}/fake_repo/target/debug" "${dir}/fake_repo/web/dist" "${dir}/fake_repo/web/node_modules"
+  mkdir -p "${dir}/home/.local/bin" "${dir}/home/.cargo/bin"
+  touch "${dir}/fake_repo/Cargo.toml"
+  cp "$uninstall_script" "${dir}/fake_repo/scripts/uninstall.sh"
+  chmod +x "${dir}/fake_repo/scripts/uninstall.sh"
+  touch "${dir}/fake_repo/target/debug/messenger" "${dir}/fake_repo/web/dist/index.html" "${dir}/fake_repo/messenger_custom.db"
+  touch "${dir}/home/.cargo/bin/messenger"
+  printf '{"installs":{"messenger 0.1.0 (path+file://%s)":{"bins":["messenger"]}}}\n' "${dir}/fake_repo" > "${dir}/home/.cargo/.crates2.json"
+  printf '#!/usr/bin/env bash\n# messenger-bootstrap-managed\nexec true\n' > "${dir}/home/.local/bin/messenger"
+  chmod +x "${dir}/home/.local/bin/messenger"
+  cat > "${dir}/home/.bashrc" <<'EOF'
+export BEFORE=1
+
+# >>> messenger cli path >>>
+case ":$PATH:" in
+  *':/tmp/example:'*) ;;
+  *) export PATH='/tmp/example'":$PATH" ;;
+esac
+# <<< messenger cli path <<<
+export AFTER=2
+EOF
+  chmod 0644 "${dir}/home/.bashrc"
+
+  # Seed an unclosed managed block in .zshrc (must NOT wipe remainder!) and a symlinked .profile (must NOT clobber symlink!)
+  cat > "${dir}/home/.zshrc" <<'EOF'
+export ZSH_KEEP_BEFORE=1
+# >>> messenger cli path >>>
+export ZSH_KEEP_AFTER=2
+EOF
+  printf 'export SYMLINK_RC=1\n# >>> messenger cli path >>>\n# <<< messenger cli path <<<\n' > "${dir}/real_profile"
+  ln -s "${dir}/real_profile" "${dir}/home/.profile"
+
+  touch "${dir}/state/container_messenger-postgres_exists" \
+        "${dir}/state/container_messenger-postgres_running" \
+        "${dir}/state/volume_messenger-pgdata_exists"
+  cat > "${dir}/state/distrobox_list.txt" <<'EOF'
+ID           | NAME                 | STATUS             | IMAGE
+111111111111 | messenger-other      | Up 1 hour          | docker.io/library/debian:13
+222222222222 | messenger            | Up 1 hour          | docker.io/library/debian:13
+EOF
+
+  # 8a. --help works and non-TTY without --yes fails safe (exits 1 without deleting anything)
+  bash "${dir}/fake_repo/scripts/uninstall.sh" --help >/dev/null
+  local rc=0 out=""
+  out="$(
+    export PATH="${dir}/bin:/usr/bin:/bin"
+    export HOME="${dir}/home"
+    bash "${dir}/fake_repo/scripts/uninstall.sh" </dev/null 2>&1
+  )" || rc=$?
+  assert_eq "1" "$rc" "non-interactive uninstall without --yes refuses safely"
+  assert_contains "$out" "without --yes" "non-interactive refusal prints clear hint"
+  [[ -f "${dir}/home/.local/bin/messenger" ]] || fail "non-interactive refusal deleted CLI"
+
+  # 8b. --dry-run previews actions without modifying anything
+  out="$(
+    export PATH="${dir}/bin:/usr/bin:/bin"
+    export HOME="${dir}/home"
+    export BOOTSTRAP_DOCKERENV_FILE="${dir}/fs/none1"
+    export BOOTSTRAP_CONTAINERENV_FILE="${dir}/fs/none2"
+    export CONTAINER_ID=""
+    bash "${dir}/fake_repo/scripts/uninstall.sh" --dry-run 2>&1
+  )"
+  assert_contains "$out" "[dry-run]" "--dry-run prints preview actions"
+  [[ -f "${dir}/home/.local/bin/messenger" ]] || fail "--dry-run deleted CLI wrapper"
+  [[ -f "${dir}/state/container_messenger-postgres_exists" ]] || fail "--dry-run removed Podman container"
+  [[ -d "${dir}/fake_repo/target" ]] || fail "--dry-run removed target/"
+
+  # 8c. Standard --yes uninstall removes CLI, PATH block, Podman container, Distrobox, builds — preserves DB volume & custom DB!
+  out="$(
+    export PATH="${dir}/bin:/usr/bin:/bin"
+    export HOME="${dir}/home"
+    export BOOTSTRAP_DOCKERENV_FILE="${dir}/fs/none1"
+    export BOOTSTRAP_CONTAINERENV_FILE="${dir}/fs/none2"
+    export CONTAINER_ID=""
+    bash "${dir}/fake_repo/scripts/uninstall.sh" --yes 2>&1
+  )"
+  [[ ! -f "${dir}/state/traps.log" ]] || fail "uninstall.sh triggered forbidden host command: $(cat "${dir}/state/traps.log")"
+  [[ ! -e "${dir}/home/.local/bin/messenger" ]] || fail "managed CLI wrapper was not removed"
+  [[ ! -e "${dir}/home/.cargo/bin/messenger" ]] || fail "repo-installed legacy cargo CLI binary was not removed"
+  [[ ! -e "${dir}/state/container_messenger-postgres_exists" ]] || fail "Podman Postgres container was not removed"
+  [[ -f "${dir}/state/volume_messenger-pgdata_exists" ]] || fail "Podman data volume deleted without --purge-data"
+  [[ -f "${dir}/fake_repo/messenger_custom.db" ]] || fail "messenger_custom.db deleted without --purge-data"
+  [[ ! -d "${dir}/fake_repo/target" ]] || fail "target/ was not removed"
+  [[ ! -d "${dir}/fake_repo/web/dist" ]] || fail "web/dist was not removed"
+
+  # Verify exact Distrobox removal ('messenger' gone, 'messenger-other' untouched)
+  local dbx_remaining
+  dbx_remaining="$(cat "${dir}/state/distrobox_list.txt")"
+  assert_contains "$dbx_remaining" "messenger-other" "unrelated Distrobox container preserved"
+  assert_not_contains "$dbx_remaining" "| messenger " "target Distrobox container removed"
+
+  # Verify ~/.bashrc PATH block stripped, permissions preserved (644), unclosed .zshrc untouched, symlink .profile preserved
+  local bashrc_after bashrc_mode zshrc_after
+  bashrc_after="$(cat "${dir}/home/.bashrc")"
+  assert_contains "$bashrc_after" "export BEFORE=1" ".bashrc user content before block preserved"
+  assert_contains "$bashrc_after" "export AFTER=2" ".bashrc user content after block preserved"
+  assert_not_contains "$bashrc_after" "# >>> messenger cli path >>>" "managed PATH block stripped from .bashrc"
+  bashrc_mode="$(stat -c '%a' "${dir}/home/.bashrc" 2>/dev/null || stat -f '%Lp' "${dir}/home/.bashrc")"
+  assert_eq "644" "$bashrc_mode" ".bashrc permissions preserved after stripping PATH block"
+  zshrc_after="$(cat "${dir}/home/.zshrc")"
+  assert_contains "$zshrc_after" "export ZSH_KEEP_AFTER=2" "unclosed managed block in .zshrc left untouched (no data loss)"
+  [[ -L "${dir}/home/.profile" ]] || fail "symlinked .profile was clobbered"
+
+  # 8d. --purge-data --yes removes Podman volume + custom DB, and NEVER removes unmanaged CLI or directory CUSTOM_DB_PATH
+  printf '#!/usr/bin/env bash\necho KEEP_ME\n' > "${dir}/home/.local/bin/messenger"
+  chmod +x "${dir}/home/.local/bin/messenger"
+  mkdir -p "${dir}/not_a_db_file"
+  out="$(
+    export PATH="${dir}/bin:/usr/bin:/bin"
+    export HOME="${dir}/home"
+    export BOOTSTRAP_DOCKERENV_FILE="${dir}/fs/none1"
+    export BOOTSTRAP_CONTAINERENV_FILE="${dir}/fs/none2"
+    export CONTAINER_ID=""
+    export CUSTOM_DB_PATH="${dir}/not_a_db_file"
+    bash "${dir}/fake_repo/scripts/uninstall.sh" --purge-data --yes 2>&1
+  )"
+  [[ -d "${dir}/not_a_db_file" ]] || fail "directory CUSTOM_DB_PATH was removed"
+  assert_contains "$out" "not a regular non-symlink file" "warns when CUSTOM_DB_PATH is a directory"
+  [[ ! -f "${dir}/state/volume_messenger-pgdata_exists" ]] || fail "--purge-data did not remove Podman volume"
+
+  # Now purge the real custom DB file
+  out="$(
+    export PATH="${dir}/bin:/usr/bin:/bin"
+    export HOME="${dir}/home"
+    export BOOTSTRAP_DOCKERENV_FILE="${dir}/fs/none1"
+    export BOOTSTRAP_CONTAINERENV_FILE="${dir}/fs/none2"
+    export CONTAINER_ID=""
+    bash "${dir}/fake_repo/scripts/uninstall.sh" --purge-data --yes 2>&1
+  )"
+  [[ ! -f "${dir}/fake_repo/messenger_custom.db" ]] || fail "--purge-data did not remove messenger_custom.db"
+  assert_eq "KEEP_ME" "$("${dir}/home/.local/bin/messenger")" "unmanaged CLI binary left untouched by uninstall.sh"
+
+  pass "scripts/uninstall.sh (dry-run, safety guards, PATH strip/perms/symlinks, containers, preserve vs --purge-data)"
+}
+
 main() {
   test_target_autodetection
   test_flags_and_profile_defaults
@@ -972,6 +1297,8 @@ main() {
   test_podman_postgres_lifecycle
   test_steamos_distrobox_flow
   test_start_server_tls_and_backwards_compat
+  test_cli_path_installation
+  test_uninstall_script
 
   printf '\nSummary: %d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
   [[ "$TESTS_FAILED" -eq 0 ]]
