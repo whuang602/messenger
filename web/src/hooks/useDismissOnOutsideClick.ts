@@ -23,7 +23,7 @@ export function useDismissOnOutsideClick(
     function onPointerDown(e: MouseEvent) {
       const target = e.target as Node | null
       if (!target) return
-      if (containerRef.current?.contains(target)) return
+      if (!containerRef.current || containerRef.current.contains(target)) return
       onDismissRef.current()
     }
 

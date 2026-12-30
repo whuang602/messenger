@@ -526,6 +526,39 @@ describe('group conversation helpers', () => {
     })
     assert.equal(afterToggle[0].share_history_with_new_members, false)
   })
+
+  it('merges equal-seq last_message updates, monotonic last_seq/last_read_seq, and preferred unread_count', () => {
+    const olderMsg = msg({ id: 'm5', seq: 5, body: 'initial body' })
+    const updatedSameSeqMsg = msg({
+      id: 'm5',
+      seq: 5,
+      body: 'updated body',
+      delivered_at: '2026-01-01T12:00:05Z',
+    })
+    const existing: Conversation[] = [
+      {
+        ...groupConv,
+        last_seq: 10,
+        last_read_seq: 4,
+        unread_count: 6,
+        last_message: olderMsg,
+      },
+    ]
+
+    // Equal-seq incoming message replaces older copy; higher last_seq stays monotonic;
+    // incoming last_read_seq advances; incoming unread_count overrides existing count.
+    const merged = upsertConversation(existing, {
+      ...groupConv,
+      last_seq: 5,
+      last_read_seq: 7,
+      unread_count: 3,
+      last_message: updatedSameSeqMsg,
+    })
+    assert.equal(merged[0].last_seq, 10)
+    assert.equal(merged[0].last_read_seq, 7)
+    assert.equal(merged[0].unread_count, 3)
+    assert.deepEqual(merged[0].last_message, updatedSameSeqMsg)
+  })
 })
 
 describe('error formatting helpers', () => {

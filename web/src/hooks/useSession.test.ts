@@ -989,4 +989,43 @@ describe('password change structured error classification', () => {
       },
     )
   })
+
+  it('ignores cross-origin auth sync events whose serverUrl does not match the active server', () => {
+    let cleared = 0
+    let hydrated = 0
+    let rotationMarked = 0
+
+    const handled = processAuthSyncEvent({
+      event: {
+        kind: 'logout',
+        serverUrl: 'https://other.example.com',
+        senderId: 'tab-other',
+        ts: Date.now(),
+      },
+      tabId: 'tab-self',
+      serverUrl: '',
+      hasSession: true,
+      usesCookieAuth: true,
+      onClearSession: () => {
+        cleared += 1
+      },
+      onHydrateCookie: () => {
+        hydrated += 1
+      },
+      onMarkRotationInFlight: () => {
+        rotationMarked += 1
+      },
+      onEndRotationGrace: () => {
+        rotationMarked += 1
+      },
+      onRefreshAfterRotation: () => {
+        hydrated += 1
+      },
+    })
+
+    assert.equal(handled, 'ignored')
+    assert.equal(cleared, 0)
+    assert.equal(hydrated, 0)
+    assert.equal(rotationMarked, 0)
+  })
 })

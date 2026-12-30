@@ -679,4 +679,24 @@ describe('MessengerApi', () => {
     await api.getStorageValidation('admin-secret')
     assert.equal((calls[0].init.headers as Record<string, string>).Authorization, 'Bearer admin-secret')
   })
+
+  it('rethrows AbortError without wrapping in ApiClientError for uploadImage and downloadAttachment', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    globalThis.fetch = (async () => {
+      throw new DOMException('Aborted', 'AbortError')
+    }) as typeof fetch
+
+    const api = new MessengerApi('')
+    const file = new File([new Uint8Array([1, 2, 3])], 'pic.png', { type: 'image/png' })
+
+    await assert.rejects(
+      api.uploadImage(null, 'c1', file, controller.signal),
+      (err: unknown) => err instanceof DOMException && err.name === 'AbortError',
+    )
+    await assert.rejects(
+      api.downloadAttachment(null, 'a1', controller.signal),
+      (err: unknown) => err instanceof DOMException && err.name === 'AbortError',
+    )
+  })
 })

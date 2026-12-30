@@ -13,7 +13,7 @@ export const STORAGE_AUTH_SYNC = 'messenger.auth_sync'
 /** Bounded grace window during which sibling tabs defer WS disconnect 401 probes while another tab rotates the session cookie. */
 export const ROTATION_GRACE_WINDOW_MS = 10_000
 
-/** Matches the single-pane breakpoint in index.css. */
+/** Matches the single-pane breakpoint in styles/responsive.css. */
 export const MOBILE_LAYOUT_QUERY = '(max-width: 780px)'
 
 export interface ActiveSession {

@@ -4,6 +4,12 @@ import type { RefObject } from 'react'
 const FOCUSABLE_SELECTOR =
   'a[href]:not([hidden]):not([tabindex="-1"]), button:not([disabled]):not([hidden]):not([tabindex="-1"]), input:not([disabled]):not([hidden]):not([tabindex="-1"]), textarea:not([disabled]):not([hidden]):not([tabindex="-1"]), select:not([disabled]):not([hidden]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"]):not([hidden])'
 
+function getFocusableElements(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.closest('[hidden]'),
+  )
+}
+
 export interface UseDialogFocusTrapOptions {
   /** Whether the dialog/drawer is currently open. */
   open: boolean
@@ -48,7 +54,7 @@ export function useDialogFocusTrap({
       focusTarget.focus()
     } else {
       const root = containerRef.current
-      root?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR)?.focus()
+      if (root) getFocusableElements(root)[0]?.focus()
     }
 
     function onKeyDown(e: KeyboardEvent) {
@@ -61,9 +67,7 @@ export function useDialogFocusTrap({
       if (e.key !== 'Tab') return
       const root = containerRef.current
       if (!root) return
-      const items = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        (el) => !el.closest('[hidden]'),
-      )
+      const items = getFocusableElements(root)
       if (items.length === 0) {
         e.preventDefault()
         initialFocusRef?.current?.focus()
