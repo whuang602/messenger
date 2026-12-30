@@ -1291,6 +1291,116 @@ EOF
   pass "scripts/uninstall.sh (dry-run, safety guards, PATH strip/perms/symlinks, containers, preserve vs --purge-data)"
 }
 
+# ---------- 9. Common Guards, PORT Precedence & Runtime Env Exports ----------
+test_common_guards_and_runtime_env_exports() {
+  local dir
+  dir="$(make_case_dir guards_env)"
+  mkdir -p "${dir}/repo/target/debug" "${dir}/outside"
+
+  # 9a. is_managed_cli_path rejects unmanaged symlinks outside REPO_ROOT, accepts symlinks inside REPO_ROOT
+  printf '#!/usr/bin/env bash\necho ok\n' > "${dir}/repo/target/debug/messenger"
+  printf '#!/usr/bin/env bash\necho external\n' > "${dir}/outside/messenger"
+  ln -s "${dir}/repo/target/debug/messenger" "${dir}/inside_link"
+  ln -s "${dir}/outside/messenger" "${dir}/outside_link"
+
+  local rc=0
+  (
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    # shellcheck disable=SC2034
+    REPO_ROOT="${dir}/repo"
+    is_managed_cli_path "${dir}/inside_link"
+  ) || rc=$?
+  assert_eq "0" "$rc" "is_managed_cli_path accepts symlink pointing inside REPO_ROOT"
+
+  rc=0
+  (
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    # shellcheck disable=SC2034
+    REPO_ROOT="${dir}/repo"
+    is_managed_cli_path "${dir}/outside_link"
+  ) || rc=$?
+  assert_eq "1" "$rc" "is_managed_cli_path rejects symlink pointing outside REPO_ROOT"
+
+  # 9b. validate_cli_install_dir rejects system directories and accepts user-local paths
+  local sys_dir
+  for sys_dir in "/" "/bin" "/sbin" "/usr" "/usr/bin" "/usr/sbin" "/etc" "/lib" "/lib64"; do
+    rc=0
+    (
+      export BOOTSTRAP_SOURCE_ONLY=1
+      # shellcheck source=/dev/null
+      source "$BOOTSTRAP"
+      validate_cli_install_dir "$sys_dir" 2>/dev/null
+    ) || rc=$?
+    assert_eq "1" "$rc" "validate_cli_install_dir rejects system directory '${sys_dir}'"
+  done
+  rc=0
+  (
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    validate_cli_install_dir "${dir}/home/.local/bin"
+  ) || rc=$?
+  assert_eq "0" "$rc" "validate_cli_install_dir accepts user-local directory"
+
+  # 9c. PORT sets default MESSENGER_BIND_ADDR (not shadowed by 127.0.0.1:8080) and runtime env vars export cleanly
+  local out=""
+  # shellcheck disable=SC2034
+  out="$(
+    unset MESSENGER_BIND_ADDR PORT MIRROR_MODE MAX_MESSAGES_PER_MINUTE MAX_ATTACHMENTS_PER_MINUTE \
+      MAX_TOTAL_ATTACHMENT_BYTES SECURE_COOKIES SESSION_IDLE_TTL_DAYS PG_MAX_CONNECTIONS \
+      MAX_DISCREPANCY_LOG MIRROR_BACKFILL_ON_START
+    PORT="9090"
+    MIRROR_MODE="async"
+    MAX_MESSAGES_PER_MINUTE="240"
+    MAX_ATTACHMENTS_PER_MINUTE="60"
+    MAX_TOTAL_ATTACHMENT_BYTES="2048"
+    SECURE_COOKIES="true"
+    SESSION_IDLE_TTL_DAYS="14"
+    PG_MAX_CONNECTIONS="32"
+    MAX_DISCREPANCY_LOG="500"
+    MIRROR_BACKFILL_ON_START="false"
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    export_runtime_env_vars
+    bash -c 'printf "BIND=%s PORT=%s MIRROR=%s MSG=%s ATT=%s QUOTA=%s SC=%s IDLE=%s PGMAX=%s DISC=%s BACKFILL=%s\n" \
+      "${MESSENGER_BIND_ADDR:-}" "${PORT:-}" "${MIRROR_MODE:-}" "${MAX_MESSAGES_PER_MINUTE:-}" \
+      "${MAX_ATTACHMENTS_PER_MINUTE:-}" "${MAX_TOTAL_ATTACHMENT_BYTES:-}" "${SECURE_COOKIES:-}" \
+      "${SESSION_IDLE_TTL_DAYS:-}" "${PG_MAX_CONNECTIONS:-}" "${MAX_DISCREPANCY_LOG:-}" \
+      "${MIRROR_BACKFILL_ON_START:-}"'
+  )"
+  assert_contains "$out" "BIND=127.0.0.1:9090" "PORT sets default MESSENGER_BIND_ADDR when unset"
+  assert_contains "$out" "PORT=9090" "PORT exported to child process"
+  assert_contains "$out" "MIRROR=async" "MIRROR_MODE exported to child process"
+  assert_contains "$out" "MSG=240" "MAX_MESSAGES_PER_MINUTE exported to child process"
+  assert_contains "$out" "ATT=60" "MAX_ATTACHMENTS_PER_MINUTE exported to child process"
+  assert_contains "$out" "QUOTA=2048" "MAX_TOTAL_ATTACHMENT_BYTES exported to child process"
+  assert_contains "$out" "SC=true" "SECURE_COOKIES exported to child process"
+  assert_contains "$out" "IDLE=14" "SESSION_IDLE_TTL_DAYS exported to child process"
+  assert_contains "$out" "PGMAX=32" "PG_MAX_CONNECTIONS exported to child process"
+  assert_contains "$out" "DISC=500" "MAX_DISCREPANCY_LOG exported to child process"
+  assert_contains "$out" "BACKFILL=false" "MIRROR_BACKFILL_ON_START exported to child process"
+
+  # Explicit MESSENGER_BIND_ADDR still takes precedence over PORT
+  # shellcheck disable=SC2034
+  out="$(
+    MESSENGER_BIND_ADDR="0.0.0.0:7070"
+    PORT="9090"
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    export_runtime_env_vars
+    bash -c 'printf "BIND=%s PORT=%s\n" "${MESSENGER_BIND_ADDR:-}" "${PORT:-}"'
+  )"
+  assert_contains "$out" "BIND=0.0.0.0:7070" "explicit MESSENGER_BIND_ADDR takes precedence over PORT"
+
+  pass "Common CLI guards, PORT/MESSENGER_BIND_ADDR precedence, and runtime env var exports"
+}
+
 main() {
   test_target_autodetection
   test_flags_and_profile_defaults
@@ -1300,6 +1410,7 @@ main() {
   test_start_server_tls_and_backwards_compat
   test_cli_path_installation
   test_uninstall_script
+  test_common_guards_and_runtime_env_exports
 
   printf '\nSummary: %d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
   [[ "$TESTS_FAILED" -eq 0 ]]

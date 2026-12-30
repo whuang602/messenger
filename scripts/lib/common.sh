@@ -49,6 +49,16 @@ docker_compose_cmd() {
   fi
 }
 
+run_docker_compose() {
+  local compose="$1"
+  shift
+  if [[ "$compose" == "docker compose" ]]; then
+    docker compose "$@"
+  else
+    docker-compose "$@"
+  fi
+}
+
 docker_ready() {
   have docker && docker info >/dev/null 2>&1 && docker_compose_cmd >/dev/null 2>&1
 }

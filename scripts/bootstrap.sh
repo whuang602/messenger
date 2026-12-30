@@ -64,7 +64,7 @@ PG_IMAGE="${PG_IMAGE:-docker.io/library/postgres:16-alpine@sha256:e7642ac3e515e2
 DISTROBOX_NAME="${DISTROBOX_NAME:-messenger}"
 DISTROBOX_IMAGE="${DISTROBOX_IMAGE:-docker.io/library/debian:13}"
 DATABASE_URL="${DATABASE_URL:-postgres://${PG_USER}:${PG_PASSWORD}@${PG_HOST}:${PG_PORT}/${PG_DB}}"
-MESSENGER_BIND_ADDR="${MESSENGER_BIND_ADDR:-127.0.0.1:8080}"
+MESSENGER_BIND_ADDR="${MESSENGER_BIND_ADDR:-127.0.0.1:${PORT:-8080}}"
 CUSTOM_DB_PATH="${CUSTOM_DB_PATH:-${REPO_ROOT}/messenger_custom.db}"
 
 # shellcheck source=lib/common.sh
@@ -799,16 +799,10 @@ ensure_node() {
 
 wait_for_docker_postgres() {
   local compose="$1"
-  local -a compose_arr=()
-  if [[ "$compose" == "docker compose" ]]; then
-    compose_arr=(docker compose)
-  else
-    compose_arr=(docker-compose)
-  fi
   local tries=30
   info "Waiting for Docker PostgreSQL at ${PG_HOST}:${PG_PORT}..."
   for _ in $(seq 1 "$tries"); do
-    if (cd "$REPO_ROOT" && "${compose_arr[@]}" exec -T postgres pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1); then
+    if (cd "$REPO_ROOT" && run_docker_compose "$compose" exec -T postgres pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1); then
       ok "PostgreSQL accepting connections at ${PG_HOST}:${PG_PORT}/${PG_DB}"
       return 0
     fi
@@ -821,15 +815,9 @@ provision_postgres_docker() {
   docker_ready || die "Docker daemon / docker compose is not available. Start Docker or use --pg=native."
   local compose
   compose="$(docker_compose_cmd)"
-  local -a compose_arr=()
-  if [[ "$compose" == "docker compose" ]]; then
-    compose_arr=(docker compose)
-  else
-    compose_arr=(docker-compose)
-  fi
   info "Starting PostgreSQL 16 via '${compose} up -d postgres'..."
-  if ! (cd "$REPO_ROOT" && "${compose_arr[@]}" up -d --wait postgres 2>/dev/null); then
-    (cd "$REPO_ROOT" && "${compose_arr[@]}" up -d postgres)
+  if ! (cd "$REPO_ROOT" && run_docker_compose "$compose" up -d --wait postgres 2>/dev/null); then
+    (cd "$REPO_ROOT" && run_docker_compose "$compose" up -d postgres)
   fi
   wait_for_docker_postgres "$compose"
 }

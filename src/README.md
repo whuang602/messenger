@@ -24,14 +24,14 @@ Group conversations (`kind: "group"`) support 2–64 members, validated names (1
   - Per-user 60-second sliding-window rate limits cap message sends (`MAX_MESSAGES_PER_MINUTE`, default `120`) and image uploads (`MAX_ATTACHMENTS_PER_MINUTE`, default `30`), returning `429 Too Many Requests` (`0` disables).
   - A global attachment storage quota (`MAX_TOTAL_ATTACHMENT_BYTES`, default `1073741824` / 1 GiB; `0` disables) caps cumulative stored image bytes across the server, returning `507 Insufficient Storage` when exceeded.
   - `docker-compose.yml` binds PostgreSQL strictly to loopback (`127.0.0.1:5432:5432`) so the database port is not exposed on external network interfaces.
-- **Sessions, `HttpOnly` Cookie Auth, CSRF & Single-Use WS Tickets (`migrations/0007_session_management.sql`, `src/routes/auth.rs`, `src/routes/state.rs`, `src/routes/ws.rs`)**:
+- **Sessions, `HttpOnly` Cookie Auth, CSRF & Single-Use WS Tickets (`migrations/0007_session_management.sql`, `src/routes/auth.rs`, `src/routes/extractors.rs`, `src/routes/state.rs`, `src/routes/ws.rs`)**:
   - 256-bit OS CSPRNG session tokens are **SHA-256 hashed at rest** in both PostgreSQL and `db-engine` with a 30-day absolute TTL (`expires_at`), a sliding idle TTL (`SESSION_IDLE_TTL_DAYS`, default `7` days; `last_seen_at` touched every 5 minutes), startup expired-session sweeps, and instant WebSocket/ticket eviction on revocation.
   - Same-origin browser clients opt into **`HttpOnly; SameSite=Strict` cookies (`messenger_session`)** via `X-Auth-Mode: cookie` (omitting raw tokens from JSON responses and enforcing same-origin `Origin` / `Sec-Fetch-Site` CSRF checks on every mutating cookie request). Cross-origin browsers and the native CLI authenticate with `Authorization: Bearer`.
   - Session lifecycle endpoints: `GET /api/v1/sessions`, `DELETE /api/v1/sessions/{id}`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/logout-all` (`{ "keep_current": bool }`), `POST /api/v1/auth/change-password` (verifies current Argon2id password, updates hash, and optionally rotates current session while revoking siblings), and `POST /api/v1/admin/users/{id}/revoke-sessions` (gated by `ADMIN_TOKEN`).
   - Browser clients exchange their session (cookie or bearer) for a 30-second **single-use WebSocket ticket** via `POST /api/v1/auth/ws-ticket` (`GET /ws?ticket=...`, capped at 16 active tickets/user) so long-lived tokens never appear in URLs.
 - **Encryption in Transit (`src/tls.rs`)**:
   - Optional native **TLS 1.3 / 1.2** via `rustls` (`TLS_CERT_PATH` + `TLS_KEY_PATH`), HSTS (`Strict-Transport-Security`), tightened TLS CSP (`connect-src 'self' wss:`), handshake/header/request timeouts, bounded concurrent connections (`2,048` global, `32` WS/user), and graceful shutdown draining.
-- **Encryption at Rest (`src/crypto.rs`, `src/storage/mirrored.rs`)**:
+- **Encryption at Rest (`src/crypto.rs`, `src/storage/mirrored/`)**:
   - When `DATA_ENCRYPTION_KEY` (32-byte key in 64-char hex or base64) is set, every message body (`enc:v1:...`) and raw binary image attachment (`MENC\x01...`) is encrypted with **AES-256-GCM** (96-bit OS CSPRNG nonces + AAD bound to `(entity_id, conversation_id)`) before hitting PostgreSQL or `db-engine`.
   - Plaintext bodies starting with `enc:v1:` or `raw:v1:` are escaped (`raw:v1:`) when encryption is disabled so they cannot poison future reads.
 - **Lossless Image Attachments (`src/routes/attachments.rs`)**:
@@ -60,8 +60,8 @@ Every write commits to **PostgreSQL** first, then mirrors 1-for-1 into the exter
 | `MESSENGER_BIND_ADDR` / `PORT` | `0.0.0.0:8080` | Server listen address / fallback port |
 | `DATA_ENCRYPTION_KEY` | *(unset)* | 32-byte key (64 hex chars or base64) enabling AES-256-GCM at rest |
 | `TLS_CERT_PATH` / `TLS_KEY_PATH` | *(unset)* | PEM cert chain + private key enabling native HTTPS/WSS (`rustls`) |
-| `SECURE_COOKIES` | *(auto: `true` with TLS)* | Override `Secure` attribute on `HttpOnly` session cookies (set `true` behind TLS-terminating reverse proxies) |
-| `SESSION_IDLE_TTL_DAYS` | `7` | Sliding idle expiration in days for sessions (capped at 30d absolute TTL) |
+| `SECURE_COOKIES` | *(auto: `true` with TLS or HTTPS-only `ALLOWED_ORIGINS`)* | Override `Secure` attribute on `HttpOnly` session cookies (always enabled with native TLS; set `true` behind TLS-terminating reverse proxies) |
+| `SESSION_IDLE_TTL_DAYS` | `7` | Sliding idle expiration in days for sessions (capped at 30d absolute TTL; `0` disables) |
 | `ADMIN_TOKEN` | *(unset)* | Bearer token enabling `/api/v1/storage/*` and `/api/v1/admin/users/{id}/revoke-sessions` |
 | `ALLOW_REGISTRATION` | `true` | Set `false` to disable new user registration (`403`) |
 | `REGISTRATION_INVITE_CODE` | *(unset)* | Optional invite code required by `POST /api/v1/users/register` (`403` on mismatch) |

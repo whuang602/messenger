@@ -92,6 +92,6 @@ Automated offline regression test suite for `bootstrap.sh` and `uninstall.sh` co
 
 ```bash
 bash -n scripts/lib/common.sh scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
-shellcheck -S warning scripts/lib/common.sh scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
+shellcheck -x -P SCRIPTDIR -S warning scripts/lib/common.sh scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
 ./scripts/test_bootstrap.sh
 ```

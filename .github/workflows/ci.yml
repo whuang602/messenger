@@ -117,7 +117,7 @@ jobs:
       - name: Check bash syntax, shellcheck warnings, and run shell regression tests
         run: |
           bash -n scripts/lib/common.sh scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
-          shellcheck -S warning scripts/lib/common.sh scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
+          shellcheck -x -P SCRIPTDIR -S warning scripts/lib/common.sh scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
           bash scripts/bootstrap.sh --help >/dev/null
           bash scripts/uninstall.sh --help >/dev/null
           check_rc=0

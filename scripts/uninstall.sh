@@ -238,26 +238,20 @@ remove_postgres_containers() {
   if [[ -f "${REPO_ROOT}/docker-compose.yml" ]] && docker_ready; then
     local compose_str running_ids=""
     compose_str="$(docker_compose_cmd)"
-    local -a compose_arr=()
-    if [[ "$compose_str" == "docker compose" ]]; then
-      compose_arr=(docker compose)
-    else
-      compose_arr=(docker-compose)
-    fi
 
-    running_ids="$(cd "$REPO_ROOT" && "${compose_arr[@]}" ps -a -q 2>/dev/null || true)"
+    running_ids="$(cd "$REPO_ROOT" && run_docker_compose "$compose_str" ps -a -q 2>/dev/null || true)"
     if [[ "$PURGE_DATA" -eq 1 ]]; then
       if [[ "$DRY_RUN" -eq 1 ]]; then
         info "[dry-run] Would run '${compose_str} down -v' in ${REPO_ROOT}"
       else
-        (cd "$REPO_ROOT" && "${compose_arr[@]}" down -v >/dev/null)
+        (cd "$REPO_ROOT" && run_docker_compose "$compose_str" down -v >/dev/null)
         ok "Stopped and removed Docker Compose stack and volumes"
       fi
     elif [[ -n "$running_ids" ]]; then
       if [[ "$DRY_RUN" -eq 1 ]]; then
         info "[dry-run] Would run '${compose_str} down' in ${REPO_ROOT} (preserving volumes)"
       else
-        (cd "$REPO_ROOT" && "${compose_arr[@]}" down >/dev/null)
+        (cd "$REPO_ROOT" && run_docker_compose "$compose_str" down >/dev/null)
         ok "Stopped and removed Docker Compose containers (volumes preserved)"
       fi
     fi
