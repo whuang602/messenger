@@ -22,11 +22,12 @@ Build a lean, security-first, **self-hostable private messenger** designed to ru
 
 ## Quick Start
 
-### One-Command Setup (Linux / macOS / Raspberry Pi)
+### One-Command Setup (Linux / macOS / Raspberry Pi / Steam Deck)
 
 ```bash
-./scripts/bootstrap.sh --start                        # Installs deps, starts Postgres, builds web + Rust, runs on :8080
-./scripts/bootstrap.sh --pg=native --release --start  # Bare-metal / Raspberry Pi release build
+./scripts/bootstrap.sh --start                        # Interactive target picker on TTY; installs deps, starts Postgres, builds & runs on :8080
+./scripts/bootstrap.sh --target=pi --start            # Raspberry Pi / Debian server (native Postgres + release build)
+./scripts/bootstrap.sh --target=steamos --start       # Steam Deck / immutable Linux (rootless Podman + Debian 13 Distrobox)
 ```
 
 ### Manual Setup
@@ -53,4 +54,4 @@ Nuanced configuration, security controls, CLI workflows, and testing instruction
 - **[`src/README.md`](src/README.md)** — Core server, 1-1 & group REST/WebSocket APIs (including per-group `share_history_with_new_members`, default `false`), Argon2id auth & `(ip, username)` login rate limiting, `ALLOW_REGISTRATION` / `REGISTRATION_INVITE_CODE`, message/attachment rate limits & storage quotas, native TLS, AES-256-GCM at-rest encryption, mirrored storage (`db-engine`), environment variables, and CI/testing.
 - **[`src/cli/README.md`](src/cli/README.md)** — Native `messenger` CLI usage, invite-code registration (`MESSENGER_INVITE_CODE` / `--invite-code-file`), `messenger group` / `--share-history` / `group history-visibility` workflows, `--ca-cert` TLS pinning, lossless `--image` send/download, profiles, and `admin` parity commands.
 - **[`web/README.md`](web/README.md)** — React/TypeScript web client architecture, group creation modal & info drawer, single-use WS tickets, lossless images, mobile support, and npm security checks.
-- **[`scripts/README.md`](scripts/README.md)** — Fresh-machine bootstrap script flags, Docker vs. native PostgreSQL modes, and Raspberry Pi setup.
+- **[`scripts/README.md`](scripts/README.md)** — Fresh-machine bootstrap script flags, interactive target picker, Docker / rootless Podman / native PostgreSQL modes, Raspberry Pi & Steam Deck (immutable Linux + Distrobox) setup, and automated shell tests.
