@@ -19,7 +19,8 @@ interface SegmentedControlProps<T extends string> {
   onChange: (value: T, event: MouseEvent<HTMLButtonElement>) => void
 }
 
-interface FlowState {
+interface FlowState<T extends string> {
+  prevValue: T
   prevIndex: number
   dir: 'none' | 'left' | 'right'
   tick: number
@@ -39,12 +40,12 @@ export function SegmentedControl<T extends string>({
   className,
   onChange,
 }: SegmentedControlProps<T>) {
-  const activeIndex = Math.max(
-    0,
-    options.findIndex((opt) => opt.value === value),
-  )
+  const rawIndex = options.findIndex((opt) => opt.value === value)
+  const hasActive = rawIndex >= 0
+  const activeIndex = hasActive ? rawIndex : 0
 
-  const [flow, setFlow] = useState<FlowState>({
+  const [flow, setFlow] = useState<FlowState<T>>({
+    prevValue: value,
     prevIndex: activeIndex,
     dir: 'none',
     tick: 0,
@@ -54,12 +55,29 @@ export function SegmentedControl<T extends string>({
     y: '50%',
   })
 
-  if (flow.prevIndex !== activeIndex) {
+  if (flow.prevValue !== value) {
     setFlow({
+      prevValue: value,
       prevIndex: activeIndex,
-      dir: activeIndex > flow.prevIndex ? 'right' : 'left',
-      tick: flow.tick + 1,
+      dir: hasActive && activeIndex !== flow.prevIndex
+        ? activeIndex > flow.prevIndex
+          ? 'right'
+          : 'left'
+        : 'none',
+      tick: hasActive ? flow.tick + 1 : flow.tick,
     })
+  } else if (flow.prevIndex !== activeIndex) {
+    // Options array changed while selected value stayed the same; sync index silently without animating.
+    setFlow({
+      prevValue: value,
+      prevIndex: activeIndex,
+      dir: 'none',
+      tick: flow.tick,
+    })
+  }
+
+  if (options.length === 0) {
+    return null
   }
 
   const rootClassName = [
@@ -72,20 +90,30 @@ export function SegmentedControl<T extends string>({
     .join(' ')
 
   const flowClass =
-    flow.dir !== 'none' ? (flow.tick % 2 === 1 ? 'flow-a' : 'flow-b') : ''
+    flow.tick > 0 ? (flow.tick % 2 === 1 ? 'flow-a' : 'flow-b') : ''
 
   const trackStyle = {
     '--seg-count': options.length,
     '--seg-index': activeIndex,
   } as CSSProperties
 
-  function handleOptionClick(opt: SegmentedOption<T>, isActive: boolean, e: MouseEvent<HTMLButtonElement>) {
-    if (isActive) return
+  function handleOptionClick(
+    opt: SegmentedOption<T>,
+    isActive: boolean,
+    e: MouseEvent<HTMLButtonElement>,
+  ) {
+    if (isActive || opt.disabled) return
     if (variant === 'ripple') {
       const rect = e.currentTarget.getBoundingClientRect()
       if (e.detail > 0 && rect.width > 0 && rect.height > 0) {
-        const px = Math.min(100, Math.max(0, Math.round(((e.clientX - rect.left) / rect.width) * 100)))
-        const py = Math.min(100, Math.max(0, Math.round(((e.clientY - rect.top) / rect.height) * 100)))
+        const px = Math.min(
+          100,
+          Math.max(0, Math.round(((e.clientX - rect.left) / rect.width) * 100)),
+        )
+        const py = Math.min(
+          100,
+          Math.max(0, Math.round(((e.clientY - rect.top) / rect.height) * 100)),
+        )
         setRippleOrigin({ x: `${px}%`, y: `${py}%` })
       } else {
         setRippleOrigin({ x: '50%', y: '50%' })
@@ -104,7 +132,7 @@ export function SegmentedControl<T extends string>({
     >
       {variant === 'ripple' ? (
         options.map((opt, idx) => {
-          const isActive = idx === activeIndex
+          const isActive = hasActive && idx === activeIndex
           const slotStyle = {
             '--slot-index': idx,
             '--wx': rippleOrigin.x,
@@ -119,7 +147,7 @@ export function SegmentedControl<T extends string>({
             />
           )
         })
-      ) : (
+      ) : hasActive ? (
         <div className="segmented-field" aria-hidden="true">
           <div className="segmented-strip">
             <div className="segmented-zone segmented-zone-dark" />
@@ -127,7 +155,7 @@ export function SegmentedControl<T extends string>({
             <div className="segmented-zone segmented-zone-dark" />
           </div>
         </div>
-      )}
+      ) : null}
       {options.map((opt) => {
         const isActive = opt.value === value
         return (
