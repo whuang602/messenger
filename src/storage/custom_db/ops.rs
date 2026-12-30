@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) fn put_user(engine: &Engine, user: &User) -> StorageResult<()> {
+pub(super) fn put_user(engine: &Engine, user: &User) -> StorageResult<()> {
     let mut batch = WriteBatch::new();
     batch_put_json(&mut batch, &user_key(user.id), user)?;
     batch.set(
@@ -10,7 +10,7 @@ pub(crate) fn put_user(engine: &Engine, user: &User) -> StorageResult<()> {
     commit_batch(engine, &batch)
 }
 
-pub(crate) fn put_user_credentials(
+pub(super) fn put_user_credentials(
     engine: &Engine,
     creds: &UserCredentials,
 ) -> StorageResult<()> {
@@ -72,7 +72,7 @@ pub(crate) fn list_user_credentials(engine: &Engine) -> StorageResult<Vec<UserCr
     Ok(users)
 }
 
-pub(crate) fn put_session(engine: &Engine, session: &Session) -> StorageResult<()> {
+pub(super) fn put_session(engine: &Engine, session: &Session) -> StorageResult<()> {
     let mut batch = WriteBatch::new();
     batch_put_json(&mut batch, &session_key(&session.token), session)?;
     commit_batch(engine, &batch)
@@ -82,7 +82,7 @@ pub(crate) fn get_session(engine: &Engine, token: &str) -> StorageResult<Option<
     get_json(engine, &session_key(token))
 }
 
-pub(crate) fn delete_session(engine: &Engine, token: &str) -> StorageResult<()> {
+pub(super) fn delete_session(engine: &Engine, token: &str) -> StorageResult<()> {
     let key = session_key(token);
     if !engine.contains_key(key.as_bytes()) {
         return Ok(());
@@ -92,7 +92,7 @@ pub(crate) fn delete_session(engine: &Engine, token: &str) -> StorageResult<()> 
     commit_batch(engine, &batch)
 }
 
-pub(crate) fn delete_sessions(engine: &Engine, tokens: &[String]) -> StorageResult<()> {
+pub(super) fn delete_sessions(engine: &Engine, tokens: &[String]) -> StorageResult<()> {
     if tokens.is_empty() {
         return Ok(());
     }
@@ -111,7 +111,7 @@ pub(crate) fn delete_sessions(engine: &Engine, tokens: &[String]) -> StorageResu
     commit_batch(engine, &batch)
 }
 
-pub(crate) fn change_password(
+pub(super) fn change_password(
     engine: &Engine,
     user_id: Uuid,
     password_hash: &str,
@@ -143,7 +143,7 @@ pub(crate) fn change_password(
     commit_batch(engine, &batch)
 }
 
-pub(crate) fn touch_session(
+pub(super) fn touch_session(
     engine: &Engine,
     token: &str,
     last_seen_at: OffsetDateTime,
@@ -194,7 +194,7 @@ pub(crate) fn list_user_sessions(
     Ok(sessions)
 }
 
-pub(crate) fn purge_sessions_for_migration_v4(engine: &Engine) -> StorageResult<usize> {
+pub(super) fn purge_sessions_for_migration_v4(engine: &Engine) -> StorageResult<usize> {
     if engine.contains_key(AUTH_V4_MIGRATED_KEY.as_bytes()) {
         return Ok(0);
     }
@@ -209,7 +209,7 @@ pub(crate) fn purge_sessions_for_migration_v4(engine: &Engine) -> StorageResult<
     Ok(purged)
 }
 
-pub(crate) fn sync_sessions_for_migration_v7(
+pub(super) fn sync_sessions_for_migration_v7(
     engine: &Engine,
     pg_sessions: &[Session],
 ) -> StorageResult<usize> {
@@ -229,7 +229,7 @@ pub(crate) fn sync_sessions_for_migration_v7(
     Ok(pg_sessions.len())
 }
 
-pub(crate) fn delete_expired_sessions(
+pub(super) fn delete_expired_sessions(
     engine: &Engine,
     now: OffsetDateTime,
     idle_cutoff: Option<OffsetDateTime>,
@@ -253,7 +253,7 @@ pub(crate) fn delete_expired_sessions(
     Ok(removed)
 }
 
-pub(crate) fn put_conversation(engine: &Engine, mut conv: Conversation) -> StorageResult<()> {
+pub(super) fn put_conversation(engine: &Engine, mut conv: Conversation) -> StorageResult<()> {
     conv.members.sort();
     conv.members.dedup();
     // Never regress `last_seq`: an idempotent re-put of a conversation (e.g.
@@ -273,7 +273,7 @@ pub(crate) fn put_conversation(engine: &Engine, mut conv: Conversation) -> Stora
     commit_batch(engine, &batch)
 }
 
-pub(crate) fn add_conversation_member(
+pub(super) fn add_conversation_member(
     engine: &Engine,
     mut conv: Conversation,
     added_user_id: Uuid,
@@ -318,7 +318,7 @@ pub(crate) fn add_conversation_member(
     commit_batch(engine, &batch)
 }
 
-pub(crate) fn put_member_visibility(
+pub(super) fn put_member_visibility(
     engine: &Engine,
     vis: MemberVisibility,
 ) -> StorageResult<()> {
@@ -339,7 +339,7 @@ pub(crate) fn put_member_visibility(
     commit_batch(engine, &batch)
 }
 
-pub(crate) fn remove_conversation_member(
+pub(super) fn remove_conversation_member(
     engine: &Engine,
     mut conv: Conversation,
     removed_user_id: Uuid,
@@ -441,7 +441,7 @@ pub(crate) fn list_all_conversations(engine: &Engine) -> StorageResult<Vec<Conve
     Ok(convs)
 }
 
-pub(crate) fn put_message(engine: &Engine, mut msg: Message) -> StorageResult<()> {
+pub(super) fn put_message(engine: &Engine, mut msg: Message) -> StorageResult<()> {
     // Preserve an already-recorded delivery: a late/retried put of the original
     // (undelivered) message must not resurrect it in the undelivered queue.
     if let Some(existing) = get_json::<Message>(engine, &msg_key(msg.id))?
@@ -679,7 +679,7 @@ pub(crate) fn list_undelivered_messages(
     Ok(messages)
 }
 
-pub(crate) fn mark_message_delivered(
+pub(super) fn mark_message_delivered(
     engine: &Engine,
     message_id: Uuid,
     delivered_at: OffsetDateTime,
@@ -701,7 +701,7 @@ pub(crate) fn mark_message_delivered(
     Ok(msg)
 }
 
-pub(crate) fn put_read_cursor(engine: &Engine, mut cursor: ReadCursor) -> StorageResult<()> {
+pub(super) fn put_read_cursor(engine: &Engine, mut cursor: ReadCursor) -> StorageResult<()> {
     let Some(conv) = get_json::<Conversation>(engine, &conv_key(cursor.conversation_id))?
     else {
         return Ok(());
@@ -890,7 +890,7 @@ pub(crate) fn list_user_conversation_summaries(
     Ok(summaries)
 }
 
-pub(crate) fn put_attachment(engine: &Engine, att: &Attachment) -> StorageResult<()> {
+pub(super) fn put_attachment(engine: &Engine, att: &Attachment) -> StorageResult<()> {
     // Store raw binary image bytes losslessly without JSON/base64 overhead,
     // paired with JSON metadata and an O(1) `att_msg_max_seq` sentinel in one batch.
     let mut batch = WriteBatch::new();
