@@ -27,8 +27,13 @@ pub const MAX_PASSWORD_LEN: usize = 128;
 pub const ENCRYPTED_BODY_PREFIX: &str = "enc:v1:";
 /// Prefix marking a key-versioned v2 AES-256-GCM encrypted message body (`enc:v2:<kid>:<b64>`).
 pub const ENCRYPTED_BODY_V2_PREFIX: &str = "enc:v2:";
-/// Prefix escaping literal plaintext bodies that start with `enc:v1:`, `enc:v2:`, or `raw:v1:`
-/// when encryption at rest is disabled, preventing prefix-injection read errors.
+/// Reserved namespace prefix for all current and future server-side encrypted message formats.
+pub const ENCRYPTED_BODY_NAMESPACE_PREFIX: &str = "enc:";
+/// Reserved namespace prefix for all current and future escaped plaintext message formats.
+pub const RAW_BODY_NAMESPACE_PREFIX: &str = "raw:";
+/// Prefix escaping literal plaintext bodies that start with `enc:` or `raw:`
+/// when encryption at rest is disabled, preventing prefix-injection read errors across
+/// current (`enc:v1:`, `enc:v2:`, `raw:v1:`) and future format versions.
 pub const PLAINTEXT_BODY_ESCAPE_PREFIX: &str = "raw:v1:";
 /// 5-byte magic header marking a legacy v1 AES-256-GCM encrypted attachment payload.
 /// Chosen so it never collides with PNG, JPEG, GIF, or WebP magic headers.
@@ -61,11 +66,10 @@ pub fn validate_key_id(kid: &str) -> Result<(), String> {
 }
 
 /// Escapes plaintext message bodies before storing them unencrypted so user-supplied text
-/// beginning with `enc:v1:`, `enc:v2:`, or `raw:v1:` can never be confused with ciphertext.
+/// beginning with `enc:` or `raw:` can never be confused with current or future storage prefixes.
 pub fn encode_plaintext_body_for_storage(plaintext: &str) -> String {
-    if plaintext.starts_with(ENCRYPTED_BODY_PREFIX)
-        || plaintext.starts_with(ENCRYPTED_BODY_V2_PREFIX)
-        || plaintext.starts_with(PLAINTEXT_BODY_ESCAPE_PREFIX)
+    if plaintext.starts_with(ENCRYPTED_BODY_NAMESPACE_PREFIX)
+        || plaintext.starts_with(RAW_BODY_NAMESPACE_PREFIX)
     {
         format!("{PLAINTEXT_BODY_ESCAPE_PREFIX}{plaintext}")
     } else {
@@ -599,7 +603,12 @@ impl DataKeyRing {
                 ));
             };
             let kid = raw_kid.trim();
-            validate_key_id(kid)?;
+            validate_key_id(kid).map_err(|_| {
+                format!(
+                    "DATA_ENCRYPTION_KEYS entry at position {} has an invalid key id (must be 1..={MAX_KEY_ID_LEN} ASCII chars from [A-Za-z0-9_-])",
+                    idx + 1
+                )
+            })?;
             let cipher = DataCipher::from_encoded(raw_key).map_err(|_| {
                 format!(
                     "DATA_ENCRYPTION_KEYS entry '{kid}' must be a 32-byte key encoded as 64 hex chars or base64"
@@ -936,15 +945,17 @@ mod tests {
         for body in [
             "enc:v1:not-valid-base64!!!",
             "enc:v2:k9:not-valid-base64!!!",
+            "enc:v3:future-format",
+            "enc:arbitrary-prefix",
             "raw:v1:literal-user-text",
+            "raw:v2:future-escape",
             "raw:v1:enc:v1:nested",
             "raw:v1:enc:v2:k1:nested",
             "ordinary message",
         ] {
             let stored = encode_plaintext_body_for_storage(body);
-            if body.starts_with(ENCRYPTED_BODY_PREFIX)
-                || body.starts_with(ENCRYPTED_BODY_V2_PREFIX)
-                || body.starts_with(PLAINTEXT_BODY_ESCAPE_PREFIX)
+            if body.starts_with(ENCRYPTED_BODY_NAMESPACE_PREFIX)
+                || body.starts_with(RAW_BODY_NAMESPACE_PREFIX)
             {
                 assert!(stored.starts_with(PLAINTEXT_BODY_ESCAPE_PREFIX));
             } else {
@@ -980,11 +991,14 @@ mod tests {
         assert!(!dbg.contains(k1_hex));
         assert!(!dbg.contains(&k2_b64));
 
-        // Validation failures must never echo key material.
+        // Validation failures must never echo key material or malformed kid fragments.
         assert!(DataKeyRing::from_env_spec("").is_err());
         assert!(DataKeyRing::from_env_spec("k1:short,").is_err());
         assert!(DataKeyRing::from_env_spec("missing_colon").is_err());
-        assert!(DataKeyRing::from_env_spec(&format!("bad kid:{k1_hex}")).is_err());
+        let bad_kid_secret = "secret!frag";
+        let kid_err = DataKeyRing::from_env_spec(&format!("{bad_kid_secret}:{k1_hex}")).unwrap_err();
+        assert!(!kid_err.contains(bad_kid_secret));
+        assert!(kid_err.contains("position 1"));
         assert!(DataKeyRing::from_env_spec(&format!("k1:{k1_hex},k1:{k1_hex}")).is_err());
         let bad_secret = "super-secret-invalid-key-material";
         let err = DataKeyRing::from_env_spec(&format!("k1:{bad_secret}")).unwrap_err();

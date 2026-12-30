@@ -70,6 +70,19 @@ impl MirroredStore {
                     );
                 }
             }
+            if !self.custom_db.is_body_v8_migrated().await? {
+                let pg_escaped_bodies = self.postgres.list_escaped_prefix_messages_for_v8().await?;
+                let synced_v8 = self
+                    .custom_db
+                    .sync_escaped_bodies_for_migration_v8(pg_escaped_bodies)
+                    .await?;
+                if synced_v8 > 0 {
+                    tracing::info!(
+                        synced_v8,
+                        "synced escaped plaintext message prefixes into custom db for v8 migration"
+                    );
+                }
+            }
             if !pg_deleted_tokens.is_empty() {
                 self.custom_db
                     .write(MirrorWrite::DeleteSessions(pg_deleted_tokens))

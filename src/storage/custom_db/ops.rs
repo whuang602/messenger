@@ -229,6 +229,35 @@ pub(super) fn sync_sessions_for_migration_v7(
     Ok(pg_sessions.len())
 }
 
+pub(super) fn sync_escaped_bodies_for_migration_v8(
+    engine: &Engine,
+    pg_escaped_bodies: &[(Uuid, String)],
+) -> StorageResult<usize> {
+    if engine.contains_key(BODY_V8_MIGRATED_KEY.as_bytes()) {
+        return Ok(0);
+    }
+    let mut batch = WriteBatch::new();
+    let mut updated = 0usize;
+    for (msg_id, pg_body) in pg_escaped_bodies {
+        let Some(expected_unescaped) =
+            pg_body.strip_prefix(crate::crypto::PLAINTEXT_BODY_ESCAPE_PREFIX)
+        else {
+            continue;
+        };
+        let key = msg_key(*msg_id);
+        if let Some(mut msg) = get_json::<Message>(engine, &key)?
+            && msg.body == expected_unescaped
+        {
+            msg.body = pg_body.clone();
+            batch_put_json(&mut batch, &key, &msg)?;
+            updated += 1;
+        }
+    }
+    batch.set(BODY_V8_MIGRATED_KEY.as_bytes(), b"1");
+    commit_batch(engine, &batch)?;
+    Ok(updated)
+}
+
 pub(super) fn delete_expired_sessions(
     engine: &Engine,
     now: OffsetDateTime,

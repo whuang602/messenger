@@ -6,7 +6,9 @@ use uuid::Uuid;
 use crate::models::{Conversation, Message, User, sha256_hex, utc_now_micros};
 use crate::storage::{AuditDiscrepancy, AuditReport, StorageError, StorageResult};
 
-use super::{MirroredStore, decrypt_attachment_bytes_opt, redact_token};
+use super::{
+    MirroredStore, decrypt_attachment_bytes_opt, decrypt_message_body_opt, redact_token,
+};
 use super::telemetry::{
     MAX_AUDIT_DISCREPANCIES, redacted_attachment_summary, snapshot,
 };
@@ -81,7 +83,7 @@ impl MirroredStore {
             &mut discrepancies,
         );
 
-        // 4. Messages
+        // 4. Messages (exact stored parity + at-rest decryptability under configured key ring)
         let pg_msgs = self.postgres.list_all_messages().await?;
         self.custom_db.flush().await?;
         let custom_msgs = self.custom_db.list_all_messages().await?;
@@ -92,6 +94,25 @@ impl MirroredStore {
             |id| id.to_string(),
             &mut discrepancies,
         );
+        for msg in &pg_msgs {
+            if decrypt_message_body_opt(
+                self.key_ring.as_ref(),
+                msg.id,
+                msg.conversation_id,
+                &msg.body,
+            )
+            .is_err()
+            {
+                discrepancies.push(AuditDiscrepancy {
+                    entity_type: "message".into(),
+                    entity_id: msg.id.to_string(),
+                    issue: "message body failed at-rest decryption under configured key ring"
+                        .into(),
+                    postgres_value: snapshot(msg),
+                    custom_db_value: None,
+                });
+            }
+        }
 
         // 5. Read cursors
         let pg_cursors = self.postgres.list_all_read_cursors().await?;

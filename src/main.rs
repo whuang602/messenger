@@ -150,6 +150,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if reencrypt_at_rest {
+        if config.mirror_mode == messenger_server::storage::MirrorMode::Disabled {
+            tracing::warn!(
+                custom_db_path = %config.custom_db_path.display(),
+                "MIRROR_MODE=disabled during --reencrypt-at-rest; existing custom db file will not be rotated or compacted — remove or archive it before re-enabling mirroring"
+            );
+        }
         const BATCH_MESSAGES: usize = 500;
         const BATCH_ATTACHMENTS: usize = 50;
         let mut total_messages = 0usize;

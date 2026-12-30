@@ -2062,6 +2062,24 @@ impl PostgresStore {
         Ok(res.rows_affected() == 1)
     }
 
+    /// Lists `(id, body)` for messages whose stored body starts with `raw:v1:enc:` or
+    /// `raw:v1:raw:` so migration `0008_escape_pre_v2_plaintext_prefixes.sql` can be mirrored
+    /// idempotently into `db-engine` once.
+    pub async fn list_escaped_prefix_messages_for_v8(&self) -> StorageResult<Vec<(Uuid, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, body
+             FROM messages
+             WHERE starts_with(body, 'raw:v1:enc:') OR starts_with(body, 'raw:v1:raw:')
+             ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("id"), r.get("body")))
+            .collect())
+    }
+
     async fn load_members(&self, conversation_id: Uuid) -> StorageResult<Vec<Uuid>> {
         let rows = sqlx::query(
             "SELECT user_id FROM conversation_members

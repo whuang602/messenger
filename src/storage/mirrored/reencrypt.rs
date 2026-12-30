@@ -56,6 +56,37 @@ impl MirroredStore {
         max_messages: usize,
         max_attachments: usize,
     ) -> StorageResult<ReencryptReport> {
+        let Some(key_ring) = self.key_ring.clone() else {
+            return Err(StorageError::InvalidInput(
+                "encryption at rest is not configured; set DATA_ENCRYPTION_KEYS or DATA_ENCRYPTION_KEY"
+                    .into(),
+            ));
+        };
+
+        // Read-only progress probe: return remaining counts immediately without blocking
+        // on or contending with an active audit or re-encryption batch.
+        if max_messages == 0 && max_attachments == 0 {
+            let active_key_id = key_ring.active_kid().to_string();
+            let msg_prefix = key_ring.active_message_prefix();
+            let att_prefix = key_ring.active_attachment_prefix();
+            let remaining_messages = self
+                .postgres
+                .count_messages_needing_reencrypt(&msg_prefix)
+                .await?;
+            let remaining_attachments = self
+                .postgres
+                .count_attachments_needing_reencrypt(&att_prefix)
+                .await?;
+            return Ok(ReencryptReport {
+                active_key_id,
+                messages_reencrypted: 0,
+                attachments_reencrypted: 0,
+                remaining_messages,
+                remaining_attachments,
+                done: remaining_messages == 0 && remaining_attachments == 0,
+            });
+        }
+
         let permit = self
             .maintenance_permit
             .clone()
@@ -65,13 +96,6 @@ impl MirroredStore {
                     "storage audit or re-encryption already in progress".into(),
                 )
             })?;
-
-        let Some(key_ring) = self.key_ring.clone() else {
-            return Err(StorageError::InvalidInput(
-                "encryption at rest is not configured; set DATA_ENCRYPTION_KEYS or DATA_ENCRYPTION_KEY"
-                    .into(),
-            ));
-        };
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));

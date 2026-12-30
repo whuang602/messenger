@@ -30,6 +30,7 @@ use keys::*;
 const BACKFILL_STATE_KEY: &str = "meta:backfill_state";
 const AUTH_V4_MIGRATED_KEY: &str = "meta:auth_v4_migrated";
 const SESSION_V7_MIGRATED_KEY: &str = "meta:session_v7_migrated";
+const BODY_V8_MIGRATED_KEY: &str = "meta:body_v8_migrated";
 
 /// Maximum number of pending write operations queued for the `db-engine` worker thread.
 ///
@@ -840,6 +841,26 @@ impl CustomDbStore {
     ) -> StorageResult<usize> {
         self.exec_write(move |engine| ops::sync_sessions_for_migration_v7(engine, &pg_sessions))
             .await
+    }
+
+    /// Returns `true` if the one-time v8 plaintext-prefix escape migration marker
+    /// (`meta:body_v8_migrated`) has already been recorded in `db-engine`.
+    pub async fn is_body_v8_migrated(&self) -> StorageResult<bool> {
+        self.read(|engine| Ok(engine.contains_key(BODY_V8_MIGRATED_KEY.as_bytes())))
+            .await
+    }
+
+    /// Idempotently mirrors migration `0008_escape_pre_v2_plaintext_prefixes.sql` once
+    /// (gated on `meta:body_v8_migrated`), updating any pre-v8 `msg:{id}` record in
+    /// `db-engine` whose unescaped body matches `pg_body.strip_prefix("raw:v1:")`.
+    pub async fn sync_escaped_bodies_for_migration_v8(
+        &self,
+        pg_escaped_bodies: Vec<(Uuid, String)>,
+    ) -> StorageResult<usize> {
+        self.exec_write(move |engine| {
+            ops::sync_escaped_bodies_for_migration_v8(engine, &pg_escaped_bodies)
+        })
+        .await
     }
 
     /// Removes all sessions whose `expires_at` is missing or at/before `now`
