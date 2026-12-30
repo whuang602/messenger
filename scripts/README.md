@@ -84,14 +84,14 @@ Safe, repeatable cleanup script for messenger bootstrap artifacts (never modifie
 | `--keep-builds` | Leave local `target/`, `web/dist`, and `web/node_modules` directories untouched |
 | `-y`, `--yes` | Skip confirmation prompt (required when stdin/stdout is not a TTY) |
 
-`uninstall.sh` only removes `~/.local/bin/messenger` when marked as managed by `bootstrap.sh` (or symlinked into this repo) and strips only the `# >>> messenger cli path >>>` block from shell profiles.
+`uninstall.sh` only removes `~/.local/bin/messenger` when marked as managed by `bootstrap.sh` (or symlinked into this repo), only removes `~/.cargo/bin/messenger` when Cargo metadata confirms it was installed from this repository, and strips only balanced `# >>> messenger cli path >>>` blocks from non-symlinked shell profiles while preserving file permissions.
 
 ## `test_bootstrap.sh`
 
 Automated offline regression test suite for `bootstrap.sh` and `uninstall.sh` covering target auto-detection, flag validation, interactive TTY picker & non-interactive skipping, rootless Podman PostgreSQL lifecycle/secret hygiene/`--pg=auto` fallback, SteamOS Distrobox handoff + host mutation traps, CLI PATH wrapper installation, `uninstall.sh` safety & cleanup, TLS `https://` launch logging, and Linux/macOS backwards compatibility.
 
 ```bash
-bash -n scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
-shellcheck -S warning scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
+bash -n scripts/lib/common.sh scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
+shellcheck -S warning scripts/lib/common.sh scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
 ./scripts/test_bootstrap.sh
 ```

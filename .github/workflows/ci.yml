@@ -105,7 +105,7 @@ jobs:
         run: npm run verify:deps
 
   scripts:
-    name: Scripts (syntax, shellcheck & CLI smoke)
+    name: Scripts (syntax, shellcheck & regression tests)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -114,14 +114,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check bash syntax, shellcheck warnings, and CLI smoke tests
+      - name: Check bash syntax, shellcheck warnings, and run shell regression tests
         run: |
-          bash -n scripts/bootstrap.sh
-          shellcheck -S warning scripts/bootstrap.sh
+          bash -n scripts/lib/common.sh scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
+          shellcheck -S warning scripts/lib/common.sh scripts/bootstrap.sh scripts/uninstall.sh scripts/test_bootstrap.sh
           bash scripts/bootstrap.sh --help >/dev/null
+          bash scripts/uninstall.sh --help >/dev/null
           check_rc=0
           bash scripts/bootstrap.sh --check >/dev/null 2>&1 || check_rc=$?
           if [ "$check_rc" -ne 0 ] && [ "$check_rc" -ne 1 ]; then
             echo "Unexpected --check exit code: $check_rc" >&2
             exit "$check_rc"
           fi
+          ./scripts/test_bootstrap.sh

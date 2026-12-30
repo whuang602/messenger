@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Automated shell test suite for scripts/bootstrap.sh.
+# Automated shell test suite for scripts/bootstrap.sh and scripts/uninstall.sh.
 #
 # Verifies:
 # - Machine/target auto-detection (linux, pi, steamos via os-release & ro /, container escape, macos)
@@ -1155,9 +1155,10 @@ test_uninstall_script() {
   install_distrobox_stub "${dir}/home/.local/bin" "${dir}/state"
 
   # Seed a fake repo copy + Cargo.toml + build artifacts + custom DB + managed CLI + cargo metadata + rc files + Podman & Distrobox state
-  mkdir -p "${dir}/fake_repo/scripts" "${dir}/fake_repo/target/debug" "${dir}/fake_repo/web/dist" "${dir}/fake_repo/web/node_modules"
+  mkdir -p "${dir}/fake_repo/scripts/lib" "${dir}/fake_repo/target/debug" "${dir}/fake_repo/web/dist" "${dir}/fake_repo/web/node_modules"
   mkdir -p "${dir}/home/.local/bin" "${dir}/home/.cargo/bin"
   touch "${dir}/fake_repo/Cargo.toml"
+  cp "${SCRIPT_DIR}/lib/common.sh" "${dir}/fake_repo/scripts/lib/common.sh"
   cp "$uninstall_script" "${dir}/fake_repo/scripts/uninstall.sh"
   chmod +x "${dir}/fake_repo/scripts/uninstall.sh"
   touch "${dir}/fake_repo/target/debug/messenger" "${dir}/fake_repo/web/dist/index.html" "${dir}/fake_repo/messenger_custom.db"
