@@ -30,16 +30,8 @@ impl AppState {
             return Err(AppError::BadRequest("seq must be non-negative".into()));
         }
 
-        let conv = self
-            .store
-            .get_conversation(conversation_id)
-            .await?
-            .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
-        if !conv.has_member(user_id) {
-            return Err(AppError::Forbidden(
-                "you are not a member of this conversation".into(),
-            ));
-        }
+        self.require_conversation_member(conversation_id, user_id)
+            .await?;
 
         let update = self
             .store
@@ -126,37 +118,15 @@ pub(super) async fn create_direct_conversation(
     auth: AuthContext,
     Json(req): Json<DirectConversationRequest>,
 ) -> Result<Json<Conversation>, AppError> {
-    let peer = match (req.peer_user_id, req.peer_username) {
-        (Some(id), maybe_raw_name) => {
-            let user = state
-                .store
-                .get_user_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("peer user not found".into()))?;
-            if let Some(raw_name) = maybe_raw_name {
-                let name = normalize_username(&raw_name).map_err(AppError::BadRequest)?;
-                if user.username != name {
-                    return Err(AppError::BadRequest(
-                        "peer_user_id and peer_username refer to different users".into(),
-                    ));
-                }
-            }
-            user
-        }
-        (None, Some(raw_name)) => {
-            let name = normalize_username(&raw_name).map_err(AppError::BadRequest)?;
-            state
-                .store
-                .get_user_by_username(&name)
-                .await?
-                .ok_or_else(|| AppError::NotFound(format!("peer user '{name}' not found")))?
-        }
-        (None, None) => {
-            return Err(AppError::BadRequest(
-                "either peer_user_id or peer_username is required".into(),
-            ));
-        }
-    };
+    let peer = state
+        .resolve_target_user(
+            req.peer_user_id,
+            req.peer_username,
+            "peer_user_id",
+            "peer_username",
+            "peer user",
+        )
+        .await?;
 
     let conv = state
         .get_or_create_direct_conversation(auth.user.id, peer.id)
@@ -273,15 +243,7 @@ pub(super) async fn create_group_conversation(
     };
 
     let conv = state.store.create_group_conversation(&proposed).await?;
-
-    for &member_id in &conv.members {
-        state.hub.send_to_user(
-            member_id,
-            ServerWsMessage::ConversationUpdated {
-                conversation: conv.clone(),
-            },
-        );
-    }
+    state.broadcast_conversation_updated(&conv);
 
     Ok((StatusCode::CREATED, Json(conv)))
 }
@@ -307,16 +269,8 @@ pub(super) async fn update_conversation(
     }
 
     let conv = state
-        .store
-        .get_conversation(conversation_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
-
-    if !conv.has_member(auth.user.id) {
-        return Err(AppError::Forbidden(
-            "you are not a member of this conversation".into(),
-        ));
-    }
+        .require_conversation_member(conversation_id, auth.user.id)
+        .await?;
     if conv.kind != ConversationKind::Group {
         return Err(AppError::BadRequest(
             "only group conversations can be updated".into(),
@@ -346,15 +300,7 @@ pub(super) async fn update_conversation(
         .await?
         .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
 
-    for &member_id in &updated.members {
-        state.hub.send_to_user(
-            member_id,
-            ServerWsMessage::ConversationUpdated {
-                conversation: updated.clone(),
-            },
-        );
-    }
-
+    state.broadcast_conversation_updated(&updated);
     Ok(Json(updated))
 }
 
@@ -373,16 +319,8 @@ pub(super) async fn add_conversation_member(
     Json(req): Json<AddMemberRequest>,
 ) -> Result<Json<Conversation>, AppError> {
     let conv = state
-        .store
-        .get_conversation(conversation_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
-
-    if !conv.has_member(auth.user.id) {
-        return Err(AppError::Forbidden(
-            "you are not a member of this conversation".into(),
-        ));
-    }
+        .require_conversation_member(conversation_id, auth.user.id)
+        .await?;
     if conv.kind != ConversationKind::Group {
         return Err(AppError::BadRequest(
             "cannot add members to a direct conversation".into(),
@@ -394,37 +332,9 @@ pub(super) async fn add_conversation_member(
         ));
     }
 
-    let target = match (req.user_id, req.username) {
-        (Some(id), maybe_raw_name) => {
-            let user = state
-                .store
-                .get_user_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("user not found".into()))?;
-            if let Some(raw_name) = maybe_raw_name {
-                let name = normalize_username(&raw_name).map_err(AppError::BadRequest)?;
-                if user.username != name {
-                    return Err(AppError::BadRequest(
-                        "user_id and username refer to different users".into(),
-                    ));
-                }
-            }
-            user
-        }
-        (None, Some(raw_name)) => {
-            let name = normalize_username(&raw_name).map_err(AppError::BadRequest)?;
-            state
-                .store
-                .get_user_by_username(&name)
-                .await?
-                .ok_or_else(|| AppError::NotFound(format!("user '{name}' not found")))?
-        }
-        (None, None) => {
-            return Err(AppError::BadRequest(
-                "either user_id or username is required".into(),
-            ));
-        }
-    };
+    let target = state
+        .resolve_target_user(req.user_id, req.username, "user_id", "username", "user")
+        .await?;
 
     let updated = state
         .store
@@ -432,15 +342,7 @@ pub(super) async fn add_conversation_member(
         .await?
         .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
 
-    for &member_id in &updated.members {
-        state.hub.send_to_user(
-            member_id,
-            ServerWsMessage::ConversationUpdated {
-                conversation: updated.clone(),
-            },
-        );
-    }
-
+    state.broadcast_conversation_updated(&updated);
     Ok(Json(updated))
 }
 
@@ -450,16 +352,8 @@ pub(super) async fn remove_conversation_member(
     Path((conversation_id, target_user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Conversation>, AppError> {
     let conv = state
-        .store
-        .get_conversation(conversation_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
-
-    if !conv.has_member(auth.user.id) {
-        return Err(AppError::Forbidden(
-            "you are not a member of this conversation".into(),
-        ));
-    }
+        .require_conversation_member(conversation_id, auth.user.id)
+        .await?;
     if conv.kind != ConversationKind::Group {
         return Err(AppError::BadRequest(
             "cannot remove members from a direct conversation".into(),
@@ -485,14 +379,7 @@ pub(super) async fn remove_conversation_member(
         .await?
         .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
 
-    for &member_id in &updated.members {
-        state.hub.send_to_user(
-            member_id,
-            ServerWsMessage::ConversationUpdated {
-                conversation: updated.clone(),
-            },
-        );
-    }
+    state.broadcast_conversation_updated(&updated);
     state.hub.send_to_user(
         target_user_id,
         ServerWsMessage::ConversationRemoved { conversation_id },

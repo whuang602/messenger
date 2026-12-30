@@ -578,16 +578,7 @@ async fn close_ws_sink(sender: &mut futures_util::stream::SplitSink<WebSocket, W
     let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, sender.close()).await;
 }
 
-async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
-    }
-    while rx.changed().await.is_ok() {
-        if *rx.borrow() {
-            return;
-        }
-    }
-}
+use crate::tls::wait_shutdown;
 
 async fn send_frame(
     sender: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,

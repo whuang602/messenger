@@ -10,7 +10,7 @@ use crate::cli::format::{
 };
 use crate::cli::session::load_session;
 
-use super::auth::read_bounded_secret;
+use super::secrets::{read_bounded_secret, read_secret_file};
 use super::{CliContext, CliFailure, print_json};
 
 pub(super) async fn run_health(ctx: &CliContext) -> Result<u8, CliFailure> {
@@ -45,10 +45,10 @@ pub(super) async fn run_users(ctx: &CliContext) -> Result<u8, CliFailure> {
     Ok(0)
 }
 
-pub(super) async fn run_admin_validation(
+fn admin_client_and_token(
     ctx: &CliContext,
     token_source: AdminTokenSource,
-) -> Result<u8, CliFailure> {
+) -> Result<(crate::cli::client::ApiClient, zeroize::Zeroizing<String>), CliFailure> {
     let token = resolve_admin_token(token_source)?;
     // Never implicitly reuse a user profile's server_url for ADMIN_TOKEN.
     let server_url = ctx
@@ -56,6 +56,14 @@ pub(super) async fn run_admin_validation(
         .clone()
         .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
     let api = ctx.build_client(&server_url)?;
+    Ok((api, token))
+}
+
+pub(super) async fn run_admin_validation(
+    ctx: &CliContext,
+    token_source: AdminTokenSource,
+) -> Result<u8, CliFailure> {
+    let (api, token) = admin_client_and_token(ctx, token_source)?;
     let stats = api.storage_validation(&token).await?;
     if ctx.json_output {
         print_json(&stats)?;
@@ -69,13 +77,7 @@ pub(super) async fn run_admin_audit(
     ctx: &CliContext,
     token_source: AdminTokenSource,
 ) -> Result<u8, CliFailure> {
-    let token = resolve_admin_token(token_source)?;
-    // Never implicitly reuse a user profile's server_url for ADMIN_TOKEN.
-    let server_url = ctx
-        .explicit_server
-        .clone()
-        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-    let api = ctx.build_client(&server_url)?;
+    let (api, token) = admin_client_and_token(ctx, token_source)?;
     let report = api.storage_audit(&token).await?;
     if ctx.json_output {
         print_json(&report)?;
@@ -103,13 +105,7 @@ pub(super) async fn run_admin_revoke_sessions(
             }
         ))
     })?;
-    let token = resolve_admin_token(token_source)?;
-    // Never implicitly reuse a user profile's server_url for ADMIN_TOKEN.
-    let server_url = ctx
-        .explicit_server
-        .clone()
-        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-    let api = ctx.build_client(&server_url)?;
+    let (api, token) = admin_client_and_token(ctx, token_source)?;
     let resp = api.admin_revoke_user_sessions(&token, &safe_target).await?;
     drop(token);
     if ctx.json_output {
@@ -133,27 +129,7 @@ fn resolve_admin_token(
                 )
             })?,
         AdminTokenSource::Stdin => read_bounded_secret(io::stdin(), "stdin", "admin token")?,
-        AdminTokenSource::File(path) => {
-            let meta = std::fs::symlink_metadata(&path).map_err(|err| {
-                CliFailure::error(format!(
-                    "failed to inspect admin token file '{}': {err}",
-                    path.display()
-                ))
-            })?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(CliFailure::error(format!(
-                    "admin token path '{}' must be a regular file (not a symlink)",
-                    path.display()
-                )));
-            }
-            let file = std::fs::File::open(&path).map_err(|err| {
-                CliFailure::error(format!(
-                    "failed to open admin token file '{}': {err}",
-                    path.display()
-                ))
-            })?;
-            read_bounded_secret(file, &path.display().to_string(), "admin token")?
-        }
+        AdminTokenSource::File(path) => read_secret_file(&path, "admin token")?,
     };
 
     let token = zeroize::Zeroizing::new(raw.trim().to_string());

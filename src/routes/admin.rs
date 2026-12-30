@@ -8,7 +8,8 @@ use crate::error::AppError;
 use crate::models::normalize_username;
 use crate::storage::{AuditReport, ValidationStats};
 
-use super::state::{AppState, constant_time_token_eq, extract_bearer_token};
+use super::extractors::extract_bearer_token;
+use super::state::{AppState, constant_time_token_eq};
 
 pub struct AdminAuth;
 

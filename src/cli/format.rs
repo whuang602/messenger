@@ -189,11 +189,10 @@ pub fn format_users(users: &[User], me_id: Uuid) -> String {
         let clean_name = sanitize_terminal_text(&u.username, false);
         let name = format!("@{clean_name}{marker}");
         lines.push(format!(
-            "{:<24} {:<38} {} {}",
+            "{:<24} {:<38} {}",
             name,
             u.id,
-            format_local_date(u.created_at),
-            format_local_time(u.created_at)
+            format_local_datetime(u.created_at),
         ));
     }
     lines.join("\n")
@@ -304,11 +303,7 @@ pub fn format_groups(groups: &[ConversationSummary]) -> String {
             .as_ref()
             .map(|m| m.created_at)
             .unwrap_or(g.created_at);
-        let activity = format!(
-            "{} {}",
-            format_local_date(activity_ts),
-            format_local_time(activity_ts)
-        );
+        let activity = format_local_datetime(activity_ts);
         lines.push(format!(
             "{:<26} {:<8} {:<7} {:<10} {:<17} {}",
             name,
@@ -322,6 +317,24 @@ pub fn format_groups(groups: &[ConversationSummary]) -> String {
     lines.join("\n")
 }
 
+pub(crate) fn sort_group_members(
+    members: &[Uuid],
+    creator_id: Option<Uuid>,
+    users_by_id: &HashMap<Uuid, String>,
+) -> Vec<Uuid> {
+    let mut ordered = members.to_vec();
+    ordered.sort_by(|a, b| {
+        let a_owner = creator_id == Some(*a);
+        let b_owner = creator_id == Some(*b);
+        b_owner.cmp(&a_owner).then_with(|| {
+            let a_name = users_by_id.get(a).map(String::as_str).unwrap_or("");
+            let b_name = users_by_id.get(b).map(String::as_str).unwrap_or("");
+            a_name.cmp(b_name).then_with(|| a.cmp(b))
+        })
+    });
+    ordered
+}
+
 pub fn format_group_members(
     conv: &Conversation,
     me_id: Uuid,
@@ -330,16 +343,7 @@ pub fn format_group_members(
     let name = group_display_name(conv);
     let count = conv.members.len();
     let unit = if count == 1 { "member" } else { "members" };
-    let mut ordered = conv.members.clone();
-    ordered.sort_by(|a, b| {
-        let a_owner = conv.creator_id == Some(*a);
-        let b_owner = conv.creator_id == Some(*b);
-        b_owner.cmp(&a_owner).then_with(|| {
-            let a_name = users_by_id.get(a).map(String::as_str).unwrap_or("");
-            let b_name = users_by_id.get(b).map(String::as_str).unwrap_or("");
-            a_name.cmp(b_name).then_with(|| a.cmp(b))
-        })
-    });
+    let ordered = sort_group_members(&conv.members, conv.creator_id, users_by_id);
 
     let mut lines = Vec::with_capacity(ordered.len() + 3);
     lines.push(format!("Group: {name} ({}) — {count} {unit}", conv.id));
@@ -507,7 +511,7 @@ pub fn format_message_line(
     format_message_line_for(msg, me_id, users_by_id, false)
 }
 
-fn render_message_body(msg: &Message, allow_newlines: bool) -> String {
+pub(crate) fn render_message_body(msg: &Message, allow_newlines: bool) -> String {
     let safe_body = sanitize_terminal_text(&msg.body, allow_newlines);
     match &msg.attachment {
         Some(att) => {
@@ -524,7 +528,7 @@ fn render_message_body(msg: &Message, allow_newlines: bool) -> String {
     }
 }
 
-fn resolve_sender_handle(sender_id: Uuid, users_by_id: &HashMap<Uuid, String>) -> String {
+pub(crate) fn resolve_sender_handle(sender_id: Uuid, users_by_id: &HashMap<Uuid, String>) -> String {
     users_by_id
         .get(&sender_id)
         .map(|name| format!("@{}", sanitize_terminal_text(name, false)))
@@ -572,16 +576,6 @@ pub fn format_watch_group_message(
         "[{time}] #{:<4} [{safe_group}] {sender}: {rendered_body}",
         msg.seq
     )
-}
-
-pub fn format_history(
-    peer_label: &str,
-    messages: &[Message],
-    has_more: bool,
-    me_id: Uuid,
-    users_by_id: &HashMap<Uuid, String>,
-) -> String {
-    format_history_for(peer_label, messages, has_more, me_id, users_by_id, false)
 }
 
 pub fn format_history_for(

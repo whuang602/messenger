@@ -36,7 +36,7 @@ fn validate_client_msg_id(client_msg_id: Option<&str>) -> Result<(), AppError> {
 }
 
 impl AppState {
-    /// Core 1-1 message pipeline shared by both HTTP `POST /api/v1/messages` and
+    /// Core 1-1 and group message pipeline shared by HTTP `POST /api/v1/messages` and
     /// WebSocket `send_message` frames.
     pub async fn send_direct_message(
         &self,
@@ -47,9 +47,9 @@ impl AppState {
             .await
     }
 
-    /// Sends a 1-1 message and fans it out to the recipient's live connections as well
-    /// as the sender's other connected surfaces (excluding `origin_conn_id`, which
-    /// receives the `MessageAck` directly).
+    /// Sends a 1-1 or group message and fans it out to all other conversation members' live
+    /// connections as well as the sender's other connected surfaces (excluding `origin_conn_id`,
+    /// which receives the `MessageAck` directly).
     pub async fn send_direct_message_from_conn(
         &self,
         sender_id: Uuid,
@@ -80,16 +80,7 @@ impl AppState {
 
         let (conversation, recipient_id) = match (input.conversation_id, input.recipient_id) {
             (Some(conv_id), maybe_recipient) => {
-                let conv = self
-                    .store
-                    .get_conversation(conv_id)
-                    .await?
-                    .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
-                if !conv.has_member(sender_id) {
-                    return Err(AppError::Forbidden(
-                        "you are not a member of this conversation".into(),
-                    ));
-                }
+                let conv = self.require_conversation_member(conv_id, sender_id).await?;
                 match conv.kind {
                     ConversationKind::Direct => {
                         let recipient = conv.other_direct_member(sender_id).ok_or_else(|| {
@@ -308,17 +299,9 @@ pub(super) async fn list_conversation_messages(
         return Err(AppError::BadRequest("limit must be at least 1".into()));
     }
 
-    let conv = state
-        .store
-        .get_conversation(conversation_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
-
-    if !conv.has_member(auth.user.id) {
-        return Err(AppError::Forbidden(
-            "you are not a member of this conversation".into(),
-        ));
-    }
+    state
+        .require_conversation_member(conversation_id, auth.user.id)
+        .await?;
 
     let limit = query
         .limit

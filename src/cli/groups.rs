@@ -5,7 +5,7 @@ use crate::cli::args::GroupCommand;
 use crate::cli::client::ApiClient;
 use crate::cli::format::{
     format_group_members, format_groups, format_history_visibility_detail, group_display_name,
-    sanitize_terminal_text,
+    sanitize_terminal_text, sort_group_members,
 };
 use crate::cli::session::SavedSession;
 use crate::models::{
@@ -53,16 +53,7 @@ pub(super) async fn run_group_command(
             } else {
                 let users = api.list_users(&saved.token).await.unwrap_or_default();
                 let users_by_id = username_map(&users, &saved.user);
-                let mut ordered = conv.members.clone();
-                ordered.sort_by(|a, b| {
-                    let a_owner = conv.creator_id == Some(*a);
-                    let b_owner = conv.creator_id == Some(*b);
-                    b_owner.cmp(&a_owner).then_with(|| {
-                        let a_name = users_by_id.get(a).map(String::as_str).unwrap_or("");
-                        let b_name = users_by_id.get(b).map(String::as_str).unwrap_or("");
-                        a_name.cmp(b_name).then_with(|| a.cmp(b))
-                    })
-                });
+                let ordered = sort_group_members(&conv.members, conv.creator_id, &users_by_id);
                 let member_labels: Vec<String> = ordered
                     .into_iter()
                     .map(|uid| {
@@ -114,16 +105,8 @@ pub(super) async fn run_group_command(
             let users = api.list_users(&saved.token).await?;
             let users_by_id = username_map(&users, &saved.user);
             if json_output {
-                let mut ordered = target.members.clone();
-                ordered.sort_by(|a, b| {
-                    let a_owner = target.creator_id == Some(*a);
-                    let b_owner = target.creator_id == Some(*b);
-                    b_owner.cmp(&a_owner).then_with(|| {
-                        let a_name = users_by_id.get(a).map(String::as_str).unwrap_or("");
-                        let b_name = users_by_id.get(b).map(String::as_str).unwrap_or("");
-                        a_name.cmp(b_name).then_with(|| a.cmp(b))
-                    })
-                });
+                let ordered =
+                    sort_group_members(&target.members, target.creator_id, &users_by_id);
                 let members_json: Vec<serde_json::Value> = ordered
                     .into_iter()
                     .map(|uid| {

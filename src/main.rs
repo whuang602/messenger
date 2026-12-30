@@ -26,13 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let secure_cookies = config.effective_secure_cookies();
     let encryption_at_rest = config.data_cipher.is_some();
 
-    let registration_mode = if !config.allow_registration {
-        "disabled"
-    } else if config.registration_invite_code.is_some() {
-        "invite_only"
-    } else {
-        "open"
-    };
+    let registration_mode = config.registration_mode();
 
     tracing::info!(
         bind_addr = %config.bind_addr,
@@ -139,7 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let signal_hub = shutdown_hub.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
@@ -151,18 +145,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = shutdown_tx.send(true);
     });
 
-    let wait_shutdown = {
-        let mut rx = shutdown_rx;
-        async move {
-            if *rx.borrow() {
-                return;
-            }
-            while rx.changed().await.is_ok() {
-                if *rx.borrow() {
-                    return;
-                }
-            }
-        }
+    let wait_shutdown = async move {
+        tls::wait_shutdown(&mut shutdown_rx).await;
     };
 
     if let Some(tls_config) = tls_config {

@@ -149,32 +149,7 @@ impl ConnectionHub {
         if session_token.is_empty() {
             return 0;
         }
-
-        let removed: Vec<ConnectionEntry> = {
-            let mut map = self.connections.write().unwrap_or_else(|e| e.into_inner());
-            let Some(user_conns) = map.get_mut(&user_id) else {
-                return 0;
-            };
-            let to_remove: Vec<ConnId> = user_conns
-                .iter()
-                .filter(|(_, entry)| entry.session_token == session_token)
-                .map(|(&id, _)| id)
-                .collect();
-            let entries: Vec<ConnectionEntry> = to_remove
-                .into_iter()
-                .filter_map(|id| user_conns.remove(&id))
-                .collect();
-            if user_conns.is_empty() {
-                map.remove(&user_id);
-            }
-            entries
-        };
-
-        let count = removed.len();
-        for entry in removed {
-            let _ = entry.shutdown.send(true);
-        }
-        count
+        self.remove_matching_conns(user_id, |_, entry| entry.session_token == session_token)
     }
 
     /// Disconnects all active connections belonging to `user_id`.
@@ -204,31 +179,9 @@ impl ConnectionHub {
         user_id: Uuid,
         keep_session_token: &str,
     ) -> usize {
-        let removed: Vec<ConnectionEntry> = {
-            let mut map = self.connections.write().unwrap_or_else(|e| e.into_inner());
-            let Some(user_conns) = map.get_mut(&user_id) else {
-                return 0;
-            };
-            let to_remove: Vec<ConnId> = user_conns
-                .iter()
-                .filter(|(_, entry)| entry.session_token != keep_session_token)
-                .map(|(&id, _)| id)
-                .collect();
-            let entries: Vec<ConnectionEntry> = to_remove
-                .into_iter()
-                .filter_map(|id| user_conns.remove(&id))
-                .collect();
-            if user_conns.is_empty() {
-                map.remove(&user_id);
-            }
-            entries
-        };
-
-        let count = removed.len();
-        for entry in removed {
-            let _ = entry.shutdown.send(true);
-        }
-        count
+        self.remove_matching_conns(user_id, |_, entry| {
+            entry.session_token != keep_session_token
+        })
     }
 
     /// Sends a connection-scoped frame (such as `Pong`, `MessageAck`, or `Error`)
@@ -323,14 +276,26 @@ impl ConnectionHub {
     }
 
     fn evict_connections(&self, user_id: Uuid, conn_ids: &[ConnId]) {
+        self.remove_matching_conns(user_id, |id, _| conn_ids.contains(&id));
+    }
+
+    fn remove_matching_conns<F>(&self, user_id: Uuid, mut predicate: F) -> usize
+    where
+        F: FnMut(ConnId, &ConnectionEntry) -> bool,
+    {
         let removed: Vec<ConnectionEntry> = {
             let mut map = self.connections.write().unwrap_or_else(|e| e.into_inner());
             let Some(user_conns) = map.get_mut(&user_id) else {
-                return;
+                return 0;
             };
-            let entries: Vec<ConnectionEntry> = conn_ids
+            let to_remove: Vec<ConnId> = user_conns
                 .iter()
-                .filter_map(|id| user_conns.remove(id))
+                .filter(|&(&id, entry)| predicate(id, entry))
+                .map(|(&id, _)| id)
+                .collect();
+            let entries: Vec<ConnectionEntry> = to_remove
+                .into_iter()
+                .filter_map(|id| user_conns.remove(&id))
                 .collect();
             if user_conns.is_empty() {
                 map.remove(&user_id);
@@ -338,9 +303,11 @@ impl ConnectionHub {
             entries
         };
 
+        let count = removed.len();
         for entry in removed {
             let _ = entry.shutdown.send(true);
         }
+        count
     }
 }
 

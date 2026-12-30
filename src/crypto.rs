@@ -430,21 +430,6 @@ pub fn load_tls_server_config(
     Ok(Arc::new(cfg))
 }
 
-/// Loads one or more PEM CA certificates for verifying custom/private server certificates.
-pub fn load_ca_certs(ca_path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
-        .map_err(|e| format!("failed to read CA cert '{}': {e}", ca_path.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("failed to parse CA cert '{}': {e}", ca_path.display()))?;
-    if certs.is_empty() {
-        return Err(format!(
-            "CA cert file '{}' contains no certificates",
-            ca_path.display()
-        ));
-    }
-    Ok(certs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

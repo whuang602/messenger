@@ -1,0 +1,941 @@
+use super::*;
+
+pub(crate) fn put_user(engine: &Engine, user: &User) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &user_key(user.id), user)?;
+    batch.set(
+        user_by_name_key(&user.username).into_bytes(),
+        user.id.to_string().into_bytes(),
+    );
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn put_user_credentials(
+    engine: &Engine,
+    creds: &UserCredentials,
+) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &user_key(creds.user.id), creds)?;
+    batch.set(
+        user_by_name_key(&creds.user.username).into_bytes(),
+        creds.user.id.to_string().into_bytes(),
+    );
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn get_user_by_id(engine: &Engine, id: Uuid) -> StorageResult<Option<User>> {
+    get_json(engine, &user_key(id))
+}
+
+pub(crate) fn get_user_by_username(
+    engine: &Engine,
+    username: &str,
+) -> StorageResult<Option<User>> {
+    let Some(id) = get_uuid(engine, &user_by_name_key(username))? else {
+        return Ok(None);
+    };
+    get_json(engine, &user_key(id))
+}
+
+pub(crate) fn get_user_credentials_by_username(
+    engine: &Engine,
+    username: &str,
+) -> StorageResult<Option<UserCredentials>> {
+    let Some(id) = get_uuid(engine, &user_by_name_key(username))? else {
+        return Ok(None);
+    };
+    get_json(engine, &user_key(id))
+}
+
+pub(crate) fn list_users(engine: &Engine) -> StorageResult<Vec<User>> {
+    let entries = scan_prefix(engine, b"user:")?;
+    let mut users = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        users.push(serde_json::from_slice::<User>(&bytes)?);
+    }
+    users.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    Ok(users)
+}
+
+pub(crate) fn list_user_credentials(engine: &Engine) -> StorageResult<Vec<UserCredentials>> {
+    let entries = scan_prefix(engine, b"user:")?;
+    let mut users = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        users.push(serde_json::from_slice::<UserCredentials>(&bytes)?);
+    }
+    users.sort_by(|a, b| {
+        a.user
+            .created_at
+            .cmp(&b.user.created_at)
+            .then(a.user.id.cmp(&b.user.id))
+    });
+    Ok(users)
+}
+
+pub(crate) fn put_session(engine: &Engine, session: &Session) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &session_key(&session.token), session)?;
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn get_session(engine: &Engine, token: &str) -> StorageResult<Option<Session>> {
+    get_json(engine, &session_key(token))
+}
+
+pub(crate) fn delete_session(engine: &Engine, token: &str) -> StorageResult<()> {
+    let key = session_key(token);
+    if !engine.contains_key(key.as_bytes()) {
+        return Ok(());
+    }
+    let mut batch = WriteBatch::new();
+    batch.delete(key.into_bytes());
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn delete_sessions(engine: &Engine, tokens: &[String]) -> StorageResult<()> {
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let mut batch = WriteBatch::new();
+    let mut any = false;
+    for token in tokens {
+        let key = session_key(token);
+        if engine.contains_key(key.as_bytes()) {
+            batch.delete(key.into_bytes());
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(());
+    }
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn change_password(
+    engine: &Engine,
+    user_id: Uuid,
+    password_hash: &str,
+    deleted_tokens: &[String],
+    new_session: Option<&Session>,
+) -> StorageResult<()> {
+    let Some(mut creds) = get_json::<UserCredentials>(engine, &user_key(user_id))? else {
+        return Err(StorageError::NotFound(format!(
+            "user {user_id} missing in custom db during change_password"
+        )));
+    };
+    creds.password_hash = Some(password_hash.to_string());
+
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &user_key(creds.user.id), &creds)?;
+    batch.set(
+        user_by_name_key(&creds.user.username).into_bytes(),
+        creds.user.id.to_string().into_bytes(),
+    );
+    for token in deleted_tokens {
+        let key = session_key(token);
+        if engine.contains_key(key.as_bytes()) {
+            batch.delete(key.into_bytes());
+        }
+    }
+    if let Some(session) = new_session {
+        batch_put_json(&mut batch, &session_key(&session.token), session)?;
+    }
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn touch_session(
+    engine: &Engine,
+    token: &str,
+    last_seen_at: OffsetDateTime,
+) -> StorageResult<bool> {
+    let key = session_key(token);
+    let Some(mut session) = get_json::<Session>(engine, &key)? else {
+        return Err(StorageError::NotFound(
+            "session missing in custom db during touch_session".into(),
+        ));
+    };
+    if session.last_seen_at >= last_seen_at {
+        return Ok(false);
+    }
+    session.last_seen_at = last_seen_at;
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &key, &session)?;
+    commit_batch(engine, &batch)?;
+    Ok(true)
+}
+
+pub(crate) fn list_sessions(engine: &Engine) -> StorageResult<Vec<Session>> {
+    let entries = scan_prefix(engine, b"session:")?;
+    let mut sessions = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        sessions.push(serde_json::from_slice::<Session>(&bytes)?);
+    }
+    sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.token.cmp(&b.token)));
+    Ok(sessions)
+}
+
+pub(crate) fn list_user_sessions(
+    engine: &Engine,
+    user_id: Uuid,
+) -> StorageResult<Vec<Session>> {
+    let entries = scan_prefix(engine, b"session:")?;
+    let mut sessions = Vec::new();
+    for (_, bytes) in entries {
+        let session: Session = serde_json::from_slice(&bytes)?;
+        if session.user_id == user_id {
+            sessions.push(session);
+        }
+    }
+    sessions.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then(b.id.cmp(&a.id))
+    });
+    Ok(sessions)
+}
+
+pub(crate) fn purge_sessions_for_migration_v4(engine: &Engine) -> StorageResult<usize> {
+    if engine.contains_key(AUTH_V4_MIGRATED_KEY.as_bytes()) {
+        return Ok(0);
+    }
+    let keys = engine.keys_with_prefix(b"session:");
+    let purged = keys.len();
+    let mut batch = WriteBatch::new();
+    for key in keys {
+        batch.delete(key);
+    }
+    batch.set(AUTH_V4_MIGRATED_KEY.as_bytes(), b"1");
+    commit_batch(engine, &batch)?;
+    Ok(purged)
+}
+
+pub(crate) fn sync_sessions_for_migration_v7(
+    engine: &Engine,
+    pg_sessions: &[Session],
+) -> StorageResult<usize> {
+    if engine.contains_key(SESSION_V7_MIGRATED_KEY.as_bytes()) {
+        return Ok(0);
+    }
+    let existing_keys = engine.keys_with_prefix(b"session:");
+    let mut batch = WriteBatch::new();
+    for key in existing_keys {
+        batch.delete(key);
+    }
+    for session in pg_sessions {
+        batch_put_json(&mut batch, &session_key(&session.token), session)?;
+    }
+    batch.set(SESSION_V7_MIGRATED_KEY.as_bytes(), b"1");
+    commit_batch(engine, &batch)?;
+    Ok(pg_sessions.len())
+}
+
+pub(crate) fn delete_expired_sessions(
+    engine: &Engine,
+    now: OffsetDateTime,
+    idle_cutoff: Option<OffsetDateTime>,
+) -> StorageResult<usize> {
+    let entries = scan_prefix(engine, b"session:")?;
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let mut batch = WriteBatch::new();
+    let mut removed = 0usize;
+    for (key, bytes) in entries {
+        let session: Session = serde_json::from_slice(&bytes)?;
+        let abs_expired = session.expires_at.is_none_or(|exp| exp <= now);
+        let idle_expired = idle_cutoff.is_some_and(|cutoff| session.last_seen_at <= cutoff);
+        if abs_expired || idle_expired {
+            batch.delete(key);
+            removed += 1;
+        }
+    }
+    commit_batch(engine, &batch)?;
+    Ok(removed)
+}
+
+pub(crate) fn put_conversation(engine: &Engine, mut conv: Conversation) -> StorageResult<()> {
+    conv.members.sort();
+    conv.members.dedup();
+    // Never regress `last_seq`: an idempotent re-put of a conversation (e.g.
+    // get-or-create racing with message writes) may carry a stale value.
+    let mut batch = WriteBatch::new();
+    let mut conv_changed = true;
+    if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
+        conv.last_seq = existing.last_seq.max(conv.last_seq);
+        if existing == conv {
+            conv_changed = false;
+        }
+    }
+    if conv_changed {
+        batch_put_json(&mut batch, &conv_key(conv.id), &conv)?;
+    }
+    stage_index_conversation(engine, &mut batch, &conv, None)?;
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn add_conversation_member(
+    engine: &Engine,
+    mut conv: Conversation,
+    added_user_id: Uuid,
+    visible_from_seq: i64,
+) -> StorageResult<()> {
+    conv.members.sort();
+    conv.members.dedup();
+    if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
+        conv.last_seq = existing.last_seq.max(conv.last_seq);
+    }
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &conv_key(conv.id), &conv)?;
+    batch_put_json(
+        &mut batch,
+        &conv_member_visible_from_key(conv.id, added_user_id),
+        &visible_from_seq,
+    )?;
+    batch_put_json(
+        &mut batch,
+        &read_cursor_key(conv.id, added_user_id),
+        &ReadCursor {
+            conversation_id: conv.id,
+            user_id: added_user_id,
+            last_read_seq: visible_from_seq,
+        },
+    )?;
+    let mut unread_seqs = Vec::new();
+    let start_seq = visible_from_seq.max(0).saturating_add(1);
+    for seq in start_seq..=conv.last_seq {
+        if let Some(msg) = message_at_seq(engine, conv.id, seq)?
+            && msg.sender_id != added_user_id
+        {
+            unread_seqs.push(seq);
+        }
+    }
+    batch_put_json(
+        &mut batch,
+        &conv_unread_seqs_key(conv.id, added_user_id),
+        &unread_seqs,
+    )?;
+    stage_index_conversation(engine, &mut batch, &conv, Some(added_user_id))?;
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn put_member_visibility(
+    engine: &Engine,
+    vis: MemberVisibility,
+) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    batch_put_json(
+        &mut batch,
+        &conv_member_visible_from_key(vis.conversation_id, vis.user_id),
+        &vis.visible_from_seq,
+    )?;
+    let unread_key = conv_unread_seqs_key(vis.conversation_id, vis.user_id);
+    if let Some(mut seqs) = get_json::<Vec<i64>>(engine, &unread_key)? {
+        let before = seqs.len();
+        seqs.retain(|&s| s > vis.visible_from_seq);
+        if seqs.len() != before {
+            batch_put_json(&mut batch, &unread_key, &seqs)?;
+        }
+    }
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn remove_conversation_member(
+    engine: &Engine,
+    mut conv: Conversation,
+    removed_user_id: Uuid,
+) -> StorageResult<()> {
+    conv.members.sort();
+    conv.members.dedup();
+    if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
+        conv.last_seq = existing.last_seq.max(conv.last_seq);
+    }
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &conv_key(conv.id), &conv)?;
+    stage_index_conversation(engine, &mut batch, &conv, None)?;
+    batch_remove_item(engine, &mut batch, &user_convs_key(removed_user_id), &conv.id)?;
+    let rc_key = read_cursor_key(conv.id, removed_user_id);
+    if engine.contains_key(rc_key.as_bytes()) {
+        batch.delete(rc_key.into_bytes());
+    }
+    let vis_key = conv_member_visible_from_key(conv.id, removed_user_id);
+    if engine.contains_key(vis_key.as_bytes()) {
+        batch.delete(vis_key.into_bytes());
+    }
+    let unread_key = conv_unread_seqs_key(conv.id, removed_user_id);
+    if engine.contains_key(unread_key.as_bytes()) {
+        batch.delete(unread_key.into_bytes());
+    }
+    commit_batch(engine, &batch)
+}
+
+fn stage_index_conversation(
+    engine: &Engine,
+    batch: &mut WriteBatch,
+    conv: &Conversation,
+    skip_unread_for_member: Option<Uuid>,
+) -> StorageResult<()> {
+    if let Some(ref direct_key) = conv.direct_key {
+        let key = conv_direct_key(direct_key);
+        if get_uuid(engine, &key)? != Some(conv.id) {
+            batch.set(key.into_bytes(), conv.id.to_string().into_bytes());
+        }
+    }
+    for &member_id in &conv.members {
+        batch_append_unique(engine, batch, &user_convs_key(member_id), conv.id)?;
+        if skip_unread_for_member == Some(member_id) {
+            continue;
+        }
+        let unread_key = conv_unread_seqs_key(conv.id, member_id);
+        if !engine.contains_key(unread_key.as_bytes()) {
+            let last_read_seq =
+                get_json::<ReadCursor>(engine, &read_cursor_key(conv.id, member_id))?
+                    .map(|c| c.last_read_seq)
+                    .unwrap_or(0);
+            let visible_from_seq =
+                get_json::<i64>(engine, &conv_member_visible_from_key(conv.id, member_id))?
+                    .unwrap_or(0);
+            let mut unread_seqs = Vec::new();
+            let start_seq = last_read_seq.max(visible_from_seq).max(0).saturating_add(1);
+            for seq in start_seq..=conv.last_seq {
+                if let Some(msg) = message_at_seq(engine, conv.id, seq)?
+                    && msg.sender_id != member_id
+                {
+                    unread_seqs.push(seq);
+                }
+            }
+            batch_put_json(batch, &unread_key, &unread_seqs)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn get_conversation(
+    engine: &Engine,
+    id: Uuid,
+) -> StorageResult<Option<Conversation>> {
+    get_json(engine, &conv_key(id))
+}
+
+pub(crate) fn list_user_conversations(
+    engine: &Engine,
+    user_id: Uuid,
+) -> StorageResult<Vec<Conversation>> {
+    let conv_ids: Vec<Uuid> = get_json(engine, &user_convs_key(user_id))?.unwrap_or_default();
+    let mut convs = Vec::with_capacity(conv_ids.len());
+    for conv_id in conv_ids {
+        if let Some(conv) = get_json::<Conversation>(engine, &conv_key(conv_id))? {
+            convs.push(conv);
+        }
+    }
+    convs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    Ok(convs)
+}
+
+pub(crate) fn list_all_conversations(engine: &Engine) -> StorageResult<Vec<Conversation>> {
+    let entries = scan_prefix(engine, b"conv:")?;
+    let mut convs = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        convs.push(serde_json::from_slice::<Conversation>(&bytes)?);
+    }
+    convs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    Ok(convs)
+}
+
+pub(crate) fn put_message(engine: &Engine, mut msg: Message) -> StorageResult<()> {
+    // Preserve an already-recorded delivery: a late/retried put of the original
+    // (undelivered) message must not resurrect it in the undelivered queue.
+    if let Some(existing) = get_json::<Message>(engine, &msg_key(msg.id))?
+        && existing.delivered_at.is_some()
+    {
+        msg.delivered_at = existing.delivered_at;
+    }
+
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &msg_key(msg.id), &msg)?;
+    batch.set(
+        conv_msg_key(msg.conversation_id, msg.seq).into_bytes(),
+        msg.id.to_string().into_bytes(),
+    );
+
+    if let Some(ref att) = msg.attachment {
+        let max_seq_key = att_msg_max_seq_key(msg.conversation_id, att.id);
+        let cur_max = get_json::<i64>(engine, &max_seq_key)?;
+        if cur_max.is_none_or(|cur| msg.seq > cur) {
+            batch_put_json(&mut batch, &max_seq_key, &msg.seq)?;
+        }
+    }
+
+    let conv = get_json::<Conversation>(engine, &conv_key(msg.conversation_id))?;
+    if let Some(mut conv_val) = conv.clone()
+        && msg.seq > conv_val.last_seq
+    {
+        conv_val.last_seq = msg.seq;
+        batch_put_json(&mut batch, &conv_key(conv_val.id), &conv_val)?;
+    }
+
+    // Maintain O(1) pointer-based latest-message index (36-byte UUID string -> `msg:{id}`).
+    let latest_key = conv_latest_msg_key(msg.conversation_id);
+    let should_update_latest = match get_uuid(engine, &latest_key)? {
+        Some(cur_id) if cur_id == msg.id => false,
+        Some(cur_id) => match get_json::<Message>(engine, &msg_key(cur_id))? {
+            Some(cur_msg) => msg.seq >= cur_msg.seq,
+            None => true,
+        },
+        None => true,
+    };
+    if should_update_latest {
+        batch.set(latest_key.into_bytes(), msg.id.to_string().into_bytes());
+    }
+
+    // Maintain O(1) per-member unread sequence list for non-sender members.
+    let recipients: Vec<Uuid> = match conv {
+        Some(c) => c
+            .members
+            .into_iter()
+            .filter(|&member_id| member_id != msg.sender_id)
+            .collect(),
+        None => msg
+            .recipient_id
+            .into_iter()
+            .filter(|&r| r != msg.sender_id)
+            .collect(),
+    };
+    for member_id in recipients {
+        let last_read_seq =
+            get_json::<ReadCursor>(engine, &read_cursor_key(msg.conversation_id, member_id))?
+                .map(|c| c.last_read_seq)
+                .unwrap_or(0);
+        let visible_from_seq = get_json::<i64>(
+            engine,
+            &conv_member_visible_from_key(msg.conversation_id, member_id),
+        )?
+        .unwrap_or(0);
+        if msg.seq > last_read_seq.max(visible_from_seq) {
+            let unread_key = conv_unread_seqs_key(msg.conversation_id, member_id);
+            let mut seqs: Vec<i64> = get_json(engine, &unread_key)?.unwrap_or_default();
+            if let Err(pos) = seqs.binary_search(&msg.seq) {
+                seqs.insert(pos, msg.seq);
+                batch_put_json(&mut batch, &unread_key, &seqs)?;
+            }
+        }
+    }
+
+    if let Some(recipient_id) = msg.recipient_id
+        && msg.delivered_at.is_none()
+    {
+        batch_append_unique(engine, &mut batch, &user_undelivered_key(recipient_id), msg.id)?;
+    }
+
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn get_message(engine: &Engine, id: Uuid) -> StorageResult<Option<Message>> {
+    get_json(engine, &msg_key(id))
+}
+
+fn message_at_seq(
+    engine: &Engine,
+    conversation_id: Uuid,
+    seq: i64,
+) -> StorageResult<Option<Message>> {
+    let Some(msg_id) = get_uuid(engine, &conv_msg_key(conversation_id, seq))? else {
+        return Ok(None);
+    };
+    get_json::<Message>(engine, &msg_key(msg_id))
+}
+
+fn list_messages_in_range(
+    engine: &Engine,
+    conversation_id: Uuid,
+    min_exclusive_seq: i64,
+    max_inclusive_seq: i64,
+    limit: usize,
+    reverse: bool,
+) -> StorageResult<Vec<Message>> {
+    let mut messages = Vec::new();
+    if reverse {
+        let mut seq = max_inclusive_seq;
+        while seq > min_exclusive_seq && messages.len() < limit {
+            if let Some(msg) = message_at_seq(engine, conversation_id, seq)? {
+                messages.push(msg);
+            }
+            seq -= 1;
+        }
+        messages.reverse();
+    } else {
+        let start_seq = min_exclusive_seq.saturating_add(1);
+        for seq in start_seq..=max_inclusive_seq {
+            if messages.len() >= limit {
+                break;
+            }
+            if let Some(msg) = message_at_seq(engine, conversation_id, seq)? {
+                messages.push(msg);
+            }
+        }
+    }
+    Ok(messages)
+}
+
+pub(crate) fn list_messages(
+    engine: &Engine,
+    conversation_id: Uuid,
+    after_seq: i64,
+    limit: usize,
+) -> StorageResult<Vec<Message>> {
+    let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+        return Ok(Vec::new());
+    };
+    list_messages_in_range(engine, conversation_id, after_seq.max(0), conv.last_seq, limit, false)
+}
+
+pub(crate) fn list_messages_before(
+    engine: &Engine,
+    conversation_id: Uuid,
+    before_seq: i64,
+    limit: usize,
+) -> StorageResult<Vec<Message>> {
+    let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+        return Ok(Vec::new());
+    };
+    let end_seq = before_seq.saturating_sub(1).min(conv.last_seq);
+    list_messages_in_range(engine, conversation_id, 0, end_seq, limit, true)
+}
+
+pub(crate) fn list_messages_for_user(
+    engine: &Engine,
+    conversation_id: Uuid,
+    viewer_id: Uuid,
+    after_seq: i64,
+    limit: usize,
+) -> StorageResult<Vec<Message>> {
+    let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+        return Ok(Vec::new());
+    };
+    if !conv.has_member(viewer_id) {
+        return Ok(Vec::new());
+    }
+    let visible_from_seq =
+        get_json::<i64>(engine, &conv_member_visible_from_key(conversation_id, viewer_id))?
+            .unwrap_or(0);
+    let min_exclusive = after_seq.max(visible_from_seq).max(0);
+    list_messages_in_range(engine, conversation_id, min_exclusive, conv.last_seq, limit, false)
+}
+
+pub(crate) fn list_messages_before_for_user(
+    engine: &Engine,
+    conversation_id: Uuid,
+    viewer_id: Uuid,
+    before_seq: i64,
+    limit: usize,
+) -> StorageResult<Vec<Message>> {
+    let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+        return Ok(Vec::new());
+    };
+    if !conv.has_member(viewer_id) {
+        return Ok(Vec::new());
+    }
+    let min_visible =
+        get_json::<i64>(engine, &conv_member_visible_from_key(conversation_id, viewer_id))?
+            .unwrap_or(0)
+            .max(0);
+    let end_seq = before_seq.saturating_sub(1).min(conv.last_seq);
+    list_messages_in_range(engine, conversation_id, min_visible, end_seq, limit, true)
+}
+
+pub(crate) fn list_all_messages(engine: &Engine) -> StorageResult<Vec<Message>> {
+    let entries = scan_prefix(engine, b"msg:")?;
+    let mut messages = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        messages.push(serde_json::from_slice::<Message>(&bytes)?);
+    }
+    messages.sort_by(|a, b| {
+        a.conversation_id
+            .cmp(&b.conversation_id)
+            .then(a.seq.cmp(&b.seq))
+    });
+    Ok(messages)
+}
+
+pub(crate) fn list_undelivered_messages(
+    engine: &Engine,
+    recipient_id: Uuid,
+) -> StorageResult<Vec<Message>> {
+    let msg_ids: Vec<Uuid> =
+        get_json(engine, &user_undelivered_key(recipient_id))?.unwrap_or_default();
+    let mut messages = Vec::with_capacity(msg_ids.len());
+    for msg_id in msg_ids {
+        if let Some(msg) = get_json::<Message>(engine, &msg_key(msg_id))?
+            && msg.delivered_at.is_none()
+        {
+            messages.push(msg);
+        }
+    }
+    messages.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then(a.seq.cmp(&b.seq))
+            .then(a.id.cmp(&b.id))
+    });
+    Ok(messages)
+}
+
+pub(crate) fn mark_message_delivered(
+    engine: &Engine,
+    message_id: Uuid,
+    delivered_at: OffsetDateTime,
+) -> StorageResult<Message> {
+    let Some(mut msg) = get_json::<Message>(engine, &msg_key(message_id))? else {
+        return Err(StorageError::NotFound(format!(
+            "message '{message_id}' not found in custom db"
+        )));
+    };
+    let mut batch = WriteBatch::new();
+    if msg.delivered_at.is_none() {
+        msg.delivered_at = Some(delivered_at);
+        batch_put_json(&mut batch, &msg_key(msg.id), &msg)?;
+    }
+    if let Some(recipient_id) = msg.recipient_id {
+        batch_remove_item(engine, &mut batch, &user_undelivered_key(recipient_id), &msg.id)?;
+    }
+    commit_batch(engine, &batch)?;
+    Ok(msg)
+}
+
+pub(crate) fn put_read_cursor(engine: &Engine, mut cursor: ReadCursor) -> StorageResult<()> {
+    let Some(conv) = get_json::<Conversation>(engine, &conv_key(cursor.conversation_id))?
+    else {
+        return Ok(());
+    };
+    if !conv.has_member(cursor.user_id) {
+        return Ok(());
+    }
+    let mut batch = WriteBatch::new();
+    let key = read_cursor_key(cursor.conversation_id, cursor.user_id);
+    let unchanged = if let Some(existing) = get_json::<ReadCursor>(engine, &key)? {
+        cursor.last_read_seq = existing.last_read_seq.max(cursor.last_read_seq);
+        existing == cursor
+    } else {
+        false
+    };
+    if !unchanged {
+        batch_put_json(&mut batch, &key, &cursor)?;
+    }
+
+    // Prune newly read sequence numbers from the per-member unread index.
+    let visible_from_seq = get_json::<i64>(
+        engine,
+        &conv_member_visible_from_key(cursor.conversation_id, cursor.user_id),
+    )?
+    .unwrap_or(0);
+    let effective_seq = cursor.last_read_seq.max(visible_from_seq);
+    let unread_key = conv_unread_seqs_key(cursor.conversation_id, cursor.user_id);
+    if let Some(mut seqs) = get_json::<Vec<i64>>(engine, &unread_key)? {
+        let before = seqs.len();
+        seqs.retain(|&s| s > effective_seq);
+        if seqs.len() != before {
+            batch_put_json(&mut batch, &unread_key, &seqs)?;
+        }
+    }
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn get_read_cursor(
+    engine: &Engine,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> StorageResult<Option<ReadCursor>> {
+    let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+        return Ok(None);
+    };
+    if !conv.has_member(user_id) {
+        return Ok(None);
+    }
+    let last_read_seq =
+        get_json::<ReadCursor>(engine, &read_cursor_key(conversation_id, user_id))?
+            .map(|c| c.last_read_seq)
+            .unwrap_or(0);
+    Ok(Some(ReadCursor {
+        conversation_id,
+        user_id,
+        last_read_seq,
+    }))
+}
+
+pub(crate) fn list_all_read_cursors(engine: &Engine) -> StorageResult<Vec<ReadCursor>> {
+    let convs = list_all_conversations(engine)?;
+    let mut cursors = Vec::new();
+    for conv in convs {
+        for member_id in conv.members {
+            let last_read_seq =
+                get_json::<ReadCursor>(engine, &read_cursor_key(conv.id, member_id))?
+                    .map(|c| c.last_read_seq)
+                    .unwrap_or(0);
+            cursors.push(ReadCursor {
+                conversation_id: conv.id,
+                user_id: member_id,
+                last_read_seq,
+            });
+        }
+    }
+    cursors.sort_by(|a, b| {
+        a.conversation_id
+            .cmp(&b.conversation_id)
+            .then(a.user_id.cmp(&b.user_id))
+    });
+    Ok(cursors)
+}
+
+pub(crate) fn get_member_visible_from_seq(
+    engine: &Engine,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> StorageResult<Option<i64>> {
+    let Some(conv) = get_json::<Conversation>(engine, &conv_key(conversation_id))? else {
+        return Ok(None);
+    };
+    if !conv.has_member(user_id) {
+        return Ok(None);
+    }
+    let visible_from_seq =
+        get_json::<i64>(engine, &conv_member_visible_from_key(conversation_id, user_id))?
+            .unwrap_or(0);
+    Ok(Some(visible_from_seq))
+}
+
+pub(crate) fn list_all_member_visibilities(
+    engine: &Engine,
+) -> StorageResult<Vec<MemberVisibility>> {
+    let convs = list_all_conversations(engine)?;
+    let mut visibilities = Vec::new();
+    for conv in convs {
+        for member_id in conv.members {
+            let visible_from_seq =
+                get_json::<i64>(engine, &conv_member_visible_from_key(conv.id, member_id))?
+                    .unwrap_or(0);
+            visibilities.push(MemberVisibility {
+                conversation_id: conv.id,
+                user_id: member_id,
+                visible_from_seq,
+            });
+        }
+    }
+    visibilities.sort_by(|a, b| {
+        a.conversation_id
+            .cmp(&b.conversation_id)
+            .then(a.user_id.cmp(&b.user_id))
+    });
+    Ok(visibilities)
+}
+
+pub(crate) fn get_attachment_max_message_seq(
+    engine: &Engine,
+    conversation_id: Uuid,
+    attachment_id: Uuid,
+) -> StorageResult<Option<i64>> {
+    let seq = get_json::<i64>(
+        engine,
+        &att_msg_max_seq_key(conversation_id, attachment_id),
+    )?;
+    // Sentinel `0` indicates an uploaded attachment not yet linked to any message.
+    Ok(seq.filter(|&s| s > 0))
+}
+
+pub(crate) fn list_user_conversation_summaries(
+    engine: &Engine,
+    user_id: Uuid,
+) -> StorageResult<Vec<ConversationSummary>> {
+    let convs = list_user_conversations(engine, user_id)?;
+    let mut summaries = Vec::with_capacity(convs.len());
+    for conv in convs {
+        let last_read_seq =
+            get_json::<ReadCursor>(engine, &read_cursor_key(conv.id, user_id))?
+                .map(|c| c.last_read_seq)
+                .unwrap_or(0);
+        let visible_from_seq =
+            get_json::<i64>(engine, &conv_member_visible_from_key(conv.id, user_id))?
+                .unwrap_or(0);
+
+        let last_message = match get_uuid(engine, &conv_latest_msg_key(conv.id))? {
+            Some(msg_id) => get_json::<Message>(engine, &msg_key(msg_id))?,
+            None if conv.last_seq > 0 => message_at_seq(engine, conv.id, conv.last_seq)?,
+            None => None,
+        }
+        .filter(|m| m.seq > visible_from_seq);
+
+        let effective_read_seq = last_read_seq.max(visible_from_seq);
+        let unread_count = get_json::<Vec<i64>>(engine, &conv_unread_seqs_key(conv.id, user_id))?
+            .map(|seqs| seqs.iter().filter(|&&s| s > effective_read_seq).count() as i64)
+            .unwrap_or(0);
+
+        summaries.push(ConversationSummary {
+            conversation: conv,
+            last_read_seq,
+            unread_count,
+            last_message,
+        });
+    }
+    summaries.sort_by(|a, b| {
+        let a_ts = a
+            .last_message
+            .as_ref()
+            .map(|m| m.created_at)
+            .unwrap_or(a.conversation.created_at);
+        let b_ts = b
+            .last_message
+            .as_ref()
+            .map(|m| m.created_at)
+            .unwrap_or(b.conversation.created_at);
+        b_ts.cmp(&a_ts).then(a.conversation.id.cmp(&b.conversation.id))
+    });
+    Ok(summaries)
+}
+
+pub(crate) fn put_attachment(engine: &Engine, att: &Attachment) -> StorageResult<()> {
+    // Store raw binary image bytes losslessly without JSON/base64 overhead,
+    // paired with JSON metadata and an O(1) `att_msg_max_seq` sentinel in one batch.
+    let mut batch = WriteBatch::new();
+    batch.set(att_data_key(att.meta.id).into_bytes(), att.data.clone());
+    batch_put_json(&mut batch, &att_meta_key(att.meta.id), &att.meta)?;
+    // Seed sentinel `0` ("uploaded, not yet linked to any message") if absent so
+    // `get_attachment_max_message_seq` resolves unattached uploads in O(1).
+    // `ops::put_message` overwrites `0` with the positive `msg.seq` once linked.
+    let max_seq_key = att_msg_max_seq_key(att.meta.conversation_id, att.meta.id);
+    if !engine.contains_key(max_seq_key.as_bytes()) {
+        batch_put_json(&mut batch, &max_seq_key, &0i64)?;
+    }
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn get_attachment_meta(
+    engine: &Engine,
+    id: Uuid,
+) -> StorageResult<Option<AttachmentMeta>> {
+    get_json(engine, &att_meta_key(id))
+}
+
+pub(crate) fn get_attachment(
+    engine: &Engine,
+    id: Uuid,
+) -> StorageResult<Option<Attachment>> {
+    let Some(meta) = get_json::<AttachmentMeta>(engine, &att_meta_key(id))? else {
+        return Ok(None);
+    };
+    let Some(data) = get_bytes(engine, &att_data_key(id))? else {
+        return Err(StorageError::CustomDb(format!(
+            "attachment '{id}' metadata exists but raw bytes are missing"
+        )));
+    };
+    Ok(Some(Attachment { meta, data }))
+}
+
+pub(crate) fn list_all_attachment_metas(
+    engine: &Engine,
+) -> StorageResult<Vec<AttachmentMeta>> {
+    let entries = scan_prefix(engine, b"att_meta:")?;
+    let mut metas = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        metas.push(serde_json::from_slice::<AttachmentMeta>(&bytes)?);
+    }
+    metas.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    Ok(metas)
+}

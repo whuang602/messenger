@@ -224,3 +224,14 @@ pub struct NewMessage {
     pub attachment_id: Option<Uuid>,
     pub created_at: OffsetDateTime,
 }
+
+/// Parameters for atomically updating a user's password hash and rotating or revoking sessions.
+pub struct PasswordRotation<'a> {
+    pub user_id: Uuid,
+    pub current_token_hash: &'a str,
+    pub expected_password_hash: &'a str,
+    pub new_password_hash: String,
+    pub new_session: Option<&'a crate::models::Session>,
+    pub now: OffsetDateTime,
+    pub idle_cutoff: Option<OffsetDateTime>,
+}

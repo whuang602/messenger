@@ -155,7 +155,8 @@ where
     Ok(())
 }
 
-async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+/// Resolves once the watch channel reports `true` (or its sender closes).
+pub async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }

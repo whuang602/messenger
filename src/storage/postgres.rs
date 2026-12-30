@@ -10,7 +10,7 @@ use crate::models::{
     utc_now_micros,
 };
 use crate::storage::{
-    DeliveryUpdate, NewMessage, ReadCursorUpdate, StorageError, StorageResult,
+    DeliveryUpdate, NewMessage, PasswordRotation, ReadCursorUpdate, StorageError, StorageResult,
 };
 
 /// Name of the UNIQUE constraint PostgreSQL generates for `users.username`.
@@ -89,11 +89,7 @@ impl PostgresStore {
             .fetch_optional(&self.pool)
             .await?;
 
-        Ok(row.map(|r| User {
-            id: r.get("id"),
-            username: r.get("username"),
-            created_at: r.get("created_at"),
-        }))
+        Ok(row.map(row_to_user))
     }
 
     pub async fn get_user_by_username(&self, username: &str) -> StorageResult<Option<User>> {
@@ -102,11 +98,7 @@ impl PostgresStore {
             .fetch_optional(&self.pool)
             .await?;
 
-        Ok(row.map(|r| User {
-            id: r.get("id"),
-            username: r.get("username"),
-            created_at: r.get("created_at"),
-        }))
+        Ok(row.map(row_to_user))
     }
 
     pub async fn get_user_credentials_by_username(
@@ -120,14 +112,7 @@ impl PostgresStore {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|r| UserCredentials {
-            user: User {
-                id: r.get("id"),
-                username: r.get("username"),
-                created_at: r.get("created_at"),
-            },
-            password_hash: r.get("password_hash"),
-        }))
+        Ok(row.map(row_to_user_credentials))
     }
 
     pub async fn list_users(&self) -> StorageResult<Vec<User>> {
@@ -137,14 +122,7 @@ impl PostgresStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| User {
-                id: r.get("id"),
-                username: r.get("username"),
-                created_at: r.get("created_at"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(row_to_user).collect())
     }
 
     pub async fn list_user_credentials(&self) -> StorageResult<Vec<UserCredentials>> {
@@ -154,17 +132,7 @@ impl PostgresStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| UserCredentials {
-                user: User {
-                    id: r.get("id"),
-                    username: r.get("username"),
-                    created_at: r.get("created_at"),
-                },
-                password_hash: r.get("password_hash"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(row_to_user_credentials).collect())
     }
 
     pub async fn update_user_password(
@@ -183,14 +151,7 @@ impl PostgresStore {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|r| UserCredentials {
-            user: User {
-                id: r.get("id"),
-                username: r.get("username"),
-                created_at: r.get("created_at"),
-            },
-            password_hash: r.get("password_hash"),
-        }))
+        Ok(row.map(row_to_user_credentials))
     }
 
     /// Atomically verifies that `caller_token_hash` is still an active, unexpired session
@@ -201,17 +162,19 @@ impl PostgresStore {
     /// Returns `Ok(None)` (rolling back the transaction) if the caller's session was revoked
     /// or expired, or if `users.password_hash` no longer matches `expected_password_hash`.
     /// Otherwise returns `Ok(Some(deleted_tokens))`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn change_password_and_rotate_sessions(
         &self,
-        user_id: Uuid,
-        caller_token_hash: &str,
-        expected_password_hash: &str,
-        new_password_hash: &str,
-        new_session: Option<&Session>,
-        now: OffsetDateTime,
-        idle_cutoff: Option<OffsetDateTime>,
+        params: PasswordRotation<'_>,
     ) -> StorageResult<Option<Vec<String>>> {
+        let PasswordRotation {
+            user_id,
+            current_token_hash: caller_token_hash,
+            expected_password_hash,
+            new_password_hash,
+            new_session,
+            now,
+            idle_cutoff,
+        } = params;
         if let Some(session) = new_session
             && session.user_id != user_id
         {
@@ -228,7 +191,7 @@ impl PostgresStore {
              WHERE id = $1 AND password_hash = $3",
         )
         .bind(user_id)
-        .bind(new_password_hash)
+        .bind(&new_password_hash)
         .bind(expected_password_hash)
         .execute(&mut *tx)
         .await?;
@@ -354,15 +317,7 @@ impl PostgresStore {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|r| Session {
-            id: r.get("id"),
-            token: r.get("token"),
-            user_id: r.get("user_id"),
-            user_agent: r.get("user_agent"),
-            created_at: r.get("created_at"),
-            last_seen_at: r.get("last_seen_at"),
-            expires_at: r.get("expires_at"),
-        }))
+        Ok(row.map(row_to_session))
     }
 
     pub async fn delete_session(&self, token: &str) -> StorageResult<()> {
@@ -458,18 +413,7 @@ impl PostgresStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| Session {
-                id: r.get("id"),
-                token: r.get("token"),
-                user_id: r.get("user_id"),
-                user_agent: r.get("user_agent"),
-                created_at: r.get("created_at"),
-                last_seen_at: r.get("last_seen_at"),
-                expires_at: r.get("expires_at"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(row_to_session).collect())
     }
 
     /// Deletes all sessions whose `expires_at` is at or before `now` (or whose
@@ -517,18 +461,7 @@ impl PostgresStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| Session {
-                id: r.get("id"),
-                token: r.get("token"),
-                user_id: r.get("user_id"),
-                user_agent: r.get("user_agent"),
-                created_at: r.get("created_at"),
-                last_seen_at: r.get("last_seen_at"),
-                expires_at: r.get("expires_at"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(row_to_session).collect())
     }
 
     /// Idempotently creates or retrieves a 1-1 direct conversation.
@@ -693,21 +626,9 @@ impl PostgresStore {
     }
 
     /// Adds a user to a group conversation under a row lock, verifying that `actor_id`
-    /// is currently a member and the group owner, and enforcing `MAX_GROUP_MEMBERS`.
-    pub async fn add_conversation_member(
-        &self,
-        conversation_id: Uuid,
-        actor_id: Uuid,
-        target_user_id: Uuid,
-    ) -> StorageResult<Option<Conversation>> {
-        Ok(self
-            .add_conversation_member_with_visibility(conversation_id, actor_id, target_user_id)
-            .await?
-            .map(|(conv, _)| conv))
-    }
-
-    /// Same as [`Self::add_conversation_member`], also returning `Some(visible_from_seq)`
-    /// when `target_user_id` was newly inserted (or `None` if already a member).
+    /// is currently a member and the group owner, and enforcing `MAX_GROUP_MEMBERS`,
+    /// also returning `Some(visible_from_seq)` when `target_user_id` was newly inserted
+    /// (or `None` if already a member).
     pub async fn add_conversation_member_with_visibility(
         &self,
         conversation_id: Uuid,
@@ -1060,18 +981,6 @@ impl PostgresStore {
         }))
     }
 
-    /// Renames a group conversation under a row lock, verifying that `actor_id` is
-    /// currently a member and the group owner.
-    pub async fn rename_conversation(
-        &self,
-        conversation_id: Uuid,
-        actor_id: Uuid,
-        new_name: &str,
-    ) -> StorageResult<Option<Conversation>> {
-        self.update_conversation(conversation_id, actor_id, Some(new_name), None)
-            .await
-    }
-
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
         let row = sqlx::query(
             "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
@@ -1102,21 +1011,6 @@ impl PostgresStore {
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
         }))
-    }
-
-    pub async fn list_user_conversations(&self, user_id: Uuid) -> StorageResult<Vec<Conversation>> {
-        let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id, c.share_history_with_new_members, c.last_seq, c.created_at
-             FROM conversations c
-             INNER JOIN conversation_members cm ON cm.conversation_id = c.id
-             WHERE cm.user_id = $1
-             ORDER BY c.created_at ASC, c.id ASC",
-        )
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        self.rows_to_conversations(rows).await
     }
 
     pub async fn list_all_conversations(&self) -> StorageResult<Vec<Conversation>> {
@@ -1256,68 +1150,6 @@ impl PostgresStore {
         .await?;
 
         Ok(row.map(row_to_message))
-    }
-
-    pub async fn list_messages(
-        &self,
-        conversation_id: Uuid,
-        after_seq: i64,
-        limit: usize,
-    ) -> StorageResult<Vec<Message>> {
-        let rows = sqlx::query(
-            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
-                    m.content_type, m.body, m.created_at, m.delivered_at,
-                    a.id AS att_id, a.conversation_id AS att_conversation_id,
-                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
-                    a.filename AS att_filename, a.byte_size AS att_byte_size,
-                    a.sha256 AS att_sha256, a.created_at AS att_created_at
-             FROM messages m
-             LEFT JOIN attachments a ON a.id = m.attachment_id
-             WHERE m.conversation_id = $1 AND m.seq > $2
-             ORDER BY m.seq ASC
-             LIMIT $3",
-        )
-        .bind(conversation_id)
-        .bind(after_seq)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows.into_iter().map(row_to_message).collect())
-    }
-
-    /// Returns up to `limit` of the newest messages with `seq < before_seq`, ordered
-    /// by `seq ASC` (oldest first), for "load older history on scroll" pagination.
-    pub async fn list_messages_before(
-        &self,
-        conversation_id: Uuid,
-        before_seq: i64,
-        limit: usize,
-    ) -> StorageResult<Vec<Message>> {
-        let rows = sqlx::query(
-            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
-                    m.content_type, m.body, m.created_at, m.delivered_at,
-                    a.id AS att_id, a.conversation_id AS att_conversation_id,
-                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
-                    a.filename AS att_filename, a.byte_size AS att_byte_size,
-                    a.sha256 AS att_sha256, a.created_at AS att_created_at
-             FROM (
-                SELECT id, conversation_id, seq, sender_id, recipient_id, content_type, body, attachment_id, created_at, delivered_at
-                FROM messages
-                WHERE conversation_id = $1 AND seq < $2
-                ORDER BY seq DESC
-                LIMIT $3
-             ) m
-             LEFT JOIN attachments a ON a.id = m.attachment_id
-             ORDER BY m.seq ASC",
-        )
-        .bind(conversation_id)
-        .bind(before_seq)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows.into_iter().map(row_to_message).collect())
     }
 
     /// Lists messages in `conversation_id` with `seq > MAX(after_seq, member.visible_from_seq)`
@@ -1708,28 +1540,6 @@ impl PostgresStore {
         }))
     }
 
-    pub async fn get_read_cursor(
-        &self,
-        conversation_id: Uuid,
-        user_id: Uuid,
-    ) -> StorageResult<Option<ReadCursor>> {
-        let row = sqlx::query(
-            "SELECT last_read_seq
-             FROM conversation_members
-             WHERE conversation_id = $1 AND user_id = $2",
-        )
-        .bind(conversation_id)
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(row.map(|r| ReadCursor {
-            conversation_id,
-            user_id,
-            last_read_seq: r.get("last_read_seq"),
-        }))
-    }
-
     pub async fn list_all_read_cursors(&self) -> StorageResult<Vec<ReadCursor>> {
         let rows = sqlx::query(
             "SELECT conversation_id, user_id, last_read_seq
@@ -1739,14 +1549,7 @@ impl PostgresStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| ReadCursor {
-                conversation_id: r.get("conversation_id"),
-                user_id: r.get("user_id"),
-                last_read_seq: r.get("last_read_seq"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(row_to_read_cursor).collect())
     }
 
     pub async fn list_all_read_cursors_in_tx(
@@ -1761,14 +1564,7 @@ impl PostgresStore {
         .fetch_all(&mut **tx)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| ReadCursor {
-                conversation_id: r.get("conversation_id"),
-                user_id: r.get("user_id"),
-                last_read_seq: r.get("last_read_seq"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(row_to_read_cursor).collect())
     }
 
     pub async fn get_member_visible_from_seq(
@@ -1798,14 +1594,7 @@ impl PostgresStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| MemberVisibility {
-                conversation_id: r.get("conversation_id"),
-                user_id: r.get("user_id"),
-                visible_from_seq: r.get("visible_from_seq"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(row_to_member_visibility).collect())
     }
 
     pub async fn list_all_member_visibilities_in_tx(
@@ -1820,14 +1609,7 @@ impl PostgresStore {
         .fetch_all(&mut **tx)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| MemberVisibility {
-                conversation_id: r.get("conversation_id"),
-                user_id: r.get("user_id"),
-                visible_from_seq: r.get("visible_from_seq"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(row_to_member_visibility).collect())
     }
 
     /// Returns the highest message sequence number in `conversation_id` that references
@@ -1856,6 +1638,16 @@ impl PostgresStore {
         &self,
         rows: Vec<sqlx::postgres::PgRow>,
     ) -> StorageResult<Vec<Conversation>> {
+        Self::rows_to_conversations_with_exec(&self.pool, rows).await
+    }
+
+    async fn rows_to_conversations_with_exec<'e, E>(
+        exec: E,
+        rows: Vec<sqlx::postgres::PgRow>,
+    ) -> StorageResult<Vec<Conversation>>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -1867,7 +1659,7 @@ impl PostgresStore {
              ORDER BY conversation_id ASC, user_id ASC",
         )
         .bind(&ids)
-        .fetch_all(&self.pool)
+        .fetch_all(exec)
         .await?;
 
         let mut members_by_conv: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(ids.len());
@@ -1913,25 +1705,6 @@ impl PostgresStore {
         Ok(tx)
     }
 
-    pub async fn list_users_in_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    ) -> StorageResult<Vec<User>> {
-        let rows = sqlx::query(
-            "SELECT id, username, created_at FROM users ORDER BY created_at ASC, id ASC",
-        )
-        .fetch_all(&mut **tx)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| User {
-                id: r.get("id"),
-                username: r.get("username"),
-                created_at: r.get("created_at"),
-            })
-            .collect())
-    }
-
     pub async fn list_user_credentials_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> StorageResult<Vec<UserCredentials>> {
@@ -1941,17 +1714,7 @@ impl PostgresStore {
         .fetch_all(&mut **tx)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| UserCredentials {
-                user: User {
-                    id: r.get("id"),
-                    username: r.get("username"),
-                    created_at: r.get("created_at"),
-                },
-                password_hash: r.get("password_hash"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(row_to_user_credentials).collect())
     }
 
     pub async fn list_sessions_in_tx(
@@ -1965,18 +1728,7 @@ impl PostgresStore {
         .fetch_all(&mut **tx)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| Session {
-                id: r.get("id"),
-                token: r.get("token"),
-                user_id: r.get("user_id"),
-                user_agent: r.get("user_agent"),
-                created_at: r.get("created_at"),
-                last_seen_at: r.get("last_seen_at"),
-                expires_at: r.get("expires_at"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(row_to_session).collect())
     }
 
     pub async fn list_all_conversations_in_tx(
@@ -1990,53 +1742,7 @@ impl PostgresStore {
         .fetch_all(&mut **tx)
         .await?;
 
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let ids: Vec<Uuid> = rows.iter().map(|r| r.get("id")).collect();
-        let member_rows = sqlx::query(
-            "SELECT conversation_id, user_id FROM conversation_members
-             WHERE conversation_id = ANY($1)
-             ORDER BY conversation_id ASC, user_id ASC",
-        )
-        .bind(&ids)
-        .fetch_all(&mut **tx)
-        .await?;
-
-        let mut members_by_conv: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(ids.len());
-        for r in member_rows {
-            members_by_conv
-                .entry(r.get("conversation_id"))
-                .or_default()
-                .push(r.get("user_id"));
-        }
-
-        let mut conversations = Vec::with_capacity(rows.len());
-        for row in rows {
-            let id: Uuid = row.get("id");
-            let kind_str: String = row.get("kind");
-            let kind = ConversationKind::try_from(kind_str.as_str())
-                .map_err(StorageError::InvalidInput)?;
-            let mut members = members_by_conv.remove(&id).unwrap_or_default();
-            members.sort();
-            conversations.push(Conversation {
-                id,
-                kind,
-                direct_key: row.get("direct_key"),
-                name: row.get("name"),
-                creator_id: row.get("creator_id"),
-                share_history_with_new_members: row.get("share_history_with_new_members"),
-                members,
-                last_seq: row.get("last_seq"),
-                created_at: row.get("created_at"),
-            });
-        }
-        Ok(conversations)
-    }
-
-    pub async fn create_attachment(&self, att: &Attachment) -> StorageResult<AttachmentMeta> {
-        self.create_attachment_with_quota(att, 0).await
+        Self::rows_to_conversations_with_exec(&mut **tx, rows).await
     }
 
     /// Inserts an attachment into PostgreSQL, optionally enforcing a global total
@@ -2070,27 +1776,19 @@ impl PostgresStore {
                 )));
             }
 
-            sqlx::query(
-                "INSERT INTO attachments (
-                    id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, data, created_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-            )
-            .bind(att.meta.id)
-            .bind(att.meta.conversation_id)
-            .bind(att.meta.uploader_id)
-            .bind(&att.meta.content_type)
-            .bind(&att.meta.filename)
-            .bind(att.meta.byte_size)
-            .bind(&att.meta.sha256)
-            .bind(&att.data)
-            .bind(att.meta.created_at)
-            .execute(&mut *tx)
-            .await?;
-
+            Self::insert_attachment_with_exec(&mut *tx, att).await?;
             tx.commit().await?;
             return Ok(att.meta.clone());
         }
 
+        Self::insert_attachment_with_exec(&self.pool, att).await?;
+        Ok(att.meta.clone())
+    }
+
+    async fn insert_attachment_with_exec<'e, E>(exec: E, att: &Attachment) -> StorageResult<()>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
         sqlx::query(
             "INSERT INTO attachments (
                 id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, data, created_at
@@ -2105,10 +1803,9 @@ impl PostgresStore {
         .bind(&att.meta.sha256)
         .bind(&att.data)
         .bind(att.meta.created_at)
-        .execute(&self.pool)
+        .execute(exec)
         .await?;
-
-        Ok(att.meta.clone())
+        Ok(())
     }
 
     pub async fn get_attachment(&self, id: Uuid) -> StorageResult<Option<Attachment>> {
@@ -2243,6 +1940,53 @@ impl PostgresStore {
         .await?;
 
         Ok(rows.into_iter().map(|r| r.get("user_id")).collect())
+    }
+}
+
+fn row_to_user(r: sqlx::postgres::PgRow) -> User {
+    User {
+        id: r.get("id"),
+        username: r.get("username"),
+        created_at: r.get("created_at"),
+    }
+}
+
+fn row_to_user_credentials(r: sqlx::postgres::PgRow) -> UserCredentials {
+    UserCredentials {
+        user: User {
+            id: r.get("id"),
+            username: r.get("username"),
+            created_at: r.get("created_at"),
+        },
+        password_hash: r.get("password_hash"),
+    }
+}
+
+fn row_to_session(r: sqlx::postgres::PgRow) -> Session {
+    Session {
+        id: r.get("id"),
+        token: r.get("token"),
+        user_id: r.get("user_id"),
+        user_agent: r.get("user_agent"),
+        created_at: r.get("created_at"),
+        last_seen_at: r.get("last_seen_at"),
+        expires_at: r.get("expires_at"),
+    }
+}
+
+fn row_to_read_cursor(r: sqlx::postgres::PgRow) -> ReadCursor {
+    ReadCursor {
+        conversation_id: r.get("conversation_id"),
+        user_id: r.get("user_id"),
+        last_read_seq: r.get("last_read_seq"),
+    }
+}
+
+fn row_to_member_visibility(r: sqlx::postgres::PgRow) -> MemberVisibility {
+    MemberVisibility {
+        conversation_id: r.get("conversation_id"),
+        user_id: r.get("user_id"),
+        visible_from_seq: r.get("visible_from_seq"),
     }
 }
 
