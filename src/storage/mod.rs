@@ -235,3 +235,14 @@ pub struct PasswordRotation<'a> {
     pub now: OffsetDateTime,
     pub idle_cutoff: Option<OffsetDateTime>,
 }
+
+/// Summary of a bounded at-rest re-encryption batch across PostgreSQL and `db-engine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReencryptReport {
+    pub active_key_id: String,
+    pub messages_reencrypted: usize,
+    pub attachments_reencrypted: usize,
+    pub remaining_messages: u64,
+    pub remaining_attachments: u64,
+    pub done: bool,
+}

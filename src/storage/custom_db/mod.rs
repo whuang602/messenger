@@ -249,6 +249,14 @@ pub enum MirrorWrite {
     },
     PutReadCursor(ReadCursor),
     PutAttachment(Attachment),
+    ReencryptMessage {
+        message_id: Uuid,
+        new_body: String,
+    },
+    ReencryptAttachment {
+        attachment_id: Uuid,
+        new_data: Vec<u8>,
+    },
 }
 
 impl std::fmt::Debug for MirrorWrite {
@@ -327,6 +335,22 @@ impl std::fmt::Debug for MirrorWrite {
                 .field("meta", &att.meta)
                 .field("bytes", &att.data.len())
                 .finish(),
+            MirrorWrite::ReencryptMessage {
+                message_id,
+                new_body,
+            } => f
+                .debug_struct("ReencryptMessage")
+                .field("message_id", message_id)
+                .field("body_bytes", &new_body.len())
+                .finish(),
+            MirrorWrite::ReencryptAttachment {
+                attachment_id,
+                new_data,
+            } => f
+                .debug_struct("ReencryptAttachment")
+                .field("attachment_id", attachment_id)
+                .field("bytes", &new_data.len())
+                .finish(),
         }
     }
 }
@@ -373,6 +397,14 @@ impl MirrorWrite {
             } => ops::mark_message_delivered(engine, message_id, delivered_at).map(|_| ()),
             MirrorWrite::PutReadCursor(cursor) => ops::put_read_cursor(engine, cursor),
             MirrorWrite::PutAttachment(att) => ops::put_attachment(engine, &att),
+            MirrorWrite::ReencryptMessage {
+                message_id,
+                new_body,
+            } => ops::update_message_body(engine, message_id, &new_body),
+            MirrorWrite::ReencryptAttachment {
+                attachment_id,
+                new_data,
+            } => ops::update_attachment_data(engine, attachment_id, &new_data),
         }
     }
 }

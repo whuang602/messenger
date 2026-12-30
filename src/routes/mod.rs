@@ -31,7 +31,7 @@ use tower_http::trace::TraceLayer;
 use crate::error::AppError;
 use crate::models::MAX_IMAGE_BYTES;
 
-pub use admin::{AdminAuth, AdminRevokeSessionsResponse};
+pub use admin::{AdminAuth, AdminRevokeSessionsResponse, ReencryptRequest};
 pub use auth::{
     AuthResponse, ChangePasswordResponse, LogoutAllResponse, RevokeSessionResponse,
     SESSION_TTL_DAYS, SessionsListResponse, UsersListResponse, WsTicketResponse,
@@ -144,6 +144,10 @@ pub fn build_router_with_options(
         )
         .route("/api/v1/storage/audit", post(admin::run_storage_audit))
         .route(
+            "/api/v1/storage/reencrypt",
+            post(admin::run_storage_reencrypt).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/v1/admin/users/{id}/revoke-sessions",
             post(admin::revoke_user_sessions),
         );
@@ -181,7 +185,7 @@ async fn add_request_timeout(req: Request<Body>, next: Next) -> Response {
     if path == "/ws" {
         return next.run(req).await;
     }
-    let timeout = if path.ends_with("/images") {
+    let timeout = if path.ends_with("/images") || path == "/api/v1/storage/reencrypt" {
         HTTP_UPLOAD_TIMEOUT
     } else {
         HTTP_REQUEST_TIMEOUT

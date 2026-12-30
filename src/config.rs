@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use axum::http::HeaderValue;
 use zeroize::Zeroizing;
 
-use crate::crypto::DataCipher;
+use crate::crypto::{DataCipher, DataKeyRing};
 use crate::storage::MirrorMode;
 
 /// Default per-user message send rate limit per minute (`0` disables).
@@ -44,9 +44,9 @@ pub struct Config {
     /// When `true` and `db-engine` starts empty (e.g., after recreating or upgrading the `.db` file),
     /// backfill existing PostgreSQL rows into `db-engine` before serving traffic.
     pub backfill_custom_db_on_start: bool,
-    /// Optional AES-256-GCM key (`DATA_ENCRYPTION_KEY`) for encrypting message bodies and
-    /// image attachments at rest in both PostgreSQL and `db-engine`.
-    pub data_cipher: Option<DataCipher>,
+    /// Optional AES-256-GCM key ring (`DATA_ENCRYPTION_KEYS` or legacy `DATA_ENCRYPTION_KEY`)
+    /// for encrypting message bodies and image attachments at rest in both PostgreSQL and `db-engine`.
+    pub data_key_ring: Option<DataKeyRing>,
     /// Optional PEM certificate chain path (`TLS_CERT_PATH`) for native HTTPS / WSS.
     pub tls_cert_path: Option<PathBuf>,
     /// Optional PEM private key path (`TLS_KEY_PATH`) for native HTTPS / WSS.
@@ -87,7 +87,7 @@ impl std::fmt::Debug for Config {
                 "backfill_custom_db_on_start",
                 &self.backfill_custom_db_on_start,
             )
-            .field("data_cipher", &self.data_cipher)
+            .field("data_key_ring", &self.data_key_ring)
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
             .field("secure_cookies", &self.secure_cookies)
@@ -175,17 +175,12 @@ impl Config {
             Err(_) => true,
         };
 
-        let data_cipher = match env::var("DATA_ENCRYPTION_KEY") {
-            Ok(raw) => {
-                let raw = zeroize::Zeroizing::new(raw);
-                if raw.trim().is_empty() {
-                    None
-                } else {
-                    Some(DataCipher::from_encoded(&raw)?)
-                }
-            }
-            Err(_) => None,
-        };
+        let keys_env = env::var("DATA_ENCRYPTION_KEYS").ok().map(Zeroizing::new);
+        let legacy_key_env = env::var("DATA_ENCRYPTION_KEY").ok().map(Zeroizing::new);
+        let data_key_ring = parse_data_key_ring_env(
+            keys_env.as_deref().map(String::as_str),
+            legacy_key_env.as_deref().map(String::as_str),
+        )?;
 
         let tls_cert_path = env::var("TLS_CERT_PATH")
             .ok()
@@ -270,7 +265,7 @@ impl Config {
             pg_max_connections,
             static_dir,
             backfill_custom_db_on_start,
-            data_cipher,
+            data_key_ring,
             tls_cert_path,
             tls_key_path,
             secure_cookies,
@@ -281,6 +276,29 @@ impl Config {
             max_total_attachment_bytes,
             session_idle_ttl_days,
         })
+    }
+}
+
+/// Parses `DATA_ENCRYPTION_KEYS` (preferred key-ring format) or legacy `DATA_ENCRYPTION_KEY`.
+///
+/// Fails closed if both variables are non-empty at the same time to prevent silent key-source
+/// ambiguity during key rotation.
+pub fn parse_data_key_ring_env(
+    keys_env: Option<&str>,
+    legacy_key_env: Option<&str>,
+) -> Result<Option<DataKeyRing>, String> {
+    let keys = keys_env.map(str::trim).filter(|s| !s.is_empty());
+    let legacy = legacy_key_env.map(str::trim).filter(|s| !s.is_empty());
+    match (keys, legacy) {
+        (Some(_), Some(_)) => Err(
+            "cannot set both DATA_ENCRYPTION_KEYS and DATA_ENCRYPTION_KEY; migrate to DATA_ENCRYPTION_KEYS=\"<new_kid>:<new_key>,v1:<old_key>\""
+                .into(),
+        ),
+        (Some(spec), None) => DataKeyRing::from_env_spec(spec).map(Some),
+        (None, Some(raw)) => DataCipher::from_encoded(raw)
+            .map(DataKeyRing::from_legacy_cipher)
+            .map(Some),
+        (None, None) => Ok(None),
     }
 }
 
@@ -752,6 +770,8 @@ mod tests {
 
     #[test]
     fn config_debug_redacts_secrets() {
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let ring = DataKeyRing::from_env_spec(&format!("k2:{hex_key}")).unwrap();
         let cfg = Config {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
             database_url: "postgres://user:super-secret-db-pass@localhost:5432/db".into(),
@@ -763,7 +783,7 @@ mod tests {
             pg_max_connections: 16,
             static_dir: None,
             backfill_custom_db_on_start: true,
-            data_cipher: None,
+            data_key_ring: Some(ring),
             tls_cert_path: None,
             tls_key_path: None,
             secure_cookies: Some(true),
@@ -778,7 +798,9 @@ mod tests {
         assert!(!dbg.contains("super-secret-db-pass"));
         assert!(!dbg.contains("super-secret-admin-tok"));
         assert!(!dbg.contains("super-secret-invite-code"));
+        assert!(!dbg.contains(hex_key));
         assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("k2"));
         assert!(dbg.contains("secure_cookies: Some(true)"));
     }
 
@@ -875,7 +897,7 @@ mod tests {
             pg_max_connections: 16,
             static_dir: None,
             backfill_custom_db_on_start: true,
-            data_cipher: None,
+            data_key_ring: None,
             tls_cert_path: None,
             tls_key_path: None,
             secure_cookies: None,
@@ -911,5 +933,32 @@ mod tests {
         native_tls.tls_cert_path = Some(PathBuf::from("cert.pem"));
         native_tls.tls_key_path = Some(PathBuf::from("key.pem"));
         assert!(native_tls.effective_secure_cookies());
+    }
+
+    #[test]
+    fn parse_data_key_ring_env_handles_keyring_legacy_and_conflict() {
+        let k1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let k2 = "2222222222222222222222222222222222222222222222222222222222222222";
+
+        // Both unset or blank -> None
+        assert!(parse_data_key_ring_env(None, None).unwrap().is_none());
+        assert!(parse_data_key_ring_env(Some("  "), Some("")).unwrap().is_none());
+
+        // Legacy DATA_ENCRYPTION_KEY -> single-entry ring with active_kid = "v1"
+        let legacy = parse_data_key_ring_env(None, Some(k1)).unwrap().unwrap();
+        assert_eq!(legacy.active_kid(), crate::crypto::LEGACY_KEY_ID);
+        assert_eq!(legacy.key_ids(), vec!["v1"]);
+
+        // DATA_ENCRYPTION_KEYS -> multi-key ring with first entry active
+        let ring = parse_data_key_ring_env(Some(&format!("k2:{k2},v1:{k1}")), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ring.active_kid(), "k2");
+        assert_eq!(ring.key_ids(), vec!["k2", "v1"]);
+
+        // Setting BOTH simultaneously fails closed
+        let err = parse_data_key_ring_env(Some(&format!("k2:{k2}")), Some(k1)).unwrap_err();
+        assert!(err.contains("DATA_ENCRYPTION_KEYS"));
+        assert!(err.contains("DATA_ENCRYPTION_KEY"));
     }
 }

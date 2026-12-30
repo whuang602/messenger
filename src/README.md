@@ -31,9 +31,11 @@ Group conversations (`kind: "group"`) support 2–64 members, validated names (1
   - Browser clients exchange their session (cookie or bearer) for a 30-second **single-use WebSocket ticket** via `POST /api/v1/auth/ws-ticket` (`GET /ws?ticket=...`, capped at 16 active tickets/user) so long-lived tokens never appear in URLs.
 - **Encryption in Transit (`src/tls.rs`)**:
   - Optional native **TLS 1.3 / 1.2** via `rustls` (`TLS_CERT_PATH` + `TLS_KEY_PATH`), HSTS (`Strict-Transport-Security`), tightened TLS CSP (`connect-src 'self' wss:`), handshake/header/request timeouts, bounded concurrent connections (`2,048` global, `32` WS/user), and graceful shutdown draining.
-- **Encryption at Rest (`src/crypto.rs`, `src/storage/mirrored/`)**:
-  - When `DATA_ENCRYPTION_KEY` (32-byte key in 64-char hex or base64) is set, every message body (`enc:v1:...`) and raw binary image attachment (`MENC\x01...`) is encrypted with **AES-256-GCM** (96-bit OS CSPRNG nonces + AAD bound to `(entity_id, conversation_id)`) before hitting PostgreSQL or `db-engine`.
-  - Plaintext bodies starting with `enc:v1:` or `raw:v1:` are escaped (`raw:v1:`) when encryption is disabled so they cannot poison future reads.
+- **Encryption at Rest & Key Rotation (`src/crypto.rs`, `src/storage/mirrored/`)**:
+  - Configure `DATA_ENCRYPTION_KEYS="k2:<64-hex-or-b64>,v1:<old-key>"` (first entry is the active write key; remaining entries are read-only decrypt keys) or legacy single-key `DATA_ENCRYPTION_KEY` (implicitly key ID `"v1"`). Setting both fails closed at startup.
+  - Every new message body (`enc:v2:<kid>:<b64>`) and raw binary image attachment (`MENC\x02<kid_len><kid><nonce><ct>`) is encrypted with **AES-256-GCM** (96-bit OS CSPRNG nonces + AAD bound to `(kid, entity_id, conversation_id)`) before hitting PostgreSQL or `db-engine`. Legacy `enc:v1:` and `MENC\x01` rows decrypt transparently when key ID `"v1"` is in the ring.
+  - Plaintext bodies starting with `enc:v1:`, `enc:v2:`, or `raw:v1:` are escaped (`raw:v1:`) when encryption is disabled so they cannot poison future reads.
+  - Rotate existing rows in bounded batches through `MirroredStore` (preserving 100% PostgreSQL ↔ `db-engine` parity) via `POST /api/v1/storage/reencrypt` (`ADMIN_TOKEN`) or offline via `messenger-server --reencrypt-at-rest`, then drop retired keys once `done: true`. Completing rotation automatically triggers an online `db-engine` compaction to scrub superseded frames from `messenger_custom.db` (if rotating away from a compromised key, also run `VACUUM FULL messages, attachments;` in PostgreSQL to purge MVCC dead tuples).
 - **Lossless Image Attachments (`src/routes/attachments.rs`)**:
   - Magic-byte sniffed raster formats only (`PNG`, `JPEG`, `GIF`, `WebP`, up to `10 MiB`; SVG rejected to prevent stored XSS), stored byte-for-byte with SHA-256 integrity verified on download and `Cache-Control: private, no-store` + `Content-Security-Policy: default-src 'none'; sandbox`.
 
@@ -44,7 +46,7 @@ Every write commits to **PostgreSQL** first, then mirrors 1-for-1 into the exter
 - **Indexed Concurrent Reads & Atomic Batches**: `db-engine` v0.2 maintains an in-memory `BTreeMap` index for `O(log N)` lookups and ordered prefix scans (`scan_prefix`), eliminating legacy global JSON index arrays. Writes commit as atomic single-frame CRC-32 `WriteBatch` operations on a dedicated FIFO worker thread, while reads execute concurrently via lock-free positional `pread` on Unix without queueing behind writes.
 - **Online Compaction & Live Metrics**: The write worker automatically runs online compaction when dead bytes cross reclaim thresholds (2 MiB + >= 25% dead, or 16 MiB), and `GET /api/v1/storage/validation` exposes `custom_db_live_bytes`, `custom_db_dead_bytes`, `custom_db_live_keys`, `custom_db_recovered_bytes`, and `custom_db_compactions` alongside parity telemetry.
 - **Shadow Verification & Redacted Telemetry**: Reads are shadow-verified against `db-engine` without failing user requests; drift snapshots recursively redact tokens, password hashes, message bodies, and raw image bytes.
-- **Startup Backfill, Full Audits & v1 → v2 Upgrade**: Empty `db-engine` files automatically backfill from PostgreSQL under a repeatable-read snapshot. Format v1 database files from `db-engine` v0.1 are rejected on open with an actionable error — remove or archive any legacy v1 file before restarting so startup backfill rebuilds it cleanly in Format v2 from PostgreSQL. `GET /api/v1/storage/validation` and `POST /api/v1/storage/audit` (gated by `ADMIN_TOKEN`) expose live parity metrics and full row/index audits.
+- **Startup Backfill, Full Audits & v1 → v2 Upgrade**: Empty `db-engine` files automatically backfill from PostgreSQL under a repeatable-read snapshot. Format v1 database files from `db-engine` v0.1 are rejected on open with an actionable error — remove or archive any legacy v1 file before restarting so startup backfill rebuilds it cleanly in Format v2 from PostgreSQL. `GET /api/v1/storage/validation`, `POST /api/v1/storage/audit`, and `POST /api/v1/storage/reencrypt` (gated by `ADMIN_TOKEN`) expose live parity metrics, full row/index audits, and batched at-rest key rotation.
 - **External `db-engine` Updates**: Update the pinned `rev` commit SHA for `db-engine` in `Cargo.toml` and run `cargo update -p db-engine`, or test a local checkout via `[patch."https://github.com/whuang602/database.git"]` in `.cargo/config.toml`.
 
 ## Environment Variables
@@ -58,7 +60,8 @@ Every write commits to **PostgreSQL** first, then mirrors 1-for-1 into the exter
 | `MIRROR_BACKFILL_ON_START` | `true` | Backfill empty `db-engine` from PostgreSQL on startup |
 | `MAX_DISCREPANCY_LOG` | `200` | Maximum redacted parity discrepancy entries kept in memory |
 | `MESSENGER_BIND_ADDR` / `PORT` | `0.0.0.0:8080` | Server listen address / fallback port |
-| `DATA_ENCRYPTION_KEY` | *(unset)* | 32-byte key (64 hex chars or base64) enabling AES-256-GCM at rest |
+| `DATA_ENCRYPTION_KEYS` | *(unset)* | Comma-separated `<kid>:<32B hex/b64>` key ring (first entry active; supports rotation) |
+| `DATA_ENCRYPTION_KEY` | *(unset)* | Legacy single 32-byte key (64 hex chars or base64, mapped to key ID `"v1"`) |
 | `TLS_CERT_PATH` / `TLS_KEY_PATH` | *(unset)* | PEM cert chain + private key enabling native HTTPS/WSS (`rustls`) |
 | `SECURE_COOKIES` | *(auto: `true` with TLS or HTTPS-only `ALLOWED_ORIGINS`)* | Override `Secure` attribute on `HttpOnly` session cookies (always enabled with native TLS; set `true` behind TLS-terminating reverse proxies) |
 | `SESSION_IDLE_TTL_DAYS` | `7` | Sliding idle expiration in days for sessions (capped at 30d absolute TTL; `0` disables) |

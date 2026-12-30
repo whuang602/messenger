@@ -939,3 +939,39 @@ pub(crate) fn list_all_attachment_metas(
     metas.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     Ok(metas)
 }
+
+pub(super) fn update_message_body(
+    engine: &Engine,
+    message_id: Uuid,
+    new_body: &str,
+) -> StorageResult<()> {
+    let key = msg_key(message_id);
+    let Some(mut msg) = get_json::<Message>(engine, &key)? else {
+        return Err(StorageError::NotFound(format!(
+            "message '{message_id}' not found in custom db during re-encryption"
+        )));
+    };
+    if msg.body == new_body {
+        return Ok(());
+    }
+    msg.body = new_body.to_string();
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &key, &msg)?;
+    commit_batch(engine, &batch)
+}
+
+pub(super) fn update_attachment_data(
+    engine: &Engine,
+    attachment_id: Uuid,
+    new_data: &[u8],
+) -> StorageResult<()> {
+    let meta_key = att_meta_key(attachment_id);
+    if !engine.contains_key(meta_key.as_bytes()) {
+        return Err(StorageError::NotFound(format!(
+            "attachment '{attachment_id}' not found in custom db during re-encryption"
+        )));
+    }
+    let mut batch = WriteBatch::new();
+    batch.set(att_data_key(attachment_id).into_bytes(), new_data.to_vec());
+    commit_batch(engine, &batch)
+}

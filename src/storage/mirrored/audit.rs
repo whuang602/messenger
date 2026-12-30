@@ -19,14 +19,13 @@ impl MirroredStore {
     /// DB secondary indexes (`user_by_name`, `user_convs`, `user_undelivered`) —
     /// between PostgreSQL and `db-engine`.
     ///
-    /// Only one audit may run at a time; a concurrent call fails fast with
-    /// `StorageError::InvalidInput("audit already in progress")`. Message bodies,
-    /// raw image bytes, and session tokens are redacted from the report.
+    /// Only one audit or re-encryption batch may run at a time; a concurrent call fails
+    /// fast with `StorageError::InvalidInput("storage audit or re-encryption already in progress")`.
+    /// Message bodies, raw image bytes, and session tokens are redacted from the report.
     pub async fn run_full_audit(&self) -> StorageResult<AuditReport> {
-        let _permit = self
-            .audit_permit
-            .try_acquire()
-            .map_err(|_| StorageError::InvalidInput("audit already in progress".into()))?;
+        let _permit = self.maintenance_permit.try_acquire().map_err(|_| {
+            StorageError::InvalidInput("storage audit or re-encryption already in progress".into())
+        })?;
 
         if !self.mode.mirrors_writes() {
             return Err(StorageError::InvalidInput(
@@ -150,7 +149,7 @@ impl MirroredStore {
             match (pg_att, custom_att) {
                 (Some(pg), Ok(Some(custom))) => {
                     let decrypted_hash_matches = match decrypt_attachment_bytes_opt(
-                        self.cipher.as_ref(),
+                        self.key_ring.as_ref(),
                         pg.meta.id,
                         pg.meta.conversation_id,
                         &pg.data,
