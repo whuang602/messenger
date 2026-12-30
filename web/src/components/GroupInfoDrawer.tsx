@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap'
 import type { Conversation, User } from '../types'
 import {
   MAX_GROUP_MEMBERS,
@@ -11,9 +12,8 @@ import {
   usernameFor,
   validateGroupName,
 } from '../utils'
-
-const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+import { UserAvatar } from './ConversationAvatar'
+import { CloseIcon } from './Icons'
 
 interface GroupInfoDrawerProps {
   me: User
@@ -56,11 +56,6 @@ export function GroupInfoDrawer({
 
   const drawerRef = useRef<HTMLDivElement | null>(null)
   const titleRef = useRef<HTMLHeadingElement | null>(null)
-  const onCloseRef = useRef(onClose)
-
-  useEffect(() => {
-    onCloseRef.current = onClose
-  }, [onClose])
 
   const isOwner = Boolean(conversation.creator_id && conversation.creator_id === me.id)
   const shareHistory = Boolean(conversation.share_history_with_new_members)
@@ -80,48 +75,12 @@ export function GroupInfoDrawer({
     }
   }, [isOwner, onRefreshDirectory])
 
-  // Focus title on open, trap Tab, close on Escape, restore opener focus on close.
-  useEffect(() => {
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    titleRef.current?.focus()
-
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !e.isComposing) {
-        e.preventDefault()
-        onCloseRef.current()
-        return
-      }
-      if (e.key !== 'Tab') return
-      const root = drawerRef.current
-      if (!root) return
-      const items = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE))
-      if (items.length === 0) {
-        e.preventDefault()
-        titleRef.current?.focus()
-        return
-      }
-      const first = items[0]
-      const last = items[items.length - 1]
-      if (!first || !last) return
-      const active = document.activeElement
-      if (e.shiftKey && (active === first || active === titleRef.current)) {
-        e.preventDefault()
-        last.focus()
-      } else if (!e.shiftKey && active === last) {
-        e.preventDefault()
-        first.focus()
-      } else if (!root.contains(active)) {
-        e.preventDefault()
-        first.focus()
-      }
-    }
-
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('keydown', onKeyDown)
-      if (opener && opener.isConnected) opener.focus()
-    }
-  }, [])
+  useDialogFocusTrap({
+    open: true,
+    containerRef: drawerRef,
+    initialFocusRef: titleRef,
+    onClose,
+  })
 
   const memberSet = useMemo(() => new Set(conversation.members), [conversation.members])
 
@@ -262,19 +221,7 @@ export function GroupInfoDrawer({
             aria-label="Close group info"
             onClick={onClose}
           >
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M18 6L6 18M6 6l12 12" />
-            </svg>
+            <CloseIcon />
           </button>
         </div>
 
@@ -418,20 +365,13 @@ export function GroupInfoDrawer({
             <ul className="group-member-list">
               {sortedMembers.map((memberId) => {
                 const uname = usernameFor(memberId, usersById)
-                const tone = avatarTone(uname)
                 const memberIsOwner = conversation.creator_id === memberId
                 const memberIsMe = memberId === me.id
                 const canRemove = isOwner && !memberIsOwner && !memberIsMe
                 return (
                   <li key={memberId} className="group-member-row">
                     <div className="directory-item-left">
-                      <span
-                        className="avatar avatar-sm"
-                        style={{ background: tone.bg, color: tone.fg }}
-                        aria-hidden="true"
-                      >
-                        {initialsFor(uname)}
-                      </span>
+                      <UserAvatar username={uname} size="sm" />
                       <span className="group-member-identity">
                         <span className="group-member-name">@{uname}</span>
                         {memberIsMe && <span className="group-member-you">(you)</span>}
@@ -495,18 +435,11 @@ export function GroupInfoDrawer({
                   </div>
                 ) : (
                   addableUsers.map((user) => {
-                    const tone = avatarTone(user.username)
                     const busy = addingUserId === user.id
                     return (
                       <div key={user.id} className="group-add-row">
                         <span className="directory-item-left">
-                          <span
-                            className="avatar avatar-sm"
-                            style={{ background: tone.bg, color: tone.fg }}
-                            aria-hidden="true"
-                          >
-                            {initialsFor(user.username)}
-                          </span>
+                          <UserAvatar username={user.username} size="sm" />
                           <span className="directory-item-name">@{user.username}</span>
                         </span>
                         <button

@@ -137,10 +137,6 @@ export function isUnauthorized(err: unknown): boolean {
   return err instanceof ApiClientError && err.status === 401
 }
 
-export function errorMessage(err: unknown, fallback: string): string {
-  return formatUserError(err, fallback)
-}
-
 export function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
   if (!(key in record)) return record
   const next = { ...record }

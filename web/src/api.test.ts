@@ -275,7 +275,7 @@ describe('MessengerApi', () => {
       created_at: '2026-01-01T00:00:00Z',
     }
     const calls = mockFetch(200, renamed)
-    const res = await new MessengerApi('http://h').renameGroup('tok', 'g/1', 'Platform Eng')
+    const res = await new MessengerApi('http://h').updateGroup('tok', 'g/1', { name: 'Platform Eng' })
     assert.deepEqual(res, renamed)
     assert.equal(calls[0].url, 'http://h/api/v1/conversations/g%2F1')
     assert.equal(calls[0].init.method, 'PATCH')

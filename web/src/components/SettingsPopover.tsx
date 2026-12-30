@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
 import {
   ACCENT_OPTIONS,
   type AccentId,
@@ -6,7 +6,9 @@ import {
   type ThemeMode,
   type ThemeTransitionOrigin,
 } from '../hooks/useAppearance'
+import { useDismissOnOutsideClick } from '../hooks/useDismissOnOutsideClick'
 import { validateBaseUrl } from '../api'
+import { ChevronRightIcon } from './Icons'
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl'
 
 interface SettingsPopoverBaseProps {
@@ -15,7 +17,6 @@ interface SettingsPopoverBaseProps {
   accent: AccentId
   onThemeModeChange: (mode: ThemeMode, origin?: ThemeTransitionOrigin) => void
   onAccentChange: (accent: AccentId) => void
-  align?: 'up-right' | 'up-left'
 }
 
 interface WorkspaceSettingsProps extends SettingsPopoverBaseProps {
@@ -42,14 +43,7 @@ const THEME_CHOICES: readonly SegmentedOption<ThemeMode>[] = [
 ]
 
 export function SettingsPopover(props: SettingsPopoverProps) {
-  const {
-    themeMode,
-    resolvedTheme,
-    accent,
-    onThemeModeChange,
-    onAccentChange,
-    align = 'up-right',
-  } = props
+  const { themeMode, resolvedTheme, accent, onThemeModeChange, onAccentChange } = props
 
   const [open, setOpen] = useState(false)
   const [devOpen, setDevOpen] = useState(false)
@@ -58,30 +52,7 @@ export function SettingsPopover(props: SettingsPopoverProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
 
-  useEffect(() => {
-    if (!open) return
-
-    function onPointerDown(e: MouseEvent) {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false)
-      }
-    }
-
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !e.isComposing) {
-        e.preventDefault()
-        setOpen(false)
-        triggerRef.current?.focus()
-      }
-    }
-
-    document.addEventListener('mousedown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [open])
+  useDismissOnOutsideClick(open, wrapRef, () => setOpen(false), triggerRef)
 
   function handleToggle() {
     setOpen((prev) => {
@@ -140,7 +111,7 @@ export function SettingsPopover(props: SettingsPopoverProps) {
       {open && (
         <div
           id="settings-popover"
-          className={`settings-popover ${align}`}
+          className="settings-popover"
           role="dialog"
           aria-label="Settings"
         >
@@ -260,20 +231,7 @@ export function SettingsPopover(props: SettingsPopoverProps) {
                 </svg>
                 <span>Developer</span>
               </span>
-              <svg
-                className={`settings-chev ${devOpen ? 'open' : ''}`}
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M9 18l6-6-6-6" />
-              </svg>
+              <ChevronRightIcon className={`settings-chev ${devOpen ? 'open' : ''}`} />
             </button>
 
             {devOpen && props.variant === 'workspace' && (

@@ -80,12 +80,7 @@ export function SegmentedControl<T extends string>({
     return null
   }
 
-  const rootClassName = [
-    'segmented',
-    compact ? 'compact' : '',
-    variant === 'ripple' ? 'segmented-ripple' : '',
-    className ?? '',
-  ]
+  const rootClassName = ['segmented', compact ? 'compact' : '', className ?? '']
     .filter(Boolean)
     .join(' ')
 

@@ -7,7 +7,6 @@ import {
   MAX_GROUP_NAME_BYTES,
   MAX_GROUP_NAME_CHARS,
   MAX_GROUP_SELECTABLE_PEERS,
-  conversationDisplayName,
   describeUserAgent,
   formatBytes,
   formatConversationPreview,
@@ -324,8 +323,6 @@ describe('group conversation helpers', () => {
     assert.equal(isGroupConversation(directConv), false)
     assert.equal(groupNameFor(groupConv), 'Core Engineering')
     assert.equal(groupNameFor({ ...groupConv, name: '   ' }), 'Group chat')
-    assert.equal(conversationDisplayName(groupConv, 'u1', usersById), 'Core Engineering')
-    assert.equal(conversationDisplayName(directConv, 'u1', usersById), '@bob')
   })
 
   it('prefixes group last-message previews with @sender or You', () => {

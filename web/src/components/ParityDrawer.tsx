@@ -1,30 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { ApiClientError, MessengerApi, isAbortError } from '../api'
+import { isAbortError, type MessengerApi } from '../api'
+import { storeGet, storeRemove, storeSet } from '../hooks/helpers'
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap'
 import type { AuditReport, ValidationStats } from '../types'
-import {
-  ADMIN_TOKEN_STORAGE_KEY,
-  formatBytes,
-  safeStorageGet,
-  safeStorageRemove,
-  safeStorageSet,
-} from '../utils'
+import { ADMIN_TOKEN_STORAGE_KEY, formatBytes, formatUserError } from '../utils'
+import { CloseIcon } from './Icons'
 
 /**
  * The admin token is stored together with the server origin it was entered for,
  * so a token typed for one server is never replayed to a different one.
  */
-function tokenStorage(): Storage | null {
-  try {
-    return window.sessionStorage
-  } catch {
-    return null
-  }
-}
-
 function readStoredToken(serverUrl: string): string {
-  const storage = tokenStorage()
-  if (!storage) return ''
-  const raw = safeStorageGet(storage, ADMIN_TOKEN_STORAGE_KEY)
+  const raw = storeGet('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
   if (!raw) return ''
   try {
     const parsed: unknown = JSON.parse(raw)
@@ -42,20 +29,18 @@ function readStoredToken(serverUrl: string): string {
   } catch {
     // fall through: legacy/corrupt value is discarded below
   }
-  safeStorageRemove(storage, ADMIN_TOKEN_STORAGE_KEY)
+  storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
   return ''
 }
 
-const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
-
 interface ParityDrawerProps {
   open: boolean
+  api: MessengerApi
   serverUrl: string
   onClose: () => void
 }
 
-export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
+export function ParityDrawer({ open, api, serverUrl, onClose }: ParityDrawerProps) {
   const [adminToken, setAdminToken] = useState<string>(() => readStoredToken(serverUrl))
   const [tokenDraft, setTokenDraft] = useState(adminToken)
   const [stats, setStats] = useState<ValidationStats | null>(null)
@@ -68,6 +53,9 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
   const requestEpochRef = useRef(0)
   const statsAbortRef = useRef<AbortController | null>(null)
   const auditAbortRef = useRef<AbortController | null>(null)
+  const drawerRef = useRef<HTMLDivElement | null>(null)
+  const titleRef = useRef<HTMLHeadingElement | null>(null)
+  const prevServerUrlRef = useRef(serverUrl)
 
   const abortAllRequests = useCallback(() => {
     requestEpochRef.current += 1
@@ -96,7 +84,6 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
       setLoadingStats(true)
       setError(null)
       try {
-        const api = new MessengerApi(serverUrl)
         const res = await api.getStorageValidation(trimmed, controller.signal)
         if (!mountedRef.current || epoch !== requestEpochRef.current || controller.signal.aborted) {
           return
@@ -112,29 +99,20 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
           return
         }
         setStats(null)
-        if (err instanceof ApiClientError) {
-          setError(err.message)
-        } else {
-          setError('Failed to fetch storage validation metrics.')
-        }
+        setError(formatUserError(err, 'Failed to fetch storage validation metrics.'))
       } finally {
-        if (mountedRef.current && epoch === requestEpochRef.current && statsAbortRef.current === controller) {
+        if (
+          mountedRef.current &&
+          epoch === requestEpochRef.current &&
+          statsAbortRef.current === controller
+        ) {
           statsAbortRef.current = null
           setLoadingStats(false)
         }
       }
     },
-    [serverUrl],
+    [api],
   )
-
-  const drawerRef = useRef<HTMLDivElement | null>(null)
-  const titleRef = useRef<HTMLHeadingElement | null>(null)
-  const onCloseRef = useRef(onClose)
-  const prevServerUrlRef = useRef(serverUrl)
-
-  useEffect(() => {
-    onCloseRef.current = onClose
-  }, [onClose])
 
   // Switching servers must never carry a token, stats or audit across origins.
   useEffect(() => {
@@ -151,50 +129,12 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
     setRunningAudit(false)
   }, [serverUrl, abortAllRequests])
 
-  // Modal behaviour: focus the title on open, trap Tab, close on Escape and
-  // restore focus to whatever opened the drawer.
-  useEffect(() => {
-    if (!open) return
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    titleRef.current?.focus()
-
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !e.isComposing) {
-        e.preventDefault()
-        onCloseRef.current()
-        return
-      }
-      if (e.key !== 'Tab') return
-      const root = drawerRef.current
-      if (!root) return
-      const items = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE))
-      if (items.length === 0) {
-        e.preventDefault()
-        titleRef.current?.focus()
-        return
-      }
-      const first = items[0]
-      const last = items[items.length - 1]
-      if (!first || !last) return
-      const active = document.activeElement
-      if (e.shiftKey && (active === first || active === titleRef.current)) {
-        e.preventDefault()
-        last.focus()
-      } else if (!e.shiftKey && active === last) {
-        e.preventDefault()
-        first.focus()
-      } else if (!root.contains(active)) {
-        e.preventDefault()
-        first.focus()
-      }
-    }
-
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('keydown', onKeyDown)
-      if (opener && opener.isConnected) opener.focus()
-    }
-  }, [open])
+  useDialogFocusTrap({
+    open,
+    containerRef: drawerRef,
+    initialFocusRef: titleRef,
+    onClose,
+  })
 
   if (!open) return null
 
@@ -203,19 +143,15 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
     const trimmed = tokenDraft.trim()
     setAdminToken(trimmed)
     if (trimmed) {
-      const storage = tokenStorage()
-      if (storage) {
-        safeStorageSet(
-          storage,
-          ADMIN_TOKEN_STORAGE_KEY,
-          JSON.stringify({ origin: serverUrl, token: trimmed }),
-        )
-      }
+      storeSet(
+        'sessionStorage',
+        ADMIN_TOKEN_STORAGE_KEY,
+        JSON.stringify({ origin: serverUrl, token: trimmed }),
+      )
       void fetchStats(trimmed)
     } else {
       abortAllRequests()
-      const storage = tokenStorage()
-      if (storage) safeStorageRemove(storage, ADMIN_TOKEN_STORAGE_KEY)
+      storeRemove('sessionStorage', ADMIN_TOKEN_STORAGE_KEY)
       setStats(null)
       setAudit(null)
       setError(null)
@@ -234,7 +170,6 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
     setRunningAudit(true)
     setError(null)
     try {
-      const api = new MessengerApi(serverUrl)
       const report = await api.runStorageAudit(trimmed, controller.signal)
       if (!mountedRef.current || epoch !== requestEpochRef.current || controller.signal.aborted) {
         return
@@ -250,13 +185,13 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
       ) {
         return
       }
-      if (err instanceof ApiClientError) {
-        setError(err.message)
-      } else {
-        setError('Audit failed.')
-      }
+      setError(formatUserError(err, 'Audit failed.'))
     } finally {
-      if (mountedRef.current && epoch === requestEpochRef.current && auditAbortRef.current === controller) {
+      if (
+        mountedRef.current &&
+        epoch === requestEpochRef.current &&
+        auditAbortRef.current === controller
+      ) {
         auditAbortRef.current = null
         setRunningAudit(false)
       }
@@ -293,10 +228,7 @@ export function ParityDrawer({ open, serverUrl, onClose }: ParityDrawerProps) {
             aria-label="Close inspector"
             onClick={onClose}
           >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M18 6L6 18" />
-              <path d="M6 6l12 12" />
-            </svg>
+            <CloseIcon />
           </button>
         </header>
 

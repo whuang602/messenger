@@ -1,18 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap'
 import type { User } from '../types'
 import {
   MAX_GROUP_MEMBERS,
   MAX_GROUP_NAME_BYTES,
   MAX_GROUP_NAME_CHARS,
   MAX_GROUP_SELECTABLE_PEERS,
-  avatarTone,
   formatUserError,
-  initialsFor,
   validateGroupName,
 } from '../utils'
-
-const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+import { UserAvatar } from './ConversationAvatar'
+import { CloseIcon } from './Icons'
 
 interface GroupModalProps {
   me: User
@@ -43,12 +41,7 @@ export function GroupModal({
 
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const nameInputRef = useRef<HTMLInputElement | null>(null)
-  const onCloseRef = useRef(onClose)
   const submittingRef = useRef(submitting)
-
-  useEffect(() => {
-    onCloseRef.current = onClose
-  }, [onClose])
 
   useEffect(() => {
     submittingRef.current = submitting
@@ -59,48 +52,13 @@ export function GroupModal({
     void onRefreshDirectory()
   }, [onRefreshDirectory])
 
-  // Focus the group name field on mount, trap Tab, close on Escape, restore opener focus on unmount.
-  useEffect(() => {
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    nameInputRef.current?.focus()
-
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !e.isComposing) {
-        if (submittingRef.current) return
-        e.preventDefault()
-        onCloseRef.current()
-        return
-      }
-      if (e.key !== 'Tab') return
-      const root = dialogRef.current
-      if (!root) return
-      const items = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE))
-      if (items.length === 0) {
-        e.preventDefault()
-        return
-      }
-      const first = items[0]
-      const last = items[items.length - 1]
-      if (!first || !last) return
-      const active = document.activeElement
-      if (e.shiftKey && active === first) {
-        e.preventDefault()
-        last.focus()
-      } else if (!e.shiftKey && active === last) {
-        e.preventDefault()
-        first.focus()
-      } else if (!root.contains(active)) {
-        e.preventDefault()
-        first.focus()
-      }
-    }
-
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('keydown', onKeyDown)
-      if (opener && opener.isConnected) opener.focus()
-    }
-  }, [])
+  useDialogFocusTrap({
+    open: true,
+    containerRef: dialogRef,
+    initialFocusRef: nameInputRef,
+    onClose,
+    canClose: () => !submittingRef.current,
+  })
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
 
@@ -207,19 +165,7 @@ export function GroupModal({
             disabled={submitting}
             onClick={onClose}
           >
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M18 6L6 18M6 6l12 12" />
-            </svg>
+            <CloseIcon />
           </button>
         </div>
 
@@ -328,7 +274,6 @@ export function GroupModal({
                   filteredCandidates.map((user) => {
                     const selected = selectedSet.has(user.id)
                     const disabledByLimit = !selected && atMemberLimit
-                    const tone = avatarTone(user.username)
                     return (
                       <button
                         key={user.id}
@@ -345,13 +290,7 @@ export function GroupModal({
                         onClick={() => toggleMember(user.id)}
                       >
                         <span className="directory-item-left">
-                          <span
-                            className="avatar avatar-sm"
-                            style={{ background: tone.bg, color: tone.fg }}
-                            aria-hidden="true"
-                          >
-                            {initialsFor(user.username)}
-                          </span>
+                          <UserAvatar username={user.username} size="sm" />
                           <span className="directory-item-name">@{user.username}</span>
                         </span>
                         <span className={`picker-check ${selected ? 'checked' : ''}`} aria-hidden="true">

@@ -259,18 +259,6 @@ export function groupNameFor(conv: Conversation): string {
   return trimmed ? trimmed : 'Group chat'
 }
 
-/** Human-facing display label: group name for groups, `@username` for 1-1 direct chats. */
-export function conversationDisplayName(
-  conv: Conversation,
-  meId: string,
-  usersById: Record<string, User>,
-): string {
-  if (conv.kind === 'group') {
-    return groupNameFor(conv)
-  }
-  return `@${peerNameFor(conv, meId, usersById)}`
-}
-
 /**
  * Matches a conversation against a sidebar search query across group names,
  * member/peer usernames (with or without leading `@`), last message body, and draft text.
@@ -303,6 +291,36 @@ export function matchesConversationQuery(
 }
 
 /**
+ * Merges `preferred` conversation fields over `base`, preserving monotonic `last_seq`,
+ * `last_read_seq`, highest-seq `last_message`, and optional metadata when omitted.
+ */
+function mergeConversationFields(base: Conversation, preferred: Conversation): Conversation {
+  const lastMessage =
+    base.last_message && preferred.last_message
+      ? preferred.last_message.seq >= base.last_message.seq
+        ? preferred.last_message
+        : base.last_message
+      : (preferred.last_message ?? base.last_message)
+
+  return {
+    ...base,
+    ...preferred,
+    share_history_with_new_members:
+      preferred.share_history_with_new_members !== undefined
+        ? preferred.share_history_with_new_members
+        : base.share_history_with_new_members,
+    last_seq: Math.max(base.last_seq, preferred.last_seq),
+    last_read_seq:
+      preferred.last_read_seq !== undefined && base.last_read_seq !== undefined
+        ? Math.max(base.last_read_seq, preferred.last_read_seq)
+        : (base.last_read_seq ?? preferred.last_read_seq),
+    unread_count:
+      preferred.unread_count !== undefined ? preferred.unread_count : base.unread_count,
+    last_message: lastMessage,
+  }
+}
+
+/**
  * Upserts a conversation (e.g., from a WS `conversation_updated` event or REST mutation)
  * while preserving client-known `last_read_seq`, `unread_count`, and `last_message` when
  * omitted by the incoming payload.
@@ -312,32 +330,8 @@ export function upsertConversation(list: Conversation[], incoming: Conversation)
   if (idx === -1) {
     return [incoming, ...list]
   }
-  const existing = list[idx]
-  const lastMessage =
-    existing.last_message && incoming.last_message
-      ? incoming.last_message.seq >= existing.last_message.seq
-        ? incoming.last_message
-        : existing.last_message
-      : (incoming.last_message ?? existing.last_message)
-
-  const merged: Conversation = {
-    ...existing,
-    ...incoming,
-    share_history_with_new_members:
-      incoming.share_history_with_new_members !== undefined
-        ? incoming.share_history_with_new_members
-        : existing.share_history_with_new_members,
-    last_seq: Math.max(existing.last_seq, incoming.last_seq),
-    last_read_seq:
-      incoming.last_read_seq !== undefined && existing.last_read_seq !== undefined
-        ? Math.max(existing.last_read_seq, incoming.last_read_seq)
-        : (existing.last_read_seq ?? incoming.last_read_seq),
-    unread_count:
-      incoming.unread_count !== undefined ? incoming.unread_count : existing.unread_count,
-    last_message: lastMessage,
-  }
   const next = [...list]
-  next[idx] = merged
+  next[idx] = mergeConversationFields(list[idx], incoming)
   return next
 }
 
@@ -379,28 +373,7 @@ export function mergeRefreshedConversations(
     const mutatedGen = state.mutatedAtGen.get(serverConv.id) ?? 0
     const localConv = currentById.get(serverConv.id)
     if (mutatedGen > state.snapshotGen && localConv) {
-      const lastMessage =
-        localConv.last_message && serverConv.last_message
-          ? localConv.last_message.seq >= serverConv.last_message.seq
-            ? localConv.last_message
-            : serverConv.last_message
-          : (localConv.last_message ?? serverConv.last_message)
-      merged.push({
-        ...serverConv,
-        ...localConv,
-        share_history_with_new_members:
-          localConv.share_history_with_new_members !== undefined
-            ? localConv.share_history_with_new_members
-            : serverConv.share_history_with_new_members,
-        last_seq: Math.max(localConv.last_seq, serverConv.last_seq),
-        last_read_seq:
-          localConv.last_read_seq !== undefined && serverConv.last_read_seq !== undefined
-            ? Math.max(localConv.last_read_seq, serverConv.last_read_seq)
-            : (localConv.last_read_seq ?? serverConv.last_read_seq),
-        unread_count:
-          localConv.unread_count !== undefined ? localConv.unread_count : serverConv.unread_count,
-        last_message: lastMessage,
-      })
+      merged.push(mergeConversationFields(serverConv, localConv))
     } else {
       merged.push(serverConv)
     }

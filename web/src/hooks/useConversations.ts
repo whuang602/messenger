@@ -56,7 +56,6 @@ export interface ConversationsController {
   ) => void
   applyConversationUpdated: (incoming: Conversation) => void
   applyConversationRemoved: (convId: string) => void
-  refreshDirectoryOnly: (token: string | null, signal?: AbortSignal) => Promise<boolean>
   refreshDirectoryAndConversations: (token: string | null, signal?: AbortSignal) => Promise<boolean>
   handleRefreshDirectory: () => Promise<void>
   handleRefreshDirectoryOnly: () => Promise<void>
@@ -613,7 +612,6 @@ export function useConversations({
     applyReadUpdated,
     applyConversationUpdated,
     applyConversationRemoved,
-    refreshDirectoryOnly,
     refreshDirectoryAndConversations,
     handleRefreshDirectory,
     handleRefreshDirectoryOnly,
