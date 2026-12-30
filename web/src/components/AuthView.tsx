@@ -8,10 +8,16 @@ import type {
 } from '../hooks/useAppearance'
 import type { AuthResponse, HealthResponse } from '../types'
 import { formatUserError } from '../utils'
+import { SegmentedControl, type SegmentedOption } from './SegmentedControl'
 import { SettingsPopover } from './SettingsPopover'
 
 const USERNAME_RE = /^[a-zA-Z0-9_.-]{2,32}$/
 const MIN_PASSWORD_LEN = 8
+
+const AUTH_MODE_OPTIONS: readonly SegmentedOption<'login' | 'register'>[] = [
+  { value: 'login', label: 'Sign in', id: 'auth-tab-login' },
+  { value: 'register', label: 'Create account', id: 'auth-tab-register' },
+]
 
 interface AuthViewProps {
   serverUrl: string
@@ -177,26 +183,12 @@ export function AuthView({
           <h1>Messenger</h1>
         </div>
 
-        <div className="segmented" role="group" aria-label="Authentication mode">
-          <button
-            id="auth-tab-login"
-            type="button"
-            aria-pressed={mode === 'login'}
-            className={mode === 'login' ? 'active' : ''}
-            onClick={() => switchMode('login')}
-          >
-            Sign in
-          </button>
-          <button
-            id="auth-tab-register"
-            type="button"
-            aria-pressed={mode === 'register'}
-            className={mode === 'register' ? 'active' : ''}
-            onClick={() => switchMode('register')}
-          >
-            Create account
-          </button>
-        </div>
+        <SegmentedControl
+          options={AUTH_MODE_OPTIONS}
+          value={mode}
+          ariaLabel="Authentication mode"
+          onChange={(nextMode) => switchMode(nextMode)}
+        />
 
         <form className="auth-form" onSubmit={handleSubmit}>
           {registerBlocked && (

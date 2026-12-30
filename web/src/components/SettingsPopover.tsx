@@ -7,6 +7,7 @@ import {
   type ThemeTransitionOrigin,
 } from '../hooks/useAppearance'
 import { validateBaseUrl } from '../api'
+import { SegmentedControl, type SegmentedOption } from './SegmentedControl'
 
 interface SettingsPopoverBaseProps {
   themeMode: ThemeMode
@@ -34,10 +35,10 @@ interface AuthSettingsProps extends SettingsPopoverBaseProps {
 
 export type SettingsPopoverProps = WorkspaceSettingsProps | AuthSettingsProps
 
-const THEME_CHOICES: { id: ThemeMode; label: string }[] = [
-  { id: 'system', label: 'System' },
-  { id: 'light', label: 'Light' },
-  { id: 'dark', label: 'Dark' },
+const THEME_CHOICES: readonly SegmentedOption<ThemeMode>[] = [
+  { value: 'system', label: 'System' },
+  { value: 'light', label: 'Light' },
+  { value: 'dark', label: 'Dark' },
 ]
 
 export function SettingsPopover(props: SettingsPopoverProps) {
@@ -145,25 +146,20 @@ export function SettingsPopover(props: SettingsPopoverProps) {
         >
           <div className="settings-section">
             <div className="settings-label">Theme</div>
-            <div className="segmented compact" role="group" aria-label="Color theme">
-              {THEME_CHOICES.map((choice) => (
-                <button
-                  key={choice.id}
-                  type="button"
-                  aria-pressed={themeMode === choice.id}
-                  className={themeMode === choice.id ? 'active' : ''}
-                  onClick={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect()
-                    onThemeModeChange(choice.id, {
-                      x: rect.left + rect.width / 2,
-                      y: rect.top + rect.height / 2,
-                    })
-                  }}
-                >
-                  {choice.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl
+              compact
+              variant="ripple"
+              options={THEME_CHOICES}
+              value={themeMode}
+              ariaLabel="Color theme"
+              onChange={(nextMode, e) => {
+                const rect = e.currentTarget.getBoundingClientRect()
+                onThemeModeChange(nextMode, {
+                  x: rect.left + rect.width / 2,
+                  y: rect.top + rect.height / 2,
+                })
+              }}
+            />
           </div>
 
           <div className="settings-section">
