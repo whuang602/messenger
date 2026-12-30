@@ -36,7 +36,7 @@ use messenger_server::storage::{AuditReport, DiscrepancyKind, ValidationStats};
 mod common;
 
 use common::{
-    DbGuard, base_database_url, create_isolated_pg_db, derive_db_urls, generate_test_tls_certs,
+    DbGuard, create_isolated_pg_db, generate_test_tls_certs,
 };
 
 mod attachments;
@@ -398,11 +398,6 @@ async fn assert_error(resp: reqwest::Response, status: StatusCode, code: &str) {
         "error body must only contain `error`: {body}"
     );
 }
-
-// ---------------------------------------------------------------------------
-// Core flows
-// ---------------------------------------------------------------------------
-
 
 fn parse_session_cookie_value(headers: &reqwest::header::HeaderMap) -> Option<String> {
     use messenger_server::routes::SESSION_COOKIE_NAME;

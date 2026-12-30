@@ -108,7 +108,7 @@ pub async fn create_isolated_pg_db() -> IsolatedPgDb {
     sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
         .execute(&admin_pool)
         .await
-        .expect("create isolated test database");
+        .expect("create isolated test database (does the role have CREATEDB?)");
     admin_pool.close().await;
 
     IsolatedPgDb {

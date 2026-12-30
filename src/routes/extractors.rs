@@ -9,12 +9,9 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::models::User;
 
-use super::state::{AppState, SESSION_COOKIE_NAME};
+use super::state::{AppState, MAX_AUTH_TOKEN_BYTES, SESSION_COOKIE_NAME};
 
 const HEADER_SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
-
-/// Maximum accepted byte length for bearer tokens, session cookies, and WS tickets.
-const MAX_AUTH_TOKEN_BYTES: usize = 256;
 
 pub struct AuthContext {
     pub user: User,

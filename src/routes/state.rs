@@ -43,8 +43,8 @@ pub const HEADER_X_AUTH_MODE: HeaderName = HeaderName::from_static("x-auth-mode"
 /// Minimum elapsed time before persisting another `last_seen_at` touch to Postgres + `db-engine`.
 pub const DEFAULT_SESSION_TOUCH_INTERVAL: time::Duration = time::Duration::minutes(5);
 
-/// Maximum accepted byte length for WS tickets.
-const MAX_AUTH_TOKEN_BYTES: usize = 256;
+/// Maximum accepted byte length for bearer tokens, session cookies, and WS tickets.
+pub(super) const MAX_AUTH_TOKEN_BYTES: usize = 256;
 
 struct WsTicketEntry {
     user: User,

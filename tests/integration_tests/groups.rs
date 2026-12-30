@@ -762,21 +762,9 @@ async fn group_chat_encryption_at_rest_and_startup_backfill_parity() {
     };
     use messenger_server::models::AttachmentMeta;
 
-    let base_db_url = base_database_url();
-    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
-    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
-
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&admin_url)
-        .await
-        .expect("connect to postgres admin db");
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin_pool)
-        .await
-        .expect("create isolated test db");
-    admin_pool.close().await;
-    let _db_guard = DbGuard { admin_url, db_name };
+    let isolated = create_isolated_pg_db().await;
+    let test_db_url = isolated.db_url;
+    let _db_guard = isolated.guard;
 
     let tempdir = tempfile::tempdir().expect("tempdir");
     let custom_db_path = tempdir.path().join("encrypted_groups.db");

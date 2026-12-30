@@ -7,6 +7,9 @@ use serde::Serialize;
 use crate::models::{Attachment, sha256_hex, utc_now_micros};
 use crate::storage::{DiscrepancyEvent, DiscrepancyKind, StorageResult};
 
+/// Maximum serialized size of a single value snapshot kept in telemetry or audit
+/// output. Larger snapshots are replaced by a truncated preview, bounding the RAM
+/// held by `recent_discrepancies` to roughly `max_discrepancies * 2 * 2 KiB`.
 pub const MAX_SNAPSHOT_BYTES: usize = 2 * 1024;
 
 /// Maximum number of discrepancies returned by a single full audit. Anything
@@ -199,6 +202,7 @@ pub(super) fn verify_read<T: PartialEq + Serialize>(
     }
 }
 
+/// Recursively redacts sensitive fields (`token`, `body`, `password_hash`) from a JSON value.
 pub fn sanitize_value(value: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match value {

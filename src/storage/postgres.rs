@@ -154,7 +154,7 @@ impl PostgresStore {
         Ok(row.map(row_to_user_credentials))
     }
 
-    /// Atomically verifies that `caller_token_hash` is still an active, unexpired session
+    /// Atomically verifies that `current_token_hash` is still an active, unexpired session
     /// for `user_id` and that `users.password_hash` still equals `expected_password_hash`,
     /// then updates `users.password_hash`, revokes all existing sessions for `user_id`, and
     /// optionally inserts a rotated replacement session inside a single PostgreSQL transaction.
@@ -191,7 +191,7 @@ impl PostgresStore {
              WHERE id = $1 AND password_hash = $3",
         )
         .bind(user_id)
-        .bind(&new_password_hash)
+        .bind(new_password_hash)
         .bind(expected_password_hash)
         .execute(&mut *tx)
         .await?;

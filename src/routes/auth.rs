@@ -629,7 +629,7 @@ pub(super) async fn change_password(
             user_id: auth.user.id,
             current_token_hash: &auth.token_hash,
             expected_password_hash: &expected_password_hash,
-            new_password_hash,
+            new_password_hash: &new_password_hash,
             new_session: rotated.as_ref().map(|(_, s)| s),
             now,
             idle_cutoff,

@@ -322,7 +322,7 @@ impl MirroredStore {
         .await
     }
 
-    /// Atomically verifies `caller_token_hash` (active and unexpired) and
+    /// Atomically verifies `current_token_hash` (active and unexpired) and
     /// `expected_password_hash`, updates `user_id`'s password hash, deletes all existing
     /// sessions for `user_id`, and optionally inserts `new_session` in a single PostgreSQL
     /// transaction and a single `db-engine` `WriteBatch` under `lock_user(user_id)`.
@@ -337,7 +337,7 @@ impl MirroredStore {
         let user_id = params.user_id;
         let caller_token_hash = params.current_token_hash.to_string();
         let expected_password_hash = params.expected_password_hash.to_string();
-        let new_password_hash = params.new_password_hash;
+        let new_password_hash = params.new_password_hash.to_string();
         let new_session = params.new_session.map(normalize_session_for_storage);
         let now = truncate_to_utc_micros(params.now);
         let idle_cutoff = params.idle_cutoff.map(truncate_to_utc_micros);
@@ -357,7 +357,7 @@ impl MirroredStore {
                     user_id,
                     current_token_hash: &caller_token_hash,
                     expected_password_hash: &expected_password_hash,
-                    new_password_hash: new_password_hash.clone(),
+                    new_password_hash: &new_password_hash,
                     new_session: new_session.as_ref(),
                     now,
                     idle_cutoff,

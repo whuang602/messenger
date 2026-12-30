@@ -1,4 +1,9 @@
 mod keys;
+/// Synchronous domain operations against `db-engine` v0.2.
+///
+/// Write operations run exclusively on the FIFO worker thread and commit via atomic
+/// single-frame `WriteBatch` calls; read operations run concurrently against the
+/// shared `&Engine` handle via `spawn_blocking`.
 pub(crate) mod ops;
 
 use std::panic::AssertUnwindSafe;
@@ -1319,11 +1324,6 @@ fn worker_loop(
     let _ = exited_tx.send(());
 }
 
-/// Synchronous domain operations against `db-engine` v0.2.
-///
-/// Write operations run exclusively on the FIFO worker thread and commit via atomic
-/// single-frame `WriteBatch` calls; read operations run concurrently against the
-/// shared `&Engine` handle via `spawn_blocking`.
 #[cfg(test)]
 mod tests {
     use super::*;

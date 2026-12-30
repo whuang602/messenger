@@ -504,21 +504,9 @@ async fn encryption_at_rest_protects_messages_and_attachments_across_both_dbs_an
     use messenger_server::models::sha256_hex;
     use sqlx::Row;
 
-    let base_db_url = base_database_url();
-    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
-    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
-
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&admin_url)
-        .await
-        .unwrap();
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
-    admin_pool.close().await;
-    let _db_guard = DbGuard { admin_url, db_name };
+    let isolated = create_isolated_pg_db().await;
+    let test_db_url = isolated.db_url;
+    let _db_guard = isolated.guard;
 
     let tempdir = tempfile::tempdir().unwrap();
     let custom_db_path = tempdir.path().join("encrypted_custom.db");
@@ -917,21 +905,9 @@ async fn migrate_purges_pre_v4_custom_db_sessions_and_keeps_audit_in_sync() {
     use messenger_server::crypto;
     use messenger_server::models::{Session, User, utc_now_micros};
 
-    let base_db_url = base_database_url();
-    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
-    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
-
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&admin_url)
-        .await
-        .expect("connect to postgres admin db");
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin_pool)
-        .await
-        .expect("create isolated test db");
-    admin_pool.close().await;
-    let _db_guard = DbGuard { admin_url, db_name };
+    let isolated = create_isolated_pg_db().await;
+    let test_db_url = isolated.db_url;
+    let _db_guard = isolated.guard;
 
     let tempdir = tempfile::tempdir().expect("tempdir for custom db");
     let custom_db_path = tempdir.path().join("pre_v4_custom.db");
@@ -1076,21 +1052,9 @@ async fn migrate_v7_upgrades_pre_v7_postgres_and_raw_custom_db_in_sync() {
     use messenger_server::crypto;
     use messenger_server::models::{User, UserCredentials, utc_now_micros};
 
-    let base_db_url = base_database_url();
-    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
-    let (admin_url, test_db_url) = derive_db_urls(&base_db_url, &db_name);
-
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&admin_url)
-        .await
-        .expect("connect to postgres admin db");
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin_pool)
-        .await
-        .expect("create isolated test db");
-    admin_pool.close().await;
-    let _db_guard = DbGuard { admin_url, db_name };
+    let isolated = create_isolated_pg_db().await;
+    let test_db_url = isolated.db_url;
+    let _db_guard = isolated.guard;
 
     // Copy migrations 0001..=0006 into a temp dir so PG starts at the exact pre-v7 schema.
     let mig_dir = tempfile::tempdir().expect("temp migrations dir");
