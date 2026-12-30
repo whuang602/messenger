@@ -64,11 +64,33 @@ PG_IMAGE="${PG_IMAGE:-docker.io/library/postgres:16-alpine@sha256:e7642ac3e515e2
 DISTROBOX_NAME="${DISTROBOX_NAME:-messenger}"
 DISTROBOX_IMAGE="${DISTROBOX_IMAGE:-docker.io/library/debian:13}"
 DATABASE_URL="${DATABASE_URL:-postgres://${PG_USER}:${PG_PASSWORD}@${PG_HOST}:${PG_PORT}/${PG_DB}}"
-MESSENGER_BIND_ADDR="${MESSENGER_BIND_ADDR:-127.0.0.1:${PORT:-8080}}"
 CUSTOM_DB_PATH="${CUSTOM_DB_PATH:-${REPO_ROOT}/messenger_custom.db}"
 
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
+
+resolve_default_bind_addr() {
+  local raw_bind="${MESSENGER_BIND_ADDR:-}"
+  raw_bind="${raw_bind#"${raw_bind%%[![:space:]]*}"}"
+  raw_bind="${raw_bind%"${raw_bind##*[![:space:]]}"}"
+  if [[ -n "$raw_bind" ]]; then
+    MESSENGER_BIND_ADDR="$raw_bind"
+    return 0
+  fi
+
+  local raw_port="${PORT:-}"
+  raw_port="${raw_port#"${raw_port%%[![:space:]]*}"}"
+  raw_port="${raw_port%"${raw_port##*[![:space:]]}"}"
+  if [[ -n "$raw_port" ]]; then
+    validate_port "$raw_port" "PORT"
+    PORT="$raw_port"
+    MESSENGER_BIND_ADDR="127.0.0.1:${raw_port}"
+    return 0
+  fi
+
+  MESSENGER_BIND_ADDR="127.0.0.1:8080"
+}
+resolve_default_bind_addr
 
 usage() {
   cat <<EOF
@@ -105,7 +127,8 @@ Environment overrides:
   DISTROBOX_NAME         Distrobox container name for --target=steamos (default: messenger)
   DISTROBOX_IMAGE        Distrobox container image (default: docker.io/library/debian:13)
   CLI_INSTALL_DIR        Directory for the \`messenger\` CLI wrapper (default: ~/.local/bin)
-  MESSENGER_BIND_ADDR    Bind address when using --start (default: 127.0.0.1:8080)
+  MESSENGER_BIND_ADDR    Bind address when using --start (default: 127.0.0.1:<PORT or 8080>)
+  PORT                   Fallback port (1-65535) when MESSENGER_BIND_ADDR is unset (default: 8080)
   CUSTOM_DB_PATH         Path to mirrored db-engine file (default: ./messenger_custom.db)
   TLS_CERT_PATH          Optional TLS certificate path (enables https:// log output in --start)
   TLS_KEY_PATH           Optional TLS private key path
@@ -939,11 +962,6 @@ SQL
     die "Failed to authenticate as PostgreSQL role '${PG_USER}' on ${PG_HOST}:${PG_PORT}/${PG_DB} (if the role already existed with a different password, it was not overwritten; export PG_PASSWORD or DATABASE_URL, or check pg_hba.conf)."
   fi
   ok "Native PostgreSQL ready at ${PG_HOST}:${PG_PORT}/${PG_DB}"
-}
-
-validate_port() {
-  local port="$1"
-  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die "Invalid PG_PORT value: '${port}' (expected 1-65535)"
 }
 
 validate_pg_host() {

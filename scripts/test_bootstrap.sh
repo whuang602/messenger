@@ -1297,11 +1297,12 @@ test_common_guards_and_runtime_env_exports() {
   dir="$(make_case_dir guards_env)"
   mkdir -p "${dir}/repo/target/debug" "${dir}/outside"
 
-  # 9a. is_managed_cli_path rejects unmanaged symlinks outside REPO_ROOT, accepts symlinks inside REPO_ROOT
+  # 9a. is_managed_cli_path rejects external & .. traversal symlinks, accepts symlinks inside REPO_ROOT (including trailing /)
   printf '#!/usr/bin/env bash\necho ok\n' > "${dir}/repo/target/debug/messenger"
   printf '#!/usr/bin/env bash\necho external\n' > "${dir}/outside/messenger"
   ln -s "${dir}/repo/target/debug/messenger" "${dir}/inside_link"
   ln -s "${dir}/outside/messenger" "${dir}/outside_link"
+  ln -s "${dir}/repo/../outside/messenger" "${dir}/traversal_link"
 
   local rc=0
   (
@@ -1309,10 +1310,10 @@ test_common_guards_and_runtime_env_exports() {
     # shellcheck source=/dev/null
     source "$BOOTSTRAP"
     # shellcheck disable=SC2034
-    REPO_ROOT="${dir}/repo"
+    REPO_ROOT="${dir}/repo/"
     is_managed_cli_path "${dir}/inside_link"
   ) || rc=$?
-  assert_eq "0" "$rc" "is_managed_cli_path accepts symlink pointing inside REPO_ROOT"
+  assert_eq "0" "$rc" "is_managed_cli_path accepts symlink inside REPO_ROOT even with trailing slash"
 
   rc=0
   (
@@ -1324,6 +1325,17 @@ test_common_guards_and_runtime_env_exports() {
     is_managed_cli_path "${dir}/outside_link"
   ) || rc=$?
   assert_eq "1" "$rc" "is_managed_cli_path rejects symlink pointing outside REPO_ROOT"
+
+  rc=0
+  (
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    # shellcheck disable=SC2034
+    REPO_ROOT="${dir}/repo"
+    is_managed_cli_path "${dir}/traversal_link"
+  ) || rc=$?
+  assert_eq "1" "$rc" "is_managed_cli_path rejects symlink with .. traversal segment"
 
   # 9b. validate_cli_install_dir rejects system directories and accepts user-local paths
   local sys_dir
@@ -1346,14 +1358,14 @@ test_common_guards_and_runtime_env_exports() {
   ) || rc=$?
   assert_eq "0" "$rc" "validate_cli_install_dir accepts user-local directory"
 
-  # 9c. PORT sets default MESSENGER_BIND_ADDR (not shadowed by 127.0.0.1:8080) and runtime env vars export cleanly
+  # 9c. PORT trimming/validation parity with src/config.rs & runtime env var exports
   local out=""
   # shellcheck disable=SC2034
   out="$(
     unset MESSENGER_BIND_ADDR PORT MIRROR_MODE MAX_MESSAGES_PER_MINUTE MAX_ATTACHMENTS_PER_MINUTE \
       MAX_TOTAL_ATTACHMENT_BYTES SECURE_COOKIES SESSION_IDLE_TTL_DAYS PG_MAX_CONNECTIONS \
       MAX_DISCREPANCY_LOG MIRROR_BACKFILL_ON_START
-    PORT="9090"
+    PORT=" 9090 "
     MIRROR_MODE="async"
     MAX_MESSAGES_PER_MINUTE="240"
     MAX_ATTACHMENTS_PER_MINUTE="60"
@@ -1373,8 +1385,8 @@ test_common_guards_and_runtime_env_exports() {
       "${SESSION_IDLE_TTL_DAYS:-}" "${PG_MAX_CONNECTIONS:-}" "${MAX_DISCREPANCY_LOG:-}" \
       "${MIRROR_BACKFILL_ON_START:-}"'
   )"
-  assert_contains "$out" "BIND=127.0.0.1:9090" "PORT sets default MESSENGER_BIND_ADDR when unset"
-  assert_contains "$out" "PORT=9090" "PORT exported to child process"
+  assert_contains "$out" "BIND=127.0.0.1:9090" "whitespace-padded PORT trims and sets default MESSENGER_BIND_ADDR"
+  assert_contains "$out" "PORT=9090" "trimmed PORT exported to child process"
   assert_contains "$out" "MIRROR=async" "MIRROR_MODE exported to child process"
   assert_contains "$out" "MSG=240" "MAX_MESSAGES_PER_MINUTE exported to child process"
   assert_contains "$out" "ATT=60" "MAX_ATTACHMENTS_PER_MINUTE exported to child process"
@@ -1385,11 +1397,35 @@ test_common_guards_and_runtime_env_exports() {
   assert_contains "$out" "DISC=500" "MAX_DISCREPANCY_LOG exported to child process"
   assert_contains "$out" "BACKFILL=false" "MIRROR_BACKFILL_ON_START exported to child process"
 
-  # Explicit MESSENGER_BIND_ADDR still takes precedence over PORT
+  # PORT=0 rejected when MESSENGER_BIND_ADDR is unset (matching src/config.rs)
+  rc=0
+  out="$(
+    unset MESSENGER_BIND_ADDR
+    PORT="0"
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP" 2>&1
+  )" || rc=$?
+  assert_eq "1" "$rc" "PORT=0 rejected when MESSENGER_BIND_ADDR is unset"
+  assert_contains "$out" "Invalid PORT value" "PORT=0 prints clear diagnostic"
+
+  # Whitespace-only PORT falls back cleanly to 127.0.0.1:8080
+  # shellcheck disable=SC2034
+  out="$(
+    unset MESSENGER_BIND_ADDR
+    PORT="   "
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    printf 'BIND=%s\n' "$MESSENGER_BIND_ADDR"
+  )"
+  assert_contains "$out" "BIND=127.0.0.1:8080" "whitespace-only PORT falls back to 127.0.0.1:8080"
+
+  # Explicit MESSENGER_BIND_ADDR still takes precedence over PORT (even PORT=0)
   # shellcheck disable=SC2034
   out="$(
     MESSENGER_BIND_ADDR="0.0.0.0:7070"
-    PORT="9090"
+    PORT="0"
     export BOOTSTRAP_SOURCE_ONLY=1
     # shellcheck source=/dev/null
     source "$BOOTSTRAP"
@@ -1398,7 +1434,27 @@ test_common_guards_and_runtime_env_exports() {
   )"
   assert_contains "$out" "BIND=0.0.0.0:7070" "explicit MESSENGER_BIND_ADDR takes precedence over PORT"
 
-  pass "Common CLI guards, PORT/MESSENGER_BIND_ADDR precedence, and runtime env var exports"
+  # 9d. run_docker_compose dispatches both 'docker compose' and legacy 'docker-compose'
+  write_stub "${dir}/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+printf 'docker:%s\n' "$*"
+EOF
+  write_stub "${dir}/bin/docker-compose" <<'EOF'
+#!/usr/bin/env bash
+printf 'docker-compose:%s\n' "$*"
+EOF
+  out="$(
+    export PATH="${dir}/bin:/usr/bin:/bin"
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    run_docker_compose "docker compose" up -d postgres
+    run_docker_compose "docker-compose" down -v
+  )"
+  assert_contains "$out" "docker:compose up -d postgres" "run_docker_compose dispatches docker compose plugin"
+  assert_contains "$out" "docker-compose:down -v" "run_docker_compose dispatches legacy docker-compose"
+
+  pass "Common CLI guards, PORT/MESSENGER_BIND_ADDR precedence, compose dispatch, and runtime env exports"
 }
 
 main() {

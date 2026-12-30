@@ -72,6 +72,11 @@ validate_container_name() {
   [[ "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "Unsafe ${label} value: '${value}'"
 }
 
+validate_port() {
+  local port="$1" label="${2:-PG_PORT}"
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die "Invalid ${label} value: '${port}' (expected 1-65535)"
+}
+
 validate_cli_install_dir() {
   local dir="$1"
   [[ -n "$dir" ]] || die "CLI_INSTALL_DIR cannot be empty."
@@ -120,9 +125,10 @@ file_has_managed_cli_marker() {
 is_managed_cli_path() {
   local cli_path="$1"
   if [[ -L "$cli_path" ]]; then
-    local link_target=""
+    local link_target="" repo_root="${REPO_ROOT:-}"
+    repo_root="${repo_root%/}"
     link_target="$(readlink "$cli_path" 2>/dev/null || true)"
-    [[ -n "${REPO_ROOT:-}" && "$link_target" == "${REPO_ROOT}/"* ]]
+    [[ -n "$repo_root" && "$link_target" == "${repo_root}/"* && "/${link_target}/" != *"/../"* ]]
     return $?
   fi
   file_has_managed_cli_marker "$cli_path"
