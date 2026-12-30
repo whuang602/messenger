@@ -2,8 +2,9 @@
 # Fresh-machine bootstrap script for messenger-server, the Rust CLI, and the web client.
 #
 # Installs/verifies required toolchains (Git, C compiler, Rust >= 1.89, Node.js >= 22.18),
-# provisions PostgreSQL (Docker Compose or native), builds web/dist and Rust binaries,
-# and optionally starts the server immediately.
+# provisions PostgreSQL (Docker Compose, rootless Podman, or native), supports immutable
+# Linux / SteamOS via Podman + Distrobox, builds web/dist and Rust binaries, and optionally
+# starts the server immediately.
 #
 # Usage:
 #   ./scripts/bootstrap.sh [OPTIONS]
@@ -26,13 +27,31 @@ NODESOURCE_APT_KEY_FPR="6F71F525282841EEDAF851B42F59B5F99B1BE0B4"
 NODESOURCE_RPM_KEY_URL="https://rpm.nodesource.com/gpgkey/ns-operations-public.key"
 NODESOURCE_RPM_KEY_FPR="242B813831AF09562B6C46F76B88DA4E3AF28A14"
 
-PG_MODE="auto"       # auto | docker | native | skip
+TARGET_MODE="auto"   # auto | linux | pi | steamos | macos
+TARGET=""            # resolved target: linux | pi | steamos | macos
+DETECTED_TARGET=""
+TARGET_EXPLICIT=0
+OS=""
+PKG_MGR=""
+
+PG_MODE="auto"       # auto | docker | podman | native | skip
+PG_EXPLICIT=0
 BUILD_WEB=1
 RELEASE_MODE=0
+RELEASE_EXPLICIT=0
 START_SERVER=0
 INSTALL_CLI=0
 CHECK_ONLY=0
 YES_MODE=0
+BOOTSTRAP_IN_DISTROBOX="${BOOTSTRAP_IN_DISTROBOX:-0}"
+
+# System probe paths (overridable for automated shell tests).
+OS_RELEASE_FILE="${BOOTSTRAP_OS_RELEASE_FILE:-/etc/os-release}"
+PROC_MOUNTS_FILE="${BOOTSTRAP_PROC_MOUNTS_FILE:-/proc/mounts}"
+DT_MODEL_FILE="${BOOTSTRAP_DT_MODEL_FILE:-/proc/device-tree/model}"
+SYS_DT_MODEL_FILE="${BOOTSTRAP_SYS_DT_MODEL_FILE:-/sys/firmware/devicetree/base/model}"
+DOCKERENV_FILE="${BOOTSTRAP_DOCKERENV_FILE:-/.dockerenv}"
+CONTAINERENV_FILE="${BOOTSTRAP_CONTAINERENV_FILE:-/run/.containerenv}"
 
 # Default local dev database settings (matches docker-compose.yml).
 PG_USER="${PG_USER:-messenger}"
@@ -40,6 +59,11 @@ PG_PASSWORD="${PG_PASSWORD:-messenger_dev_password}"
 PG_DB="${PG_DB:-messenger}"
 PG_HOST="${PG_HOST:-localhost}"
 PG_PORT="${PG_PORT:-5432}"
+PG_CONTAINER_NAME="${PG_CONTAINER_NAME:-messenger-postgres}"
+PG_VOLUME_NAME="${PG_VOLUME_NAME:-messenger-pgdata}"
+PG_IMAGE="${PG_IMAGE:-docker.io/library/postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93}"
+DISTROBOX_NAME="${DISTROBOX_NAME:-messenger}"
+DISTROBOX_IMAGE="${DISTROBOX_IMAGE:-docker.io/library/debian:13}"
 DATABASE_URL="${DATABASE_URL:-postgres://${PG_USER}:${PG_PASSWORD}@${PG_HOST}:${PG_PORT}/${PG_DB}}"
 MESSENGER_BIND_ADDR="${MESSENGER_BIND_ADDR:-127.0.0.1:8080}"
 CUSTOM_DB_PATH="${CUSTOM_DB_PATH:-${REPO_ROOT}/messenger_custom.db}"
@@ -69,53 +93,89 @@ Usage:
   ./scripts/bootstrap.sh [OPTIONS]
 
 Options:
-  --pg=<mode>       PostgreSQL setup mode: auto (default), docker, native, or skip
+  --target=<mode>   Target machine profile: auto (default), linux, pi, steamos, or macos
+  --pg=<mode>       PostgreSQL setup mode: auto (default), docker, podman, native, or skip
   --no-web          Skip Node.js check and web/ frontend build
   --release         Build optimized release binaries (target/release/*)
   --install-cli     Also install the \`messenger\` CLI into ~/.cargo/bin
   --start           Start messenger-server immediately after setup finishes
   --check           Check installed dependencies only (make no changes)
-  -y, --yes         Non-interactive package installs (pass -y/--noconfirm to apt/dnf/pacman)
+  -y, --yes         Non-interactive installs (skip target prompt; pass -y/--noconfirm)
   -h, --help        Show this help text
+
+Target profiles:
+  linux             Standard writable Linux (auto Postgres: Docker -> Podman -> native)
+  pi                Raspberry Pi / Debian server (defaults: --pg=native --release)
+  steamos           Steam Deck / immutable Linux (defaults: --pg=podman + Debian 13 Distrobox)
+  macos             macOS Homebrew host (auto Postgres: Docker -> Podman -> Homebrew)
 
 Environment overrides:
   DATABASE_URL           Full PostgreSQL URL (default: postgres://messenger:...@localhost:5432/messenger)
-  PG_USER / PG_PASSWORD  Local PostgreSQL credentials (used for Docker Compose & native Postgres provisioning)
-  PG_DB / PG_PORT        Local PostgreSQL database name and port
+  PG_USER / PG_PASSWORD  Local PostgreSQL credentials (Docker, Podman, and native provisioning)
+  PG_DB / PG_PORT        Local PostgreSQL database name and port (default: messenger / 5432)
+  PG_CONTAINER_NAME      Podman Postgres container name (default: messenger-postgres)
+  PG_VOLUME_NAME         Podman Postgres named volume (default: messenger-pgdata)
+  PG_IMAGE               Podman Postgres image (default: digest-pinned postgres:16-alpine)
+  DISTROBOX_NAME         Distrobox container name for --target=steamos (default: messenger)
+  DISTROBOX_IMAGE        Distrobox container image (default: docker.io/library/debian:13)
   MESSENGER_BIND_ADDR    Bind address when using --start (default: 127.0.0.1:8080)
   CUSTOM_DB_PATH         Path to mirrored db-engine file (default: ./messenger_custom.db)
+  TLS_CERT_PATH          Optional TLS certificate path (enables https:// log output in --start)
+  TLS_KEY_PATH           Optional TLS private key path
   ADMIN_TOKEN            Optional admin bearer token for /api/v1/storage/* endpoints
   ALLOWED_ORIGINS        Optional comma-separated CORS origin allowlist
 
 Examples:
-  ./scripts/bootstrap.sh                      # Install deps, start Postgres, build everything
-  ./scripts/bootstrap.sh --start              # Same, then launch server + web UI on :8080
-  ./scripts/bootstrap.sh --pg=native --release --start   # Bare-metal / Raspberry Pi setup
-  ./scripts/bootstrap.sh --check              # Verify toolchain status without installing
+  ./scripts/bootstrap.sh                                # Interactive target picker on TTY, install & build
+  ./scripts/bootstrap.sh --start                        # Build and launch server + web UI on :8080
+  ./scripts/bootstrap.sh --target=pi --start            # Raspberry Pi (native Postgres + release build)
+  ./scripts/bootstrap.sh --target=steamos --start       # Steam Deck / immutable Linux (Podman + Distrobox)
+  ./scripts/bootstrap.sh --pg=podman --start            # Any Linux host using rootless Podman Postgres
+  ./scripts/bootstrap.sh --check                        # Verify prerequisites without making changes
 EOF
 }
 
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --target=*)
+        TARGET_MODE="${1#--target=}"
+        TARGET_EXPLICIT=1
+        case "$TARGET_MODE" in
+          auto|linux|pi|steamos|macos) ;;
+          *) die "Invalid --target mode '$TARGET_MODE' (expected auto, linux, pi, steamos, or macos)" ;;
+        esac
+        ;;
+      --target)
+        [[ $# -ge 2 ]] || die "Missing value for --target"
+        shift
+        TARGET_MODE="$1"
+        TARGET_EXPLICIT=1
+        case "$TARGET_MODE" in
+          auto|linux|pi|steamos|macos) ;;
+          *) die "Invalid --target mode '$TARGET_MODE' (expected auto, linux, pi, steamos, or macos)" ;;
+        esac
+        ;;
       --pg=*)
         PG_MODE="${1#--pg=}"
+        PG_EXPLICIT=1
         case "$PG_MODE" in
-          auto|docker|native|skip) ;;
-          *) die "Invalid --pg mode '$PG_MODE' (expected auto, docker, native, or skip)" ;;
+          auto|docker|podman|native|skip) ;;
+          *) die "Invalid --pg mode '$PG_MODE' (expected auto, docker, podman, native, or skip)" ;;
         esac
         ;;
       --pg)
         [[ $# -ge 2 ]] || die "Missing value for --pg"
         shift
         PG_MODE="$1"
+        PG_EXPLICIT=1
         case "$PG_MODE" in
-          auto|docker|native|skip) ;;
-          *) die "Invalid --pg mode '$PG_MODE' (expected auto, docker, native, or skip)" ;;
+          auto|docker|podman|native|skip) ;;
+          *) die "Invalid --pg mode '$PG_MODE' (expected auto, docker, podman, native, or skip)" ;;
         esac
         ;;
       --no-web)      BUILD_WEB=0 ;;
-      --release)     RELEASE_MODE=1 ;;
+      --release)     RELEASE_MODE=1; RELEASE_EXPLICIT=1 ;;
       --install-cli) INSTALL_CLI=1 ;;
       --start)       START_SERVER=1 ;;
       --check)       CHECK_ONLY=1 ;;
@@ -128,6 +188,12 @@ parse_args() {
 }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+prepend_local_bin() {
+  if [[ -d "${HOME}/.local/bin" && ":$PATH:" != *":${HOME}/.local/bin:"* ]]; then
+    export PATH="${HOME}/.local/bin:${PATH}"
+  fi
+}
 
 detect_os() {
   OS="$(uname -s)"
@@ -152,6 +218,185 @@ detect_os() {
       ;;
     *)
       PKG_MGR="unknown"
+      ;;
+  esac
+}
+
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+in_container() {
+  [[ -f "$DOCKERENV_FILE" || -f "$CONTAINERENV_FILE" || -n "${CONTAINER_ID:-}" || "$BOOTSTRAP_IN_DISTROBOX" == "1" ]]
+}
+
+is_raspberry_pi() {
+  local model_file model="" model_lc=""
+  for model_file in "$DT_MODEL_FILE" "$SYS_DT_MODEL_FILE"; do
+    if [[ -r "$model_file" ]]; then
+      model="$(tr -d '\0' < "$model_file" 2>/dev/null || true)"
+      model_lc="$(to_lower "$model")"
+      if [[ "$model_lc" == *"raspberry pi"* ]]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+is_immutable_os_release() {
+  [[ -r "$OS_RELEASE_FILE" ]] || return 1
+  local id="" variant_id=""
+  id="$(awk -F= '$1 == "ID" { gsub(/"|\047|\r/, "", $2); gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print tolower($2); exit }' "$OS_RELEASE_FILE" 2>/dev/null || true)"
+  variant_id="$(awk -F= '$1 == "VARIANT_ID" { gsub(/"|\047|\r/, "", $2); gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print tolower($2); exit }' "$OS_RELEASE_FILE" 2>/dev/null || true)"
+  case "$id" in
+    steamos|bazzite|silverblue|kinoite|fedora-atomic|microos|opensuse-microos)
+      return 0
+      ;;
+  esac
+  case "$variant_id" in
+    steamos|bazzite|silverblue|kinoite|sericea|onyx|aurora|bluefin)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+is_root_readonly() {
+  [[ -r "$PROC_MOUNTS_FILE" ]] || return 1
+  awk '
+    $2 == "/" { opts = $4; found = 1 }
+    END {
+      if (!found) exit 1
+      n = split(opts, arr, ",")
+      for (i = 1; i <= n; i++) {
+        if (arr[i] == "ro") exit 0
+      }
+      exit 1
+    }
+  ' "$PROC_MOUNTS_FILE" 2>/dev/null
+}
+
+detect_target() {
+  if [[ "$OS" == "Darwin" ]]; then
+    DETECTED_TARGET="macos"
+    return 0
+  fi
+
+  if [[ "$OS" == "Linux" ]]; then
+    if ! in_container && (is_immutable_os_release || is_root_readonly); then
+      DETECTED_TARGET="steamos"
+      return 0
+    fi
+    if is_raspberry_pi; then
+      DETECTED_TARGET="pi"
+      return 0
+    fi
+  fi
+
+  DETECTED_TARGET="linux"
+}
+
+target_display_name() {
+  case "$1" in
+    linux)   printf 'Standard Linux' ;;
+    pi)      printf 'Raspberry Pi / Debian server' ;;
+    steamos) printf 'Steam Deck / Immutable Linux' ;;
+    macos)   printf 'macOS' ;;
+    *)       printf '%s' "$1" ;;
+  esac
+}
+
+target_default_number() {
+  case "$1" in
+    linux)   printf '1' ;;
+    pi)      printf '2' ;;
+    steamos) printf '3' ;;
+    macos)   printf '4' ;;
+    *)       printf '1' ;;
+  esac
+}
+
+prompt_target_selection() {
+  local default_num default_label choice="" choice_lc=""
+  default_num="$(target_default_number "$DETECTED_TARGET")"
+  default_label="$(target_display_name "$DETECTED_TARGET")"
+
+  printf '\nSelect your target machine [detected: %s]:\n' "$default_label"
+  printf '  1) Standard Linux (Ubuntu/Debian, Fedora, Arch)\n'
+  printf '  2) Raspberry Pi / Debian server (native Postgres + release build)\n'
+  printf '  3) Steam Deck / Immutable Linux (Podman Postgres + Distrobox container)\n'
+  printf '  4) macOS (Homebrew)\n'
+
+  while true; do
+    printf 'Choice [%s]: ' "$default_num"
+    if ! IFS= read -r choice; then
+      printf '\n'
+      TARGET="$DETECTED_TARGET"
+      return 0
+    fi
+    # Trim surrounding whitespace.
+    choice="${choice#"${choice%%[![:space:]]*}"}"
+    choice="${choice%"${choice##*[![:space:]]}"}"
+    choice_lc="$(to_lower "$choice")"
+    case "$choice_lc" in
+      "")
+        TARGET="$DETECTED_TARGET"
+        return 0
+        ;;
+      1|linux)
+        TARGET="linux"
+        return 0
+        ;;
+      2|pi)
+        TARGET="pi"
+        return 0
+        ;;
+      3|steamos)
+        TARGET="steamos"
+        return 0
+        ;;
+      4|macos)
+        TARGET="macos"
+        return 0
+        ;;
+      *)
+        warn "Invalid choice '${choice}'. Enter 1, 2, 3, or 4 (or press Enter for ${default_num})."
+        ;;
+    esac
+  done
+}
+
+select_target() {
+  if [[ "$TARGET_EXPLICIT" -eq 1 ]]; then
+    if [[ "$TARGET_MODE" == "auto" ]]; then
+      TARGET="$DETECTED_TARGET"
+    else
+      TARGET="$TARGET_MODE"
+    fi
+  elif [[ "$YES_MODE" -eq 0 && "$CHECK_ONLY" -eq 0 && "$BOOTSTRAP_IN_DISTROBOX" != "1" && -t 0 && -t 1 ]]; then
+    prompt_target_selection
+  else
+    TARGET="$DETECTED_TARGET"
+  fi
+}
+
+apply_target_defaults() {
+  case "$TARGET" in
+    pi)
+      if [[ "$PG_EXPLICIT" -eq 0 ]]; then
+        PG_MODE="native"
+      fi
+      if [[ "$RELEASE_EXPLICIT" -eq 0 ]]; then
+        RELEASE_MODE=1
+      fi
+      ;;
+    steamos)
+      if [[ "$PG_EXPLICIT" -eq 0 ]]; then
+        PG_MODE="podman"
+      fi
+      ;;
+    linux|macos)
       ;;
   esac
 }
@@ -748,28 +993,161 @@ SQL
   ok "Native PostgreSQL ready at ${PG_HOST}:${PG_PORT}/${PG_DB}"
 }
 
+podman_ready() {
+  have podman && podman info >/dev/null 2>&1
+}
+
+validate_container_name() {
+  local label="$1" value="$2"
+  [[ "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "Unsafe ${label} value: '${value}'"
+}
+
+validate_port() {
+  local port="$1"
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die "Invalid PG_PORT value: '${port}' (expected 1-65535)"
+}
+
+validate_pg_host() {
+  local host="$1"
+  [[ "$host" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$ ]] || die "Unsafe PG_HOST value: '${host}'"
+}
+
+validate_pg_identifiers() {
+  [[ "$PG_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || die "Unsafe PG_USER identifier: $PG_USER"
+  [[ "$PG_DB" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]   || die "Unsafe PG_DB identifier: $PG_DB"
+}
+
+validate_image_ref() {
+  local label="$1" value="$2"
+  [[ "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]*$ ]] || die "Unsafe ${label} value: '${value}'"
+}
+
+wait_for_podman_postgres() {
+  local tries=30 psql_err="" last_err=""
+  info "Waiting for Podman PostgreSQL container '${PG_CONTAINER_NAME}' at 127.0.0.1:${PG_PORT}..."
+  for _ in $(seq 1 "$tries"); do
+    # Probe TCP (-h 127.0.0.1) so we don't race against postgres:16-alpine's temporary Unix-socket-only initdb instance.
+    if podman exec "$PG_CONTAINER_NAME" pg_isready -h 127.0.0.1 -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
+      if psql_err="$(PGPASSWORD="$PG_PASSWORD" podman exec -e PGPASSWORD "$PG_CONTAINER_NAME" \
+        psql -h 127.0.0.1 -U "$PG_USER" -d "$PG_DB" -c "SELECT 1;" 2>&1 >/dev/null)"; then
+        ok "Podman PostgreSQL ready at 127.0.0.1:${PG_PORT}/${PG_DB}"
+        return 0
+      fi
+      last_err="$psql_err"
+      # Fail fast on definitive credential/role/database mismatches; retry transient startup errors.
+      if [[ "$psql_err" == *"password authentication failed"* \
+         || "$psql_err" == *"authentication failed"* \
+         || "$psql_err" == *"role \""*"\" does not exist"* \
+         || "$psql_err" == *"database \""*"\" does not exist"* ]]; then
+        die "Podman PostgreSQL '${PG_CONTAINER_NAME}' is running, but authentication failed for user '${PG_USER}' / db '${PG_DB}'. If volume '${PG_VOLUME_NAME}' already existed with different credentials, export matching PG_USER/PG_PASSWORD/PG_DB or DATABASE_URL."
+      fi
+    fi
+    sleep 1
+  done
+  if [[ -n "$last_err" ]]; then
+    die "Podman PostgreSQL container '${PG_CONTAINER_NAME}' did not become ready within ${tries}s (last error: ${last_err})"
+  fi
+  die "Podman PostgreSQL container '${PG_CONTAINER_NAME}' did not become ready within ${tries}s"
+}
+
+provision_postgres_podman() {
+  prepend_local_bin
+  podman_ready || die "Podman is not available or not ready. Ensure rootless podman is installed and working (or choose --pg=docker / --pg=native / --pg=skip)."
+
+  validate_container_name "PG_CONTAINER_NAME" "$PG_CONTAINER_NAME"
+  validate_container_name "PG_VOLUME_NAME" "$PG_VOLUME_NAME"
+  validate_image_ref "PG_IMAGE" "$PG_IMAGE"
+  validate_port "$PG_PORT"
+  validate_pg_identifiers
+
+  if podman container exists "$PG_CONTAINER_NAME" >/dev/null 2>&1; then
+    local running="" published_ports=""
+    running="$(podman inspect --format '{{.State.Running}}' "$PG_CONTAINER_NAME" 2>/dev/null || true)"
+    if [[ "$running" == "true" ]]; then
+      ok "Reusing running Podman PostgreSQL container '${PG_CONTAINER_NAME}'"
+    else
+      info "Starting existing Podman PostgreSQL container '${PG_CONTAINER_NAME}'..."
+      podman start "$PG_CONTAINER_NAME" >/dev/null
+    fi
+    published_ports="$(podman port "$PG_CONTAINER_NAME" 5432/tcp 2>/dev/null || true)"
+    if ! printf '%s\n' "$published_ports" | grep -qxF "127.0.0.1:${PG_PORT}"; then
+      die "Existing Podman container '${PG_CONTAINER_NAME}' is bound to '${published_ports:-<none>}', not '127.0.0.1:${PG_PORT}'. Match PG_PORT, remove the existing container, or choose a different PG_CONTAINER_NAME."
+    fi
+  else
+    info "Creating rootless Podman PostgreSQL container '${PG_CONTAINER_NAME}' (volume: ${PG_VOLUME_NAME}, bound to 127.0.0.1:${PG_PORT})..."
+    # Pass credentials via environment variable names only so PG_PASSWORD never appears in `ps` argv.
+    POSTGRES_USER="$PG_USER" \
+    POSTGRES_PASSWORD="$PG_PASSWORD" \
+    POSTGRES_DB="$PG_DB" \
+    podman run -d \
+      --name "$PG_CONTAINER_NAME" \
+      --security-opt=no-new-privileges \
+      -p "127.0.0.1:${PG_PORT}:5432" \
+      -v "${PG_VOLUME_NAME}:/var/lib/postgresql/data" \
+      -e POSTGRES_USER \
+      -e POSTGRES_PASSWORD \
+      -e POSTGRES_DB \
+      "$PG_IMAGE" >/dev/null
+  fi
+
+  wait_for_podman_postgres
+}
+
 ensure_postgres() {
   if [[ "$PG_MODE" == "skip" ]]; then
     info "Skipping PostgreSQL provisioning (--pg=skip)"
     return 0
   fi
 
+  prepend_local_bin
   prepend_brew_keg_bin "postgresql@16"
 
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     if have pg_isready && pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
       ok "PostgreSQL already reachable at ${PG_HOST}:${PG_PORT}/${PG_DB}"
       return 0
-    elif docker_ready; then
-      ok "Docker Compose available for PostgreSQL provisioning"
-      return 0
-    elif have psql; then
-      warn "PostgreSQL client installed, but server is not accepting connections at ${PG_HOST}:${PG_PORT}"
-      return 1
-    else
-      warn "Neither Docker Compose nor PostgreSQL detected"
-      return 1
     fi
+    case "$PG_MODE" in
+      docker)
+        if docker_ready; then
+          ok "Docker Compose available for PostgreSQL provisioning"
+          return 0
+        fi
+        warn "Docker Compose is not available or daemon is not running (--pg=docker)"
+        return 1
+        ;;
+      podman)
+        if podman_ready; then
+          ok "Podman available for rootless PostgreSQL provisioning"
+          return 0
+        fi
+        warn "Podman is not available or not ready (--pg=podman)"
+        return 1
+        ;;
+      native)
+        if have psql; then
+          warn "PostgreSQL client installed, but native server is not accepting connections at ${PG_HOST}:${PG_PORT}"
+        else
+          warn "Native PostgreSQL is not installed or not accepting connections at ${PG_HOST}:${PG_PORT}"
+        fi
+        return 1
+        ;;
+      auto)
+        if docker_ready; then
+          ok "Docker Compose available for PostgreSQL provisioning"
+          return 0
+        elif podman_ready; then
+          ok "Podman available for rootless PostgreSQL provisioning"
+          return 0
+        elif have psql; then
+          warn "PostgreSQL client installed, but server is not accepting connections at ${PG_HOST}:${PG_PORT}"
+          return 1
+        else
+          warn "Neither Docker Compose, Podman, nor PostgreSQL detected"
+          return 1
+        fi
+        ;;
+    esac
   fi
 
   # If PostgreSQL is already accepting connections with our target credentials, reuse it!
@@ -780,16 +1158,211 @@ ensure_postgres() {
 
   case "$PG_MODE" in
     docker) provision_postgres_docker ;;
+    podman) provision_postgres_podman ;;
     native) provision_postgres_native ;;
     auto)
       if docker_ready; then
         provision_postgres_docker
+      elif podman_ready; then
+        info "Docker daemon unavailable; using rootless Podman for PostgreSQL provisioning."
+        provision_postgres_podman
       else
-        info "Docker daemon unavailable; falling back to native PostgreSQL provisioning."
+        info "Docker and Podman unavailable; falling back to native PostgreSQL provisioning."
         provision_postgres_native
       fi
       ;;
   esac
+}
+
+distrobox_container_exists() {
+  local target_name="$1"
+  local list_out=""
+  list_out="$(distrobox list --no-color 2>/dev/null || true)"
+  printf '%s\n' "$list_out" | awk -F'|' -v target="$target_name" '
+    NR == 1 { next }
+    {
+      name = $2
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+      if (name == target) {
+        found = 1
+        exit 0
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+steamos_check_host() {
+  local check_failed=0
+  prepend_local_bin
+
+  if podman_ready; then
+    ok "Podman ready: $(podman --version 2>/dev/null || echo podman)"
+  else
+    warn "Podman is missing or not ready (required on SteamOS / immutable Linux; never modifies /)."
+    check_failed=1
+  fi
+
+  if have distrobox; then
+    ok "Distrobox available: $(distrobox version 2>/dev/null | head -n 1 || echo distrobox)"
+    if distrobox_container_exists "$DISTROBOX_NAME"; then
+      ok "Distrobox container '${DISTROBOX_NAME}' already exists"
+    else
+      info "Distrobox container '${DISTROBOX_NAME}' not created yet (will be created on bootstrap)"
+    fi
+  else
+    warn "Distrobox is missing (install user-locally into ~/.local without touching /)."
+    check_failed=1
+  fi
+
+  case "$PG_MODE" in
+    skip)
+      info "Skipping PostgreSQL check (--pg=skip)"
+      ;;
+    docker)
+      if have pg_isready && pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
+        ok "PostgreSQL already reachable at ${PG_HOST}:${PG_PORT}/${PG_DB}"
+      elif docker_ready; then
+        ok "Docker Compose available for PostgreSQL provisioning (--pg=docker)"
+      else
+        warn "Docker Compose is not available or daemon is not running (--pg=docker)"
+        check_failed=1
+      fi
+      ;;
+    podman|auto)
+      if podman_ready && podman container exists "$PG_CONTAINER_NAME" >/dev/null 2>&1; then
+        if podman exec "$PG_CONTAINER_NAME" pg_isready -h 127.0.0.1 -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
+          ok "Podman PostgreSQL container '${PG_CONTAINER_NAME}' is running and ready"
+        else
+          info "Podman PostgreSQL container '${PG_CONTAINER_NAME}' exists (stopped; will start on bootstrap)"
+        fi
+      elif have pg_isready && pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
+        ok "PostgreSQL already reachable at ${PG_HOST}:${PG_PORT}/${PG_DB}"
+      elif podman_ready; then
+        ok "Podman available to provision PostgreSQL container '${PG_CONTAINER_NAME}'"
+      else
+        warn "PostgreSQL is not reachable and Podman is unavailable"
+        check_failed=1
+      fi
+      ;;
+  esac
+
+  if [[ "$check_failed" -ne 0 ]]; then
+    warn "One or more host prerequisites are missing for SteamOS / immutable Linux."
+    exit 1
+  fi
+  ok "All host prerequisites satisfied for SteamOS / immutable Linux."
+  exit 0
+}
+
+export_runtime_env_vars() {
+  export DATABASE_URL
+  export PG_USER
+  export PG_PASSWORD
+  export PG_DB
+  export PG_HOST
+  export PG_PORT
+  export PG_CONTAINER_NAME
+  export PG_VOLUME_NAME
+  export DISTROBOX_NAME
+  export MESSENGER_BIND_ADDR
+  export CUSTOM_DB_PATH
+
+  local var
+  for var in \
+    STATIC_DIR \
+    TLS_CERT_PATH \
+    TLS_KEY_PATH \
+    DATA_ENCRYPTION_KEY \
+    ALLOWED_ORIGINS \
+    ALLOW_REGISTRATION \
+    REGISTRATION_INVITE_CODE \
+    ADMIN_TOKEN \
+    SESSION_IDLE_TTL_DAYS \
+    SECURE_COOKIES
+  do
+    if [[ -n "${!var:-}" ]]; then
+      export "${var?}"
+    fi
+  done
+}
+
+run_steamos_host_flow() {
+  prepend_local_bin
+
+  if [[ "$OS" != "Linux" ]]; then
+    die "--target=steamos is only supported on Linux hosts (detected OS: ${OS})."
+  fi
+
+  validate_container_name "DISTROBOX_NAME" "$DISTROBOX_NAME"
+  validate_image_ref "DISTROBOX_IMAGE" "$DISTROBOX_IMAGE"
+  validate_container_name "PG_CONTAINER_NAME" "$PG_CONTAINER_NAME"
+
+  if [[ "$PG_MODE" == "native" ]]; then
+    die "--pg=native is not supported with --target=steamos (immutable root filesystem). Use --pg=podman (default) or --pg=skip."
+  fi
+
+  if [[ "$PG_MODE" != "skip" ]]; then
+    validate_pg_host "$PG_HOST"
+    validate_port "$PG_PORT"
+    validate_pg_identifiers
+  fi
+
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    steamos_check_host
+  fi
+
+  if ! podman_ready; then
+    die "Podman is required for --target=steamos (ships preinstalled on SteamOS 3.5+). Verify 'podman info' succeeds without sudo; this script will never run pacman or 'steamos-readonly disable'."
+  fi
+  ok "Podman ready on host (zero writes to /)"
+
+  if ! have distrobox; then
+    cat >&2 <<'EOF'
+[error] Distrobox is required for --target=steamos, but was not found on PATH (including ~/.local/bin).
+        Install Distrobox user-locally under ~/.local (zero writes to /) using the official release tarball:
+          https://distrobox.it/#installation
+        Then ensure ~/.local/bin is in PATH and re-run ./scripts/bootstrap.sh --target=steamos
+EOF
+    exit 1
+  fi
+  ok "Distrobox available on host"
+
+  case "$PG_MODE" in
+    skip)
+      info "Skipping host PostgreSQL provisioning (--pg=skip)"
+      ;;
+    podman|auto)
+      provision_postgres_podman
+      ;;
+    docker)
+      provision_postgres_docker
+      ;;
+  esac
+
+  if distrobox_container_exists "$DISTROBOX_NAME"; then
+    ok "Reusing existing Distrobox container '${DISTROBOX_NAME}'"
+  else
+    info "Creating Distrobox container '${DISTROBOX_NAME}' (${DISTROBOX_IMAGE})..."
+    distrobox create --name "$DISTROBOX_NAME" --image "$DISTROBOX_IMAGE" --yes
+    ok "Created Distrobox container '${DISTROBOX_NAME}'"
+  fi
+
+  local inner_args=("--target=linux" "--pg=skip")
+  [[ "$RELEASE_MODE" -eq 1 ]] && inner_args+=("--release")
+  [[ "$BUILD_WEB" -eq 0 ]]    && inner_args+=("--no-web")
+  [[ "$INSTALL_CLI" -eq 1 ]]  && inner_args+=("--install-cli")
+  [[ "$START_SERVER" -eq 1 ]] && inner_args+=("--start")
+  [[ "$YES_MODE" -eq 1 ]]     && inner_args+=("--yes")
+
+  # Inherit runtime/security env vars via process environment so secrets never appear in argv.
+  export_runtime_env_vars
+  export BOOTSTRAP_IN_DISTROBOX=1
+
+  info "Handing off build & setup into Distrobox container '${DISTROBOX_NAME}'..."
+  distrobox enter "$DISTROBOX_NAME" -- \
+    env BOOTSTRAP_IN_DISTROBOX=1 "DISTROBOX_NAME=${DISTROBOX_NAME}" "PG_CONTAINER_NAME=${PG_CONTAINER_NAME}" \
+    "${REPO_ROOT}/scripts/bootstrap.sh" "${inner_args[@]}"
 }
 
 build_web_frontend() {
@@ -837,22 +1410,111 @@ start_server() {
   local bin="${REPO_ROOT}/target/${target_sub}/messenger-server"
   [[ -x "$bin" ]] || die "Server binary not found at $bin"
 
-  export DATABASE_URL
-  export MESSENGER_BIND_ADDR
-  export CUSTOM_DB_PATH
+  export_runtime_env_vars
   if [[ "$BUILD_WEB" -eq 1 && -f "${REPO_ROOT}/web/dist/index.html" ]]; then
     export STATIC_DIR="${STATIC_DIR:-${REPO_ROOT}/web/dist}"
   fi
 
-  info "Starting messenger-server on http://${MESSENGER_BIND_ADDR}"
+  local tls_cert="${TLS_CERT_PATH:-}" tls_key="${TLS_KEY_PATH:-}"
+  tls_cert="${tls_cert#"${tls_cert%%[![:space:]]*}"}"
+  tls_cert="${tls_cert%"${tls_cert##*[![:space:]]}"}"
+  tls_key="${tls_key#"${tls_key%%[![:space:]]*}"}"
+  tls_key="${tls_key%"${tls_key##*[![:space:]]}"}"
+
+  local scheme="http"
+  if [[ -n "$tls_cert" && -n "$tls_key" ]]; then
+    scheme="https"
+  elif [[ -n "$tls_cert" || -n "$tls_key" ]]; then
+    warn "Only one of TLS_CERT_PATH / TLS_KEY_PATH is set; messenger-server requires both for native TLS."
+  fi
+
+  info "Starting messenger-server on ${scheme}://${MESSENGER_BIND_ADDR}"
   [[ -n "${STATIC_DIR:-}" ]] && info "Serving web UI from ${STATIC_DIR}"
   exec "$bin"
 }
 
+print_completion_summary() {
+  local target_sub="debug" release_hint="" static_line_box="" static_line_std=""
+  if [[ "$RELEASE_MODE" -eq 1 ]]; then
+    target_sub="release"
+    release_hint=" --release"
+  fi
+  if [[ "$BUILD_WEB" -eq 1 ]]; then
+    static_line_box="    STATIC_DIR=\"${REPO_ROOT}/web/dist\" \\"$'\n'
+    static_line_std="  STATIC_DIR=\"${REPO_ROOT}/web/dist\" \\"$'\n'
+  fi
+
+  local display_db_url="postgres://${PG_USER}:***@${PG_HOST}:${PG_PORT}/${PG_DB}"
+  if [[ "$PG_PASSWORD" == "messenger_dev_password" && "$DATABASE_URL" == "postgres://${PG_USER}:${PG_PASSWORD}@${PG_HOST}:${PG_PORT}/${PG_DB}" ]]; then
+    display_db_url="$DATABASE_URL"
+  fi
+
+  if [[ "$BOOTSTRAP_IN_DISTROBOX" == "1" ]]; then
+    cat <<EOF
+
+Bootstrap complete (Distrobox container '${DISTROBOX_NAME}')!
+
+Note: Binaries compiled inside Distrobox link against the container's glibc, so run them
+via 'distrobox enter ${DISTROBOX_NAME} -- ...'. Host PostgreSQL is managed via:
+  podman start ${PG_CONTAINER_NAME}
+  podman stop ${PG_CONTAINER_NAME}
+
+Start the server:
+  distrobox enter ${DISTROBOX_NAME} -- env \\
+    DATABASE_URL="${display_db_url}" \\
+    CUSTOM_DB_PATH="${CUSTOM_DB_PATH}" \\
+${static_line_box}    "${REPO_ROOT}/target/${target_sub}/messenger-server"
+
+Or re-run with --start:
+  ./scripts/bootstrap.sh --target=steamos${release_hint} --start
+
+CLI binary:
+  distrobox enter ${DISTROBOX_NAME} -- "${REPO_ROOT}/target/${target_sub}/messenger" --help
+
+Run the full test suite:
+  distrobox enter ${DISTROBOX_NAME} -- env TEST_DATABASE_URL="${display_db_url}" cargo test --locked
+EOF
+    return 0
+  fi
+
+  cat <<EOF
+
+Bootstrap complete!
+
+Start the server:
+  DATABASE_URL="${display_db_url}" \\
+  CUSTOM_DB_PATH="${CUSTOM_DB_PATH}" \\
+${static_line_std}  "${REPO_ROOT}/target/${target_sub}/messenger-server"
+
+Or re-run with --start:
+  ./scripts/bootstrap.sh${release_hint} --start
+
+CLI binary:
+  "${REPO_ROOT}/target/${target_sub}/messenger" --help
+
+Run the full test suite:
+  TEST_DATABASE_URL="${display_db_url}" cargo test --locked
+EOF
+}
+
 main() {
   parse_args "$@"
+  prepend_local_bin
   detect_os
-  info "Detected platform: ${OS} (package manager: ${PKG_MGR})"
+  detect_target
+  select_target
+  if [[ "$BOOTSTRAP_IN_DISTROBOX" == "1" && "$TARGET" == "steamos" ]]; then
+    info "Already inside Distrobox container '${DISTROBOX_NAME}'; continuing with target 'linux'."
+    TARGET="linux"
+  fi
+  apply_target_defaults
+
+  info "Detected platform: ${OS} (package manager: ${PKG_MGR}, target: ${TARGET}, pg: ${PG_MODE})"
+
+  if [[ "$TARGET" == "steamos" && "$BOOTSTRAP_IN_DISTROBOX" != "1" ]]; then
+    run_steamos_host_flow
+    return 0
+  fi
 
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     local check_failed=0
@@ -881,33 +1543,9 @@ main() {
     start_server
   fi
 
-  local target_sub="debug"
-  [[ "$RELEASE_MODE" -eq 1 ]] && target_sub="release"
-
-  local display_db_url="postgres://${PG_USER}:***@${PG_HOST}:${PG_PORT}/${PG_DB}"
-  if [[ "$PG_PASSWORD" == "messenger_dev_password" && "$DATABASE_URL" == "postgres://${PG_USER}:${PG_PASSWORD}@${PG_HOST}:${PG_PORT}/${PG_DB}" ]]; then
-    display_db_url="$DATABASE_URL"
-  fi
-
-  cat <<EOF
-
-Bootstrap complete!
-
-Start the server (single-origin API + Web UI):
-  DATABASE_URL="${display_db_url}" \\
-  CUSTOM_DB_PATH="${CUSTOM_DB_PATH}" \\
-  STATIC_DIR="${REPO_ROOT}/web/dist" \\
-  ${REPO_ROOT}/target/${target_sub}/messenger-server
-
-Or re-run with --start:
-  ./scripts/bootstrap.sh --start
-
-CLI binary:
-  ${REPO_ROOT}/target/${target_sub}/messenger --help
-
-Run the full test suite:
-  TEST_DATABASE_URL="${display_db_url}" cargo test --locked
-EOF
+  print_completion_summary
 }
 
-main "$@"
+if [[ "${BOOTSTRAP_SOURCE_ONLY:-0}" != "1" ]]; then
+  main "$@"
+fi
