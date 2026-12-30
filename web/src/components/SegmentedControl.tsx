@@ -57,12 +57,8 @@ export function SegmentedControl<T extends string>({
     .filter(Boolean)
     .join(' ')
 
-  const thumbClassName = [
-    'segmented-thumb',
-    flow.dir !== 'none' ? (flow.tick % 2 === 1 ? 'flow-a' : 'flow-b') : '',
-  ]
-    .filter(Boolean)
-    .join(' ')
+  const flowClass =
+    flow.dir !== 'none' ? (flow.tick % 2 === 1 ? 'flow-a' : 'flow-b') : ''
 
   const trackStyle = {
     '--seg-count': options.length,
@@ -77,7 +73,13 @@ export function SegmentedControl<T extends string>({
       data-dir={flow.dir}
       style={trackStyle}
     >
-      <span className={thumbClassName} aria-hidden="true" />
+      <div className="segmented-field" aria-hidden="true">
+        <div className="segmented-strip">
+          <div className="segmented-zone segmented-zone-dark" />
+          <div className={`segmented-zone segmented-zone-bright ${flowClass}`.trim()} />
+          <div className="segmented-zone segmented-zone-dark" />
+        </div>
+      </div>
       {options.map((opt) => {
         const isActive = opt.value === value
         return (

@@ -47,9 +47,11 @@
   --bg-bubble-out-sending: color-mix(in srgb, var(--accent) 72%, var(--bg-surface));
 
   /* Segmented Control — Recessed Channel & Deepened Accent Liquid Pill */
-  --segmented-track: #e1e5ef;
-  --segmented-track-border: rgba(15, 23, 42, 0.08);
-  --segmented-track-inset: inset 0 1.5px 3px rgba(15, 23, 42, 0.09);
+  --segmented-track: #d8dde8;
+  --segmented-track-border: rgba(15, 23, 42, 0.1);
+  --segmented-track-inset: inset 0 1.5px 3px rgba(15, 23, 42, 0.1);
+  --segmented-under-bg: linear-gradient(180deg, #e7ebf3 0%, #dfe4ee 100%);
+  --segmented-under-shadow: inset 0 1.5px 3px rgba(15, 23, 42, 0.08);
   --segmented-thumb-bg: linear-gradient(
     180deg,
     color-mix(in srgb, var(--accent) 82%, #141722) 0%,
@@ -135,9 +137,11 @@
     --accent-ring: rgba(10, 132, 255, 0.32);
     --accent-spotlight: rgba(10, 132, 255, 0.2);
 
-    --segmented-track: #0c0e13;
-    --segmented-track-border: rgba(255, 255, 255, 0.09);
-    --segmented-track-inset: inset 0 2px 4px rgba(0, 0, 0, 0.55);
+    --segmented-track: #0a0c10;
+    --segmented-track-border: rgba(255, 255, 255, 0.1);
+    --segmented-track-inset: inset 0 2px 5px rgba(0, 0, 0, 0.58);
+    --segmented-under-bg: linear-gradient(180deg, #161821 0%, #101219 100%);
+    --segmented-under-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.5);
     --segmented-thumb-bg: linear-gradient(
       180deg,
       color-mix(in srgb, var(--accent) 62%, #25293b) 0%,
@@ -211,9 +215,11 @@
   --accent-ring: rgba(10, 132, 255, 0.32);
   --accent-spotlight: rgba(10, 132, 255, 0.2);
 
-  --segmented-track: #0c0e13;
-  --segmented-track-border: rgba(255, 255, 255, 0.09);
-  --segmented-track-inset: inset 0 2px 4px rgba(0, 0, 0, 0.55);
+  --segmented-track: #0a0c10;
+  --segmented-track-border: rgba(255, 255, 255, 0.1);
+  --segmented-track-inset: inset 0 2px 5px rgba(0, 0, 0, 0.58);
+  --segmented-under-bg: linear-gradient(180deg, #161821 0%, #101219 100%);
+  --segmented-under-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.5);
   --segmented-thumb-bg: linear-gradient(
     180deg,
     color-mix(in srgb, var(--accent) 62%, #25293b) 0%,
@@ -777,171 +783,178 @@ button {
   --seg-count: 3;
 }
 
-.segmented-thumb {
+/* Continuous equilibrium fluid medium: bright & recessed halves move together as one vessel */
+.segmented-field {
   position: absolute;
-  top: var(--seg-pad);
-  bottom: var(--seg-pad);
-  left: calc(
-    var(--seg-pad) + (100% - var(--seg-pad) * 2) * var(--seg-index) / var(--seg-count)
+  inset: var(--seg-pad);
+  border-radius: var(--seg-thumb-radius);
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.segmented-strip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  width: calc((2 * var(--seg-count) - 1) * 100% / var(--seg-count));
+  transform: translateX(
+    calc((var(--seg-index) - (var(--seg-count) - 1)) * 100% / (2 * var(--seg-count) - 1))
   );
-  right: calc(
-    var(--seg-pad) + (100% - var(--seg-pad) * 2) * (var(--seg-count) - 1 - var(--seg-index)) /
-      var(--seg-count)
-  );
+  transition: transform 460ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.segmented[data-dir='none'] .segmented-strip {
+  transition: none;
+}
+
+.segmented-zone {
+  height: 100%;
+  flex-shrink: 0;
+}
+
+.segmented-zone-dark {
+  width: calc((var(--seg-count) - 1) * 100% / (2 * var(--seg-count) - 1));
+  background: var(--segmented-under-bg);
+  box-shadow: var(--segmented-under-shadow);
+}
+
+.segmented-zone-bright {
+  position: relative;
+  width: calc(100% / (2 * var(--seg-count) - 1));
   border-radius: var(--seg-thumb-radius);
   background: var(--segmented-thumb-bg);
   border: 1px solid var(--segmented-thumb-border);
   box-shadow: var(--segmented-thumb-shadow);
-  pointer-events: none;
-  z-index: 0;
   overflow: hidden;
   transform-origin: center center;
-  will-change: left, right, transform, border-radius;
+  transition: background 220ms ease, border-color 220ms ease, box-shadow 220ms ease;
+  will-change: transform, border-radius;
 }
 
-.segmented-thumb::after {
+.segmented-zone-bright::after {
   content: '';
   position: absolute;
   inset: 0;
   background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.24) 48%,
-    rgba(255, 255, 255, 0.06) 72%,
-    transparent 100%
+    105deg,
+    transparent 15%,
+    rgba(255, 255, 255, 0.26) 50%,
+    transparent 85%
   );
   opacity: 0;
   transform: translateX(-110%);
   pointer-events: none;
 }
 
-.segmented[data-dir='none'] .segmented-thumb {
-  transition: background 220ms ease, border-color 220ms ease, box-shadow 220ms ease;
+/* Gentle meniscus pinch + tilted wave crest + directional surface sheen */
+.segmented[data-dir='right'] .segmented-zone-bright.flow-a {
+  animation: seg-meniscus-right-a 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Water-like suction: leading edge surges toward target while trailing edge clings and siphons in */
-.segmented[data-dir='right'] .segmented-thumb {
-  transition:
-    right 310ms cubic-bezier(0.22, 1.08, 0.36, 1) 0ms,
-    left 420ms cubic-bezier(0.62, 0.02, 0.24, 1) 65ms,
-    background 220ms ease,
-    border-color 220ms ease,
-    box-shadow 220ms ease;
+.segmented[data-dir='right'] .segmented-zone-bright.flow-b {
+  animation: seg-meniscus-right-b 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.segmented[data-dir='left'] .segmented-thumb {
-  transition:
-    left 310ms cubic-bezier(0.22, 1.08, 0.36, 1) 0ms,
-    right 420ms cubic-bezier(0.62, 0.02, 0.24, 1) 65ms,
-    background 220ms ease,
-    border-color 220ms ease,
-    box-shadow 220ms ease;
+.segmented[data-dir='left'] .segmented-zone-bright.flow-a {
+  animation: seg-meniscus-left-a 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.segmented[data-dir='right'] .segmented-thumb.flow-a {
-  animation: seg-suction-right-a 480ms cubic-bezier(0.25, 0.9, 0.32, 1);
+.segmented[data-dir='left'] .segmented-zone-bright.flow-b {
+  animation: seg-meniscus-left-b 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.segmented[data-dir='right'] .segmented-thumb.flow-b {
-  animation: seg-suction-right-b 480ms cubic-bezier(0.25, 0.9, 0.32, 1);
+.segmented[data-dir='right'] .segmented-zone-bright.flow-a::after {
+  animation: seg-sheen-right-a 460ms ease-out;
 }
 
-.segmented[data-dir='left'] .segmented-thumb.flow-a {
-  animation: seg-suction-left-a 480ms cubic-bezier(0.25, 0.9, 0.32, 1);
+.segmented[data-dir='right'] .segmented-zone-bright.flow-b::after {
+  animation: seg-sheen-right-b 460ms ease-out;
 }
 
-.segmented[data-dir='left'] .segmented-thumb.flow-b {
-  animation: seg-suction-left-b 480ms cubic-bezier(0.25, 0.9, 0.32, 1);
+.segmented[data-dir='left'] .segmented-zone-bright.flow-a::after {
+  animation: seg-sheen-left-a 460ms ease-out;
 }
 
-.segmented[data-dir='right'] .segmented-thumb.flow-a::after {
-  animation: seg-sheen-right-a 460ms cubic-bezier(0.22, 1, 0.36, 1);
+.segmented[data-dir='left'] .segmented-zone-bright.flow-b::after {
+  animation: seg-sheen-left-b 460ms ease-out;
 }
 
-.segmented[data-dir='right'] .segmented-thumb.flow-b::after {
-  animation: seg-sheen-right-b 460ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.segmented[data-dir='left'] .segmented-thumb.flow-a::after {
-  animation: seg-sheen-left-a 460ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.segmented[data-dir='left'] .segmented-thumb.flow-b::after {
-  animation: seg-sheen-left-b 460ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-@keyframes seg-suction-right-a {
+@keyframes seg-meniscus-right-a {
   0% {
-    transform: scaleY(1);
+    transform: scaleX(1) scaleY(1) skewX(0deg);
     border-radius: var(--seg-thumb-radius);
   }
-  32% {
-    transform: scaleY(0.88);
-    border-radius: 14px var(--seg-thumb-radius) var(--seg-thumb-radius) 14px;
+  38% {
+    transform: scaleX(0.84) scaleY(0.88) skewX(-6.5deg);
+    border-radius: 16px 12px 16px 12px;
   }
   74% {
-    transform: scaleY(1.035);
+    transform: scaleX(1.015) scaleY(1.015) skewX(1.8deg);
     border-radius: var(--seg-thumb-radius);
   }
   100% {
-    transform: scaleY(1);
+    transform: scaleX(1) scaleY(1) skewX(0deg);
     border-radius: var(--seg-thumb-radius);
   }
 }
 
-@keyframes seg-suction-right-b {
+@keyframes seg-meniscus-right-b {
   0% {
-    transform: scaleY(1);
+    transform: scaleX(1) scaleY(1) skewX(0deg);
     border-radius: var(--seg-thumb-radius);
   }
-  32% {
-    transform: scaleY(0.88);
-    border-radius: 14px var(--seg-thumb-radius) var(--seg-thumb-radius) 14px;
+  38% {
+    transform: scaleX(0.84) scaleY(0.88) skewX(-6.5deg);
+    border-radius: 16px 12px 16px 12px;
   }
   74% {
-    transform: scaleY(1.035);
+    transform: scaleX(1.015) scaleY(1.015) skewX(1.8deg);
     border-radius: var(--seg-thumb-radius);
   }
   100% {
-    transform: scaleY(1);
+    transform: scaleX(1) scaleY(1) skewX(0deg);
     border-radius: var(--seg-thumb-radius);
   }
 }
 
-@keyframes seg-suction-left-a {
+@keyframes seg-meniscus-left-a {
   0% {
-    transform: scaleY(1);
+    transform: scaleX(1) scaleY(1) skewX(0deg);
     border-radius: var(--seg-thumb-radius);
   }
-  32% {
-    transform: scaleY(0.88);
-    border-radius: var(--seg-thumb-radius) 14px 14px var(--seg-thumb-radius);
+  38% {
+    transform: scaleX(0.84) scaleY(0.88) skewX(6.5deg);
+    border-radius: 12px 16px 12px 16px;
   }
   74% {
-    transform: scaleY(1.035);
+    transform: scaleX(1.015) scaleY(1.015) skewX(-1.8deg);
     border-radius: var(--seg-thumb-radius);
   }
   100% {
-    transform: scaleY(1);
+    transform: scaleX(1) scaleY(1) skewX(0deg);
     border-radius: var(--seg-thumb-radius);
   }
 }
 
-@keyframes seg-suction-left-b {
+@keyframes seg-meniscus-left-b {
   0% {
-    transform: scaleY(1);
+    transform: scaleX(1) scaleY(1) skewX(0deg);
     border-radius: var(--seg-thumb-radius);
   }
-  32% {
-    transform: scaleY(0.88);
-    border-radius: var(--seg-thumb-radius) 14px 14px var(--seg-thumb-radius);
+  38% {
+    transform: scaleX(0.84) scaleY(0.88) skewX(6.5deg);
+    border-radius: 12px 16px 12px 16px;
   }
   74% {
-    transform: scaleY(1.035);
+    transform: scaleX(1.015) scaleY(1.015) skewX(-1.8deg);
     border-radius: var(--seg-thumb-radius);
   }
   100% {
-    transform: scaleY(1);
+    transform: scaleX(1) scaleY(1) skewX(0deg);
     border-radius: var(--seg-thumb-radius);
   }
 }
@@ -949,56 +962,56 @@ button {
 @keyframes seg-sheen-right-a {
   0% {
     opacity: 0;
-    transform: translateX(-105%);
+    transform: translateX(-110%);
   }
-  35% {
+  40% {
     opacity: 0.9;
   }
   100% {
     opacity: 0;
-    transform: translateX(110%);
+    transform: translateX(115%);
   }
 }
 
 @keyframes seg-sheen-right-b {
   0% {
     opacity: 0;
-    transform: translateX(-105%);
+    transform: translateX(-110%);
   }
-  35% {
+  40% {
     opacity: 0.9;
   }
   100% {
     opacity: 0;
-    transform: translateX(110%);
+    transform: translateX(115%);
   }
 }
 
 @keyframes seg-sheen-left-a {
   0% {
     opacity: 0;
-    transform: translateX(105%);
+    transform: translateX(110%);
   }
-  35% {
+  40% {
     opacity: 0.9;
   }
   100% {
     opacity: 0;
-    transform: translateX(-110%);
+    transform: translateX(-115%);
   }
 }
 
 @keyframes seg-sheen-left-b {
   0% {
     opacity: 0;
-    transform: translateX(105%);
+    transform: translateX(110%);
   }
-  35% {
+  40% {
     opacity: 0.9;
   }
   100% {
     opacity: 0;
-    transform: translateX(-110%);
+    transform: translateX(-115%);
   }
 }
 
@@ -1012,7 +1025,7 @@ button {
   font-size: 13.5px;
   font-weight: 600;
   color: var(--segmented-inactive-fg);
-  transition: color 210ms ease 40ms, text-shadow 210ms ease 40ms;
+  transition: color 220ms ease 40ms, text-shadow 220ms ease 40ms;
 }
 
 @media (hover: hover) and (pointer: fine) {
