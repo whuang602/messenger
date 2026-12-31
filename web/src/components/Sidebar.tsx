@@ -7,16 +7,16 @@ import type {
 } from '../hooks/useAppearance'
 import type { Conversation, SocketStatus, UiMessage, User } from '../types'
 import {
-  avatarTone,
   formatConversationPreview,
   formatRelativeDate,
+  formatUserError,
   groupNameFor,
-  initialsFor,
   isGroupConversation,
   matchesConversationQuery,
   peerNameFor,
 } from '../utils'
-import { ConversationAvatar } from './ConversationAvatar'
+import { ConversationAvatar, UserAvatar } from './ConversationAvatar'
+import { RefreshIcon, SidebarPanelIcon } from './Icons'
 import { SettingsPopover } from './SettingsPopover'
 
 const IS_APPLE =
@@ -109,8 +109,6 @@ export function Sidebar({
     })
   }, [sortedConversations, convQuery, me.id, usersById, messagesByConv, draftsByConv])
 
-  const meTone = avatarTone(me.username)
-
   const statusLabel =
     socketStatus === 'connected'
       ? 'Connected'
@@ -135,11 +133,7 @@ export function Sidebar({
       setShowDirectory(false)
       setSearch('')
     } catch (err) {
-      setDirectoryError(
-        err instanceof Error && err.message
-          ? err.message
-          : `Could not open a chat with @${peer.username}.`,
-      )
+      setDirectoryError(formatUserError(err, `Could not open a chat with @${peer.username}.`))
     } finally {
       setStartingPeerId(null)
     }
@@ -233,20 +227,7 @@ export function Sidebar({
               title={`Collapse sidebar (${COLLAPSE_SHORTCUT})`}
               onClick={onToggleCollapse}
             >
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.95"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <rect x="3" y="3" width="18" height="18" rx="3" />
-                <line x1="9" y1="3" x2="9" y2="21" />
-              </svg>
+              <SidebarPanelIcon />
             </button>
           </div>
         </header>
@@ -273,20 +254,7 @@ export function Sidebar({
                 title="Refresh people"
                 onClick={() => void onRefreshDirectory()}
               >
-                <svg
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.1"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                  <path d="M21 3v6h-6" />
-                </svg>
+                <RefreshIcon size={13} strokeWidth={2.1} />
               </button>
             </div>
             <input
@@ -312,31 +280,23 @@ export function Sidebar({
                     : 'No other users registered yet.'}
                 </div>
               ) : (
-                otherUsers.map((peer) => {
-                  const tone = avatarTone(peer.username)
-                  return (
-                    <button
-                      key={peer.id}
-                      type="button"
-                      className="directory-item"
-                      disabled={startingPeerId === peer.id}
-                      onClick={() => void handlePickUser(peer)}
-                    >
-                      <span className="directory-item-left">
-                        <span
-                          className="avatar avatar-sm"
-                          style={{ background: tone.bg, color: tone.fg }}
-                        >
-                          {initialsFor(peer.username)}
-                        </span>
-                        <span className="directory-item-name">@{peer.username}</span>
-                      </span>
-                      <span className="directory-item-cta">
-                        {startingPeerId === peer.id ? 'Opening…' : 'Message'}
-                      </span>
-                    </button>
-                  )
-                })
+                otherUsers.map((peer) => (
+                  <button
+                    key={peer.id}
+                    type="button"
+                    className="directory-item"
+                    disabled={startingPeerId === peer.id}
+                    onClick={() => void handlePickUser(peer)}
+                  >
+                    <span className="directory-item-left">
+                      <UserAvatar username={peer.username} size="sm" />
+                      <span className="directory-item-name">@{peer.username}</span>
+                    </span>
+                    <span className="directory-item-cta">
+                      {startingPeerId === peer.id ? 'Opening…' : 'Message'}
+                    </span>
+                  </button>
+                ))
               )}
             </div>
           </section>
@@ -497,13 +457,7 @@ export function Sidebar({
 
         <footer className="sidebar-footer">
           <div className="sidebar-me" title={`${me.username} · ${statusLabel}`}>
-            <div
-              className="avatar avatar-sm"
-              style={{ background: meTone.bg, color: meTone.fg }}
-              aria-hidden="true"
-            >
-              {initialsFor(me.username)}
-            </div>
+            <UserAvatar username={me.username} size="sm" />
             <div className="sidebar-me-info">
               <div className="sidebar-me-name-row">
                 <span className="sidebar-me-name">{me.username}</span>
@@ -519,7 +473,6 @@ export function Sidebar({
 
           <SettingsPopover
             variant="workspace"
-            align="up-left"
             themeMode={themeMode}
             resolvedTheme={resolvedTheme}
             accent={accent}

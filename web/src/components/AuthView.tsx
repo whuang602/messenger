@@ -7,12 +7,12 @@ import type {
   ThemeTransitionOrigin,
 } from '../hooks/useAppearance'
 import type { AuthResponse, HealthResponse } from '../types'
-import { formatUserError } from '../utils'
+import { formatUserError, validateNewPassword } from '../utils'
+import { BrandGlyph } from './Icons'
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl'
 import { SettingsPopover } from './SettingsPopover'
 
 const USERNAME_RE = /^[a-zA-Z0-9_.-]{2,32}$/
-const MIN_PASSWORD_LEN = 8
 
 const AUTH_MODE_OPTIONS: readonly SegmentedOption<'login' | 'register'>[] = [
   { value: 'login', label: 'Sign in', id: 'auth-tab-login' },
@@ -106,8 +106,9 @@ export function AuthView({
     setUsernameError(null)
 
     if (mode === 'register') {
-      if (password.length < MIN_PASSWORD_LEN || password.trim().length === 0) {
-        setPasswordError(`Password must be at least ${MIN_PASSWORD_LEN} characters.`)
+      const pwdErr = validateNewPassword(password)
+      if (pwdErr) {
+        setPasswordError(pwdErr)
         setError(null)
         document.getElementById('auth-password')?.focus()
         return
@@ -176,9 +177,7 @@ export function AuthView({
       <section className="auth-shell" aria-label="Sign in to Messenger">
         <div className="auth-brand">
           <div className="auth-logo" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M12 3C6.48 3 2 6.86 2 11.6c0 2.55 1.29 4.84 3.35 6.42-.16 1.15-.63 2.15-1.26 2.95a.45.45 0 0 0 .37.73c1.82-.05 3.45-.72 4.62-1.45.93.24 1.91.37 2.92.37 5.52 0 10-3.86 10-8.62C22 6.86 17.52 3 12 3Z" />
-            </svg>
+            <BrandGlyph size={22} />
           </div>
           <h1>Messenger</h1>
         </div>
@@ -324,7 +323,6 @@ export function AuthView({
 
           <SettingsPopover
             variant="auth"
-            align="up-right"
             themeMode={themeMode}
             resolvedTheme={resolvedTheme}
             accent={accent}

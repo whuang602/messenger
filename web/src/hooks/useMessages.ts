@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import type { Message, UiMessage } from '../types'
 import {
+  formatUserError,
   generateClientMsgId,
   mergeMessages,
   peerIdFor,
@@ -9,7 +10,7 @@ import {
   shouldLoadInitialHistoryPage,
 } from '../utils'
 import type { MessengerSocket } from '../ws'
-import { errorMessage, omitKey } from './helpers'
+import { omitKey } from './helpers'
 import type { ConversationsController } from './useConversations'
 import type { SessionController } from './useSession'
 
@@ -328,7 +329,7 @@ export function useMessages({
         setHistoryError(convId, null)
       } catch (err) {
         if (handleAuthError(err, epoch) || sig.aborted) return
-        setHistoryError(convId, errorMessage(err, 'Could not load messages.'))
+        setHistoryError(convId, formatUserError(err, 'Could not load messages.'))
       } finally {
         if (
           epoch === sessionEpochRef.current &&
@@ -483,7 +484,7 @@ export function useMessages({
         recordPersistedMessage(conv.id, persisted)
       } catch (err) {
         if (handleAuthError(err, epoch)) return
-        markFailed(new Set([clientMsgId]), errorMessage(err, 'Send failed'))
+        markFailed(new Set([clientMsgId]), formatUserError(err, 'Send failed'))
       }
     },
     [

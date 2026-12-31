@@ -7,7 +7,6 @@ import {
   STORAGE_SERVER_URL,
   applyLatestMessage,
   createTabId,
-  errorMessage,
   isUnauthorized,
   omitKey,
   parseAuthSyncEvent,
@@ -176,11 +175,9 @@ describe('hooks/helpers', () => {
     assert.equal(updated[1], list[1])
   })
 
-  it('detects 401 ApiClientError and formats fallback errors', () => {
+  it('detects 401 ApiClientError', () => {
     assert.equal(isUnauthorized(new ApiClientError(401, 'unauthorized', 'expired')), true)
     assert.equal(isUnauthorized(new ApiClientError(403, 'forbidden', 'denied')), false)
     assert.equal(isUnauthorized(new Error('nope')), false)
-    assert.equal(errorMessage(new Error('boom'), 'fallback'), 'boom')
-    assert.equal(errorMessage(null, 'fallback'), 'fallback')
   })
 })

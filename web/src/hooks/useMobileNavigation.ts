@@ -1,13 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import { safeStorageGet, safeStorageSet } from '../utils'
-import { isMobileLayout } from './helpers'
+import { isMobileLayout, storeGet, storeSet } from './helpers'
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = 'messenger.sidebar_collapsed'
 
+type OverlayKey = 'security' | 'parity' | 'group-modal' | 'group-info'
+
+const OVERLAY_POP_ORDER: readonly OverlayKey[] = [
+  'security',
+  'parity',
+  'group-modal',
+  'group-info',
+]
+
+function emptyOverlayFlags(): Record<OverlayKey, boolean> {
+  return {
+    security: false,
+    parity: false,
+    'group-modal': false,
+    'group-info': false,
+  }
+}
+
 function readStoredSidebarCollapsed(): boolean {
   if (typeof window === 'undefined') return false
-  return safeStorageGet(window.localStorage, SIDEBAR_COLLAPSED_STORAGE_KEY) === '1'
+  return storeGet('localStorage', SIDEBAR_COLLAPSED_STORAGE_KEY) === '1'
 }
 
 export interface MobileNavigationCallbacks {
@@ -54,23 +71,14 @@ export function useMobileNavigation({
 }: UseMobileNavigationOptions): MobileNavigationController {
   const [mobileChatOpen, setMobileChatOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(readStoredSidebarCollapsed)
-  const [parityOpen, setParityOpen] = useState(false)
-  const [securityModalOpen, setSecurityModalOpen] = useState(false)
-  const [groupModalOpen, setGroupModalOpen] = useState(false)
-  const [groupInfoOpen, setGroupInfoOpen] = useState(false)
+  const [overlays, setOverlays] = useState<Record<OverlayKey, boolean>>(emptyOverlayFlags)
 
   const sidebarSearchRef = useRef<HTMLInputElement | null>(null)
   const mobileChatOpenRef = useRef(false)
   const sidebarCollapsedRef = useRef(sidebarCollapsed)
-  const parityOpenRef = useRef(false)
-  const securityModalOpenRef = useRef(false)
-  const groupModalOpenRef = useRef(false)
-  const groupInfoOpenRef = useRef(false)
+  const overlaysRef = useRef<Record<OverlayKey, boolean>>(emptyOverlayFlags())
   const pushedChatHistoryRef = useRef(false)
-  const pushedParityHistoryRef = useRef(false)
-  const pushedSecurityHistoryRef = useRef(false)
-  const pushedGroupModalHistoryRef = useRef(false)
-  const pushedGroupInfoHistoryRef = useRef(false)
+  const pushedOverlayHistoryRef = useRef<Record<OverlayKey, boolean>>(emptyOverlayFlags())
   const ignoringProgrammaticPopRef = useRef(0)
 
   useEffect(() => {
@@ -81,7 +89,7 @@ export function useMobileNavigation({
     sidebarCollapsedRef.current = next
     setSidebarCollapsedState(next)
     if (typeof window !== 'undefined') {
-      safeStorageSet(window.localStorage, SIDEBAR_COLLAPSED_STORAGE_KEY, next ? '1' : '0')
+      storeSet('localStorage', SIDEBAR_COLLAPSED_STORAGE_KEY, next ? '1' : '0')
     }
   }, [])
 
@@ -92,18 +100,20 @@ export function useMobileNavigation({
   useEffect(() => {
     mobileChatOpenRef.current = mobileChatOpen
   }, [mobileChatOpen])
+
   useEffect(() => {
-    parityOpenRef.current = parityOpen
-  }, [parityOpen])
-  useEffect(() => {
-    securityModalOpenRef.current = securityModalOpen
-  }, [securityModalOpen])
-  useEffect(() => {
-    groupModalOpenRef.current = groupModalOpen
-  }, [groupModalOpen])
-  useEffect(() => {
-    groupInfoOpenRef.current = groupInfoOpen
-  }, [groupInfoOpen])
+    overlaysRef.current = overlays
+  }, [overlays])
+
+  const hasAnyOpenOverlayRef = useCallback((): boolean => {
+    const cur = overlaysRef.current
+    return cur.security || cur.parity || cur['group-modal'] || cur['group-info']
+  }, [])
+
+  const setOverlayOpenState = useCallback((key: OverlayKey, open: boolean) => {
+    overlaysRef.current = { ...overlaysRef.current, [key]: open }
+    setOverlays((prev) => (prev[key] === open ? prev : { ...prev, [key]: open }))
+  }, [])
 
   const popHistoryEntries = useCallback((count: number) => {
     if (count <= 0) return
@@ -118,6 +128,33 @@ export function useMobileNavigation({
       ignoringProgrammaticPopRef.current = Math.max(0, ignoringProgrammaticPopRef.current - 1)
     }
   }, [])
+
+  const openOverlay = useCallback(
+    (key: OverlayKey) => {
+      if (!overlaysRef.current[key] && !pushedOverlayHistoryRef.current[key]) {
+        try {
+          window.history.pushState({ messengerView: key }, '')
+          pushedOverlayHistoryRef.current[key] = true
+        } catch {
+          // Ignore restricted history API
+        }
+      }
+      setOverlayOpenState(key, true)
+    },
+    [setOverlayOpenState],
+  )
+
+  const closeOverlay = useCallback(
+    (key: OverlayKey) => {
+      setOverlayOpenState(key, false)
+      if (pushedOverlayHistoryRef.current[key]) {
+        pushedOverlayHistoryRef.current[key] = false
+        popHistoryEntries(1)
+      }
+      callbacksRef.current.onOverlayClosed()
+    },
+    [callbacksRef, popHistoryEntries, setOverlayOpenState],
+  )
 
   const focusConversationInSidebar = useCallback((convId: string | null) => {
     requestAnimationFrame(() => {
@@ -138,12 +175,9 @@ export function useMobileNavigation({
     return (
       (!isMobileLayout() || mobileChatOpenRef.current) &&
       document.visibilityState === 'visible' &&
-      !parityOpenRef.current &&
-      !securityModalOpenRef.current &&
-      !groupModalOpenRef.current &&
-      !groupInfoOpenRef.current
+      !hasAnyOpenOverlayRef()
     )
-  }, [])
+  }, [hasAnyOpenOverlayRef])
 
   const openMobileChatForSelection = useCallback(
     (changed: boolean) => {
@@ -158,23 +192,21 @@ export function useMobileNavigation({
       }
       mobileChatOpenRef.current = true
       if (changed) {
-        groupInfoOpenRef.current = false
-        setGroupInfoOpen(false)
-        if (pushedGroupInfoHistoryRef.current) {
-          pushedGroupInfoHistoryRef.current = false
+        setOverlayOpenState('group-info', false)
+        if (pushedOverlayHistoryRef.current['group-info']) {
+          pushedOverlayHistoryRef.current['group-info'] = false
           popHistoryEntries(1)
         }
       }
       setMobileChatOpen(true)
     },
-    [popHistoryEntries],
+    [popHistoryEntries, setOverlayOpenState],
   )
 
   const closeGroupModalForCreatedGroup = useCallback(() => {
-    groupModalOpenRef.current = false
-    setGroupModalOpen(false)
-    if (pushedGroupModalHistoryRef.current) {
-      pushedGroupModalHistoryRef.current = false
+    setOverlayOpenState('group-modal', false)
+    if (pushedOverlayHistoryRef.current['group-modal']) {
+      pushedOverlayHistoryRef.current['group-modal'] = false
       if (isMobileLayout() && !mobileChatOpenRef.current && !pushedChatHistoryRef.current) {
         try {
           window.history.replaceState({ messengerView: 'chat' }, '')
@@ -186,16 +218,15 @@ export function useMobileNavigation({
         popHistoryEntries(1)
       }
     }
-  }, [popHistoryEntries])
+  }, [popHistoryEntries, setOverlayOpenState])
 
   const closeActiveConversationNavigation = useCallback(() => {
-    groupInfoOpenRef.current = false
-    setGroupInfoOpen(false)
+    setOverlayOpenState('group-info', false)
     mobileChatOpenRef.current = false
     setMobileChatOpen(false)
     let pops = 0
-    if (pushedGroupInfoHistoryRef.current) {
-      pushedGroupInfoHistoryRef.current = false
+    if (pushedOverlayHistoryRef.current['group-info']) {
+      pushedOverlayHistoryRef.current['group-info'] = false
       pops += 1
     }
     if (pushedChatHistoryRef.current) {
@@ -203,131 +234,34 @@ export function useMobileNavigation({
       pops += 1
     }
     popHistoryEntries(pops)
-  }, [popHistoryEntries])
+  }, [popHistoryEntries, setOverlayOpenState])
 
   const handleBackMobile = useCallback(() => {
-    groupInfoOpenRef.current = false
-    setGroupInfoOpen(false)
-    mobileChatOpenRef.current = false
-    setMobileChatOpen(false)
     callbacksRef.current.onClearLiveAnnouncement()
-    let pops = 0
-    if (pushedGroupInfoHistoryRef.current) {
-      pushedGroupInfoHistoryRef.current = false
-      pops += 1
-    }
-    if (pushedChatHistoryRef.current) {
-      pushedChatHistoryRef.current = false
-      pops += 1
-    }
-    popHistoryEntries(pops)
+    closeActiveConversationNavigation()
     focusConversationInSidebar(callbacksRef.current.getSelectedConvId())
-  }, [callbacksRef, focusConversationInSidebar, popHistoryEntries])
+  }, [callbacksRef, closeActiveConversationNavigation, focusConversationInSidebar])
 
-  const handleOpenGroupModal = useCallback(() => {
-    if (!groupModalOpenRef.current && !pushedGroupModalHistoryRef.current) {
-      try {
-        window.history.pushState({ messengerView: 'group-modal' }, '')
-        pushedGroupModalHistoryRef.current = true
-      } catch {
-        // Ignore restricted history API
-      }
-    }
-    groupModalOpenRef.current = true
-    setGroupModalOpen(true)
-  }, [])
-
-  const handleCloseGroupModal = useCallback(() => {
-    groupModalOpenRef.current = false
-    setGroupModalOpen(false)
-    if (pushedGroupModalHistoryRef.current) {
-      pushedGroupModalHistoryRef.current = false
-      popHistoryEntries(1)
-    }
-    callbacksRef.current.onOverlayClosed()
-  }, [callbacksRef, popHistoryEntries])
+  const handleOpenGroupModal = useCallback(() => openOverlay('group-modal'), [openOverlay])
+  const handleCloseGroupModal = useCallback(() => closeOverlay('group-modal'), [closeOverlay])
 
   const handleOpenGroupInfo = useCallback(() => {
     if (!callbacksRef.current.canOpenGroupInfo()) return
-    if (!groupInfoOpenRef.current && !pushedGroupInfoHistoryRef.current) {
-      try {
-        window.history.pushState({ messengerView: 'group-info' }, '')
-        pushedGroupInfoHistoryRef.current = true
-      } catch {
-        // Ignore restricted history API
-      }
-    }
-    groupInfoOpenRef.current = true
-    setGroupInfoOpen(true)
-  }, [callbacksRef])
+    openOverlay('group-info')
+  }, [callbacksRef, openOverlay])
+  const handleCloseGroupInfo = useCallback(() => closeOverlay('group-info'), [closeOverlay])
 
-  const handleCloseGroupInfo = useCallback(() => {
-    groupInfoOpenRef.current = false
-    setGroupInfoOpen(false)
-    if (pushedGroupInfoHistoryRef.current) {
-      pushedGroupInfoHistoryRef.current = false
-      popHistoryEntries(1)
-    }
-    callbacksRef.current.onOverlayClosed()
-  }, [callbacksRef, popHistoryEntries])
+  const handleOpenParity = useCallback(() => openOverlay('parity'), [openOverlay])
+  const handleCloseParity = useCallback(() => closeOverlay('parity'), [closeOverlay])
 
-  const handleOpenParity = useCallback(() => {
-    if (!parityOpenRef.current && !pushedParityHistoryRef.current) {
-      try {
-        window.history.pushState({ messengerView: 'parity' }, '')
-        pushedParityHistoryRef.current = true
-      } catch {
-        // Ignore restricted history API
-      }
-    }
-    parityOpenRef.current = true
-    setParityOpen(true)
-  }, [])
-
-  const handleCloseParity = useCallback(() => {
-    parityOpenRef.current = false
-    setParityOpen(false)
-    if (pushedParityHistoryRef.current) {
-      pushedParityHistoryRef.current = false
-      popHistoryEntries(1)
-    }
-    callbacksRef.current.onOverlayClosed()
-  }, [callbacksRef, popHistoryEntries])
-
-  const handleOpenSecurity = useCallback(() => {
-    if (!securityModalOpenRef.current && !pushedSecurityHistoryRef.current) {
-      try {
-        window.history.pushState({ messengerView: 'security' }, '')
-        pushedSecurityHistoryRef.current = true
-      } catch {
-        // Ignore restricted history API
-      }
-    }
-    securityModalOpenRef.current = true
-    setSecurityModalOpen(true)
-  }, [])
-
-  const handleCloseSecurity = useCallback(() => {
-    securityModalOpenRef.current = false
-    setSecurityModalOpen(false)
-    if (pushedSecurityHistoryRef.current) {
-      pushedSecurityHistoryRef.current = false
-      popHistoryEntries(1)
-    }
-    callbacksRef.current.onOverlayClosed()
-  }, [callbacksRef, popHistoryEntries])
+  const handleOpenSecurity = useCallback(() => openOverlay('security'), [openOverlay])
+  const handleCloseSecurity = useCallback(() => closeOverlay('security'), [closeOverlay])
 
   const resetNavigation = useCallback(() => {
     mobileChatOpenRef.current = false
-    parityOpenRef.current = false
-    securityModalOpenRef.current = false
-    groupModalOpenRef.current = false
-    groupInfoOpenRef.current = false
+    overlaysRef.current = emptyOverlayFlags()
     pushedChatHistoryRef.current = false
-    pushedParityHistoryRef.current = false
-    pushedSecurityHistoryRef.current = false
-    pushedGroupModalHistoryRef.current = false
-    pushedGroupInfoHistoryRef.current = false
+    pushedOverlayHistoryRef.current = emptyOverlayFlags()
     ignoringProgrammaticPopRef.current = 0
     try {
       window.history.replaceState(null, '')
@@ -335,10 +269,7 @@ export function useMobileNavigation({
       // Ignore restricted history API
     }
     setMobileChatOpen(false)
-    setParityOpen(false)
-    setSecurityModalOpen(false)
-    setGroupModalOpen(false)
-    setGroupInfoOpen(false)
+    setOverlays(emptyOverlayFlags())
   }, [])
 
   // Track visualViewport height so mobile software keyboards (especially iOS Safari)
@@ -373,33 +304,13 @@ export function useMobileNavigation({
         ignoringProgrammaticPopRef.current -= 1
         return
       }
-      if (securityModalOpenRef.current) {
-        pushedSecurityHistoryRef.current = false
-        securityModalOpenRef.current = false
-        setSecurityModalOpen(false)
-        callbacksRef.current.onOverlayClosed()
-        return
-      }
-      if (parityOpenRef.current) {
-        pushedParityHistoryRef.current = false
-        parityOpenRef.current = false
-        setParityOpen(false)
-        callbacksRef.current.onOverlayClosed()
-        return
-      }
-      if (groupModalOpenRef.current) {
-        pushedGroupModalHistoryRef.current = false
-        groupModalOpenRef.current = false
-        setGroupModalOpen(false)
-        callbacksRef.current.onOverlayClosed()
-        return
-      }
-      if (groupInfoOpenRef.current) {
-        pushedGroupInfoHistoryRef.current = false
-        groupInfoOpenRef.current = false
-        setGroupInfoOpen(false)
-        callbacksRef.current.onOverlayClosed()
-        return
+      for (const key of OVERLAY_POP_ORDER) {
+        if (overlaysRef.current[key]) {
+          pushedOverlayHistoryRef.current[key] = false
+          setOverlayOpenState(key, false)
+          callbacksRef.current.onOverlayClosed()
+          return
+        }
       }
       if (mobileChatOpenRef.current) {
         pushedChatHistoryRef.current = false
@@ -411,7 +322,7 @@ export function useMobileNavigation({
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [callbacksRef, focusConversationInSidebar])
+  }, [callbacksRef, focusConversationInSidebar, setOverlayOpenState])
 
   // Global shortcuts: Cmd/Ctrl+K focuses conversation search (expanding sidebar or returning
   // on mobile), and Cmd/Ctrl+\ toggles desktop sidebar collapse.
@@ -419,14 +330,7 @@ export function useMobileNavigation({
     if (!isAuthenticated) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
-      if (
-        parityOpenRef.current ||
-        securityModalOpenRef.current ||
-        groupModalOpenRef.current ||
-        groupInfoOpenRef.current
-      ) {
-        return
-      }
+      if (hasAnyOpenOverlayRef()) return
       const key = e.key.toLowerCase()
       if (key === '\\') {
         if (isMobileLayout()) return
@@ -436,6 +340,10 @@ export function useMobileNavigation({
       }
       if (key !== 'k') return
       e.preventDefault()
+      const focusSearch = () => {
+        sidebarSearchRef.current?.focus()
+        sidebarSearchRef.current?.select()
+      }
       if (isMobileLayout() && mobileChatOpenRef.current) {
         mobileChatOpenRef.current = false
         setMobileChatOpen(false)
@@ -444,26 +352,29 @@ export function useMobileNavigation({
           pushedChatHistoryRef.current = false
           popHistoryEntries(1)
         }
-        requestAnimationFrame(() => {
-          sidebarSearchRef.current?.focus()
-          sidebarSearchRef.current?.select()
-        })
+        requestAnimationFrame(focusSearch)
+      } else if (!isMobileLayout() && sidebarCollapsedRef.current) {
+        setSidebarCollapsed(false)
+        requestAnimationFrame(focusSearch)
       } else {
-        if (!isMobileLayout() && sidebarCollapsedRef.current) {
-          setSidebarCollapsed(false)
-          requestAnimationFrame(() => {
-            sidebarSearchRef.current?.focus()
-            sidebarSearchRef.current?.select()
-          })
-        } else {
-          sidebarSearchRef.current?.focus()
-          sidebarSearchRef.current?.select()
-        }
+        focusSearch()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [callbacksRef, isAuthenticated, popHistoryEntries, setSidebarCollapsed, toggleSidebarCollapsed])
+  }, [
+    callbacksRef,
+    hasAnyOpenOverlayRef,
+    isAuthenticated,
+    popHistoryEntries,
+    setSidebarCollapsed,
+    toggleSidebarCollapsed,
+  ])
+
+  const parityOpen = overlays.parity
+  const securityModalOpen = overlays.security
+  const groupModalOpen = overlays['group-modal']
+  const groupInfoOpen = overlays['group-info']
 
   return {
     mobileChatOpen,

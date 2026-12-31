@@ -275,7 +275,7 @@ describe('MessengerApi', () => {
       created_at: '2026-01-01T00:00:00Z',
     }
     const calls = mockFetch(200, renamed)
-    const res = await new MessengerApi('http://h').renameGroup('tok', 'g/1', 'Platform Eng')
+    const res = await new MessengerApi('http://h').updateGroup('tok', 'g/1', { name: 'Platform Eng' })
     assert.deepEqual(res, renamed)
     assert.equal(calls[0].url, 'http://h/api/v1/conversations/g%2F1')
     assert.equal(calls[0].init.method, 'PATCH')
@@ -678,5 +678,25 @@ describe('MessengerApi', () => {
     const api = new MessengerApi('')
     await api.getStorageValidation('admin-secret')
     assert.equal((calls[0].init.headers as Record<string, string>).Authorization, 'Bearer admin-secret')
+  })
+
+  it('rethrows AbortError without wrapping in ApiClientError for uploadImage and downloadAttachment', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    globalThis.fetch = (async () => {
+      throw new DOMException('Aborted', 'AbortError')
+    }) as typeof fetch
+
+    const api = new MessengerApi('')
+    const file = new File([new Uint8Array([1, 2, 3])], 'pic.png', { type: 'image/png' })
+
+    await assert.rejects(
+      api.uploadImage(null, 'c1', file, controller.signal),
+      (err: unknown) => err instanceof DOMException && err.name === 'AbortError',
+    )
+    await assert.rejects(
+      api.downloadAttachment(null, 'a1', controller.signal),
+      (err: unknown) => err instanceof DOMException && err.name === 'AbortError',
+    )
   })
 })

@@ -396,15 +396,6 @@ export class MessengerApi {
     })
   }
 
-  async renameGroup(
-    token: string | null | undefined,
-    conversationId: string,
-    name: string,
-    signal?: AbortSignal,
-  ): Promise<Conversation> {
-    return this.updateGroup(token, conversationId, { name }, signal)
-  }
-
   async addGroupMember(
     token: string | null | undefined,
     conversationId: string,
@@ -488,6 +479,29 @@ export class MessengerApi {
     })
   }
 
+  private async fetchRaw(
+    path: string,
+    init: { method: string; headers: Record<string, string>; body?: BodyInit; signal?: AbortSignal },
+    networkFallback: string,
+  ): Promise<Response> {
+    try {
+      return await fetch(`${this.baseUrl}${path}`, {
+        method: init.method,
+        headers: init.headers,
+        body: init.body,
+        credentials: this.usesCookieAuth() ? 'include' : 'omit',
+        signal: init.signal,
+      })
+    } catch (err) {
+      if (init.signal?.aborted || isAbortError(err)) throw err
+      throw new ApiClientError(
+        0,
+        'network_error',
+        err instanceof Error ? err.message : networkFallback,
+      )
+    }
+  }
+
   /**
    * Uploads raw, unmodified image bytes (`File`/`Blob`) directly to the server
    * without canvas re-encoding so the image is stored byte-for-byte.
@@ -509,43 +523,26 @@ export class MessengerApi {
       headers['X-Filename'] = safeAsciiName
     }
 
-    let resp: Response
-    try {
-      resp = await fetch(
-        `${this.baseUrl}/api/v1/conversations/${encodeURIComponent(conversationId)}/images`,
-        {
-          method: 'POST',
-          headers,
-          body: file,
-          credentials: this.usesCookieAuth() ? 'include' : 'omit',
-          signal,
-        },
-      )
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw err
-      }
-      throw new ApiClientError(
-        0,
-        'network_error',
-        err instanceof Error ? err.message : 'Network request failed',
-      )
-    }
+    const resp = await this.fetchRaw(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/images`,
+      { method: 'POST', headers, body: file, signal },
+      'Network request failed',
+    )
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => '')
-      let code = 'request_failed'
-      let message = `Image upload failed (${resp.status})`
+      let parsed: unknown = null
       if (text) {
         try {
-          const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } }
-          if (parsed?.error?.code) code = parsed.error.code
-          if (parsed?.error?.message) message = parsed.error.message
+          parsed = JSON.parse(text)
         } catch {
-          message = text.slice(0, 200)
+          throw new ApiClientError(resp.status, 'request_failed', text.slice(0, 200))
         }
       }
-      throw new ApiClientError(resp.status, code, message)
+      if (parsed && typeof parsed === 'object' && 'error' in parsed) {
+        throw MessengerApi.toError({ status: resp.status, ok: false, parsed })
+      }
+      throw new ApiClientError(resp.status, 'request_failed', `Image upload failed (${resp.status})`)
     }
 
     return (await resp.json()) as AttachmentMeta
@@ -561,24 +558,11 @@ export class MessengerApi {
     if (token) {
       headers.Authorization = `Bearer ${token}`
     }
-    let resp: Response
-    try {
-      resp = await fetch(`${this.baseUrl}/api/v1/attachments/${encodeURIComponent(attachmentId)}`, {
-        method: 'GET',
-        headers,
-        credentials: this.usesCookieAuth() ? 'include' : 'omit',
-        signal,
-      })
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw err
-      }
-      throw new ApiClientError(
-        0,
-        'network_error',
-        err instanceof Error ? err.message : 'Failed to load image',
-      )
-    }
+    const resp = await this.fetchRaw(
+      `/api/v1/attachments/${encodeURIComponent(attachmentId)}`,
+      { method: 'GET', headers, signal },
+      'Failed to load image',
+    )
 
     if (!resp.ok) {
       throw new ApiClientError(resp.status, 'request_failed', `Failed to load image (${resp.status})`)

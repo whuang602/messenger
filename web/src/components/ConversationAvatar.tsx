@@ -1,11 +1,27 @@
 import type { Conversation, User } from '../types'
 import { avatarTone, groupNameFor, initialsFor, isGroupConversation, peerNameFor, usernameFor } from '../utils'
 
+interface UserAvatarProps {
+  username: string
+  size?: 'xs' | 'sm' | 'md' | 'lg'
+  className?: string
+}
+
+export function UserAvatar({ username, size = 'sm', className }: UserAvatarProps) {
+  const tone = avatarTone(username)
+  const classes = ['avatar', `avatar-${size}`, className ?? ''].filter(Boolean).join(' ')
+  return (
+    <span className={classes} style={{ background: tone.bg, color: tone.fg }} aria-hidden="true">
+      {initialsFor(username)}
+    </span>
+  )
+}
+
 interface ConversationAvatarProps {
   conversation: Conversation
   meId: string
   usersById: Record<string, User>
-  size?: 'sm' | 'md' | 'lg'
+  size?: 'md' | 'lg'
 }
 
 export function ConversationAvatar({
@@ -18,19 +34,10 @@ export function ConversationAvatar({
 
   if (!isGroup) {
     const peer = peerNameFor(conversation, meId, usersById)
-    const tone = avatarTone(peer)
-    return (
-      <span
-        className={`avatar avatar-${size}`}
-        style={{ background: tone.bg, color: tone.fg }}
-        aria-hidden="true"
-      >
-        {initialsFor(peer)}
-      </span>
-    )
+    return <UserAvatar username={peer} size={size} />
   }
 
-  // Prefer two other members for an overlapping iMessage-style group avatar stack;
+  // Prefer two other members for an overlapping group avatar stack;
   // if fewer than 2 others exist, include self or fall back to a crisp group glyph.
   const orderedMembers = [
     ...conversation.members.filter((id) => id !== meId),

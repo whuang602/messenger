@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { safeStorageGet, safeStorageSet } from '../utils.ts'
+import { storeGet, storeSet } from './helpers.ts'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type ResolvedTheme = 'light' | 'dark'
@@ -95,17 +95,17 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
-export function readStoredThemeMode(): ThemeMode {
+function readStoredThemeMode(): ThemeMode {
   if (typeof window === 'undefined') return DEFAULT_THEME_MODE
-  return normalizeThemeMode(safeStorageGet(window.localStorage, THEME_STORAGE_KEY))
+  return normalizeThemeMode(storeGet('localStorage', THEME_STORAGE_KEY))
 }
 
-export function readStoredAccentId(): AccentId {
+function readStoredAccentId(): AccentId {
   if (typeof window === 'undefined') return DEFAULT_ACCENT
-  return normalizeAccentId(safeStorageGet(window.localStorage, ACCENT_STORAGE_KEY))
+  return normalizeAccentId(storeGet('localStorage', ACCENT_STORAGE_KEY))
 }
 
-export function applyAppearanceToDocument(resolvedTheme: ResolvedTheme, accent: AccentId): void {
+function applyAppearanceToDocument(resolvedTheme: ResolvedTheme, accent: AccentId): void {
   if (typeof document === 'undefined') return
   const root = document.documentElement
   root.dataset.theme = resolvedTheme
@@ -131,7 +131,6 @@ export interface AppearanceController {
   accent: AccentId
   setThemeMode: (mode: ThemeMode, origin?: ThemeTransitionOrigin) => void
   setAccent: (accent: AccentId) => void
-  cycleThemeMode: (origin?: ThemeTransitionOrigin) => void
 }
 
 export function useAppearance(): AppearanceController {
@@ -181,7 +180,7 @@ export function useAppearance(): AppearanceController {
     (nextMode: ThemeMode, origin?: ThemeTransitionOrigin) => {
       const next = normalizeThemeMode(nextMode)
       if (typeof window !== 'undefined') {
-        safeStorageSet(window.localStorage, THEME_STORAGE_KEY, next)
+        storeSet('localStorage', THEME_STORAGE_KEY, next)
       }
 
       const prevResolved = resolveTheme(themeModeRef.current, systemDarkRef.current)
@@ -283,18 +282,9 @@ export function useAppearance(): AppearanceController {
     accentRef.current = next
     setAccentState(next)
     if (typeof window !== 'undefined') {
-      safeStorageSet(window.localStorage, ACCENT_STORAGE_KEY, next)
+      storeSet('localStorage', ACCENT_STORAGE_KEY, next)
     }
   }, [])
-
-  const cycleThemeMode = useCallback(
-    (origin?: ThemeTransitionOrigin) => {
-      const prev = themeModeRef.current
-      const next: ThemeMode = prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'
-      applyThemeWithRipple(next, origin)
-    },
-    [applyThemeWithRipple],
-  )
 
   return {
     themeMode,
@@ -302,6 +292,5 @@ export function useAppearance(): AppearanceController {
     accent,
     setThemeMode,
     setAccent,
-    cycleThemeMode,
   }
 }
