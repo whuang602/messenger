@@ -814,7 +814,7 @@ EOF
   assert_contains "$dbx_env" "BOOTSTRAP_IN_DISTROBOX=1" "BOOTSTRAP_IN_DISTROBOX=1 inherited"
   assert_contains "$dbx_env" "PG_PASSWORD=${secret_pw}" "PG_PASSWORD inherited via env"
   assert_contains "$dbx_env" "DATA_ENCRYPTION_KEYS=${secret_keys}" "DATA_ENCRYPTION_KEYS inherited via env"
-  assert_contains "$dbx_env" "DATA_ENCRYPTION_KEY=${secret_key}" "DATA_ENCRYPTION_KEY inherited via env"
+  assert_not_contains "$dbx_env" "DATA_ENCRYPTION_KEY=${secret_key}" "DATA_ENCRYPTION_KEY suppressed when DATA_ENCRYPTION_KEYS is set"
   assert_contains "$dbx_env" "ADMIN_TOKEN=${secret_admin}" "ADMIN_TOKEN inherited via env"
   assert_contains "$dbx_env" "REGISTRATION_INVITE_CODE=${secret_invite}" "REGISTRATION_INVITE_CODE inherited via env"
 
@@ -981,8 +981,25 @@ EOF
     start_server
   )"
   assert_contains "$out_https" "Starting messenger-server on https://10.8.0.2:443" "start_server logs https:// when TLS vars are set"
-  assert_contains "$out_https" "BIN_ENV:TLS_CERT=/etc/messenger/certs/fullchain.pem|TLS_KEY=/etc/messenger/certs/privkey.pem|ENC=test_key_marker|ENCS=k2:test_keyring_marker|STATIC=${dir}/repo/web/dist" \
-    "start_server exports TLS, encryption, and static dir env vars"
+  assert_contains "$out_https" "BIN_ENV:TLS_CERT=/etc/messenger/certs/fullchain.pem|TLS_KEY=/etc/messenger/certs/privkey.pem|ENC=|ENCS=k2:test_keyring_marker|STATIC=${dir}/repo/web/dist" \
+    "start_server exports DATA_ENCRYPTION_KEYS without conflicting legacy DATA_ENCRYPTION_KEY"
+
+  local out_legacy_key
+  out_legacy_key="$(
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    # shellcheck disable=SC2034
+    REPO_ROOT="${dir}/repo"
+    # shellcheck disable=SC2034
+    MESSENGER_BIND_ADDR="127.0.0.1:8080"
+    # shellcheck disable=SC2034
+    DATA_ENCRYPTION_KEY="legacy_key_only"
+    unset DATA_ENCRYPTION_KEYS
+    start_server
+  )"
+  assert_contains "$out_legacy_key" "ENC=legacy_key_only|ENCS=|" \
+    "start_server still exports legacy DATA_ENCRYPTION_KEY when DATA_ENCRYPTION_KEYS is unset"
 
   # Standard host summary (BOOTSTRAP_IN_DISTROBOX=0) remains backwards-compatible (not wrapped in distrobox)
   local out_std

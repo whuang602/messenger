@@ -45,7 +45,9 @@ pub enum AppError {
 impl From<StorageError> for AppError {
     fn from(err: StorageError) -> Self {
         match err {
-            StorageError::AlreadyExists(msg) => AppError::Conflict(msg),
+            StorageError::AlreadyExists(msg) | StorageError::Conflict(msg) => {
+                AppError::Conflict(msg)
+            }
             StorageError::NotFound(msg) => AppError::NotFound(msg),
             StorageError::InvalidInput(msg) => AppError::BadRequest(msg),
             StorageError::Forbidden(msg) => AppError::Forbidden(msg),

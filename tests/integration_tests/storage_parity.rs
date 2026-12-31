@@ -2104,7 +2104,6 @@ async fn migrate_v8_escapes_pre_v2_plaintext_prefixes_across_postgres_and_custom
 async fn reencrypt_integrity_cas_audit_message_decrypt_and_readonly_probe() {
     use messenger_server::crypto::{DataCipher, DataKeyRing};
     use messenger_server::models::AttachmentMeta;
-    use messenger_server::storage::StorageError;
 
     let isolated = create_isolated_pg_db().await;
     let test_db_url = isolated.db_url;
@@ -2259,14 +2258,13 @@ async fn reencrypt_integrity_cas_audit_message_decrypt_and_readonly_probe() {
         ])
         .unwrap(),
     ));
-    let err = dual_store
+    let corrupt_report = dual_store
         .reencrypt_at_rest_batch(0, 10)
         .await
-        .expect_err("corrupted attachment sha256 must fail re-encryption closed");
-    assert!(
-        matches!(err, StorageError::Encryption(ref m) if m.contains("SHA-256")),
-        "expected SHA-256 StorageError::Encryption, got: {err:?}"
-    );
+        .expect("corrupted attachment sha256 should be quarantined without aborting batch");
+    assert_eq!(corrupt_report.attachments_reencrypted, 0);
+    assert_eq!(corrupt_report.skipped_attachments, 1);
+    assert!(!corrupt_report.done, "done must stay false while corrupt rows are skipped");
     let unchanged_pg_att: Vec<u8> = sqlx::query_scalar("SELECT data FROM attachments WHERE id = $1")
         .bind(att.id)
         .fetch_one(dual_store.postgres().pool())
@@ -2400,12 +2398,26 @@ async fn reencrypt_heals_custom_db_mirror_drift_and_probe_detects_lag() {
     let heal_report = dual_store.reencrypt_at_rest_batch(10, 10).await.unwrap();
     assert_eq!(heal_report.messages_reencrypted, 1);
     assert_eq!(heal_report.attachments_reencrypted, 1);
+    assert_eq!(heal_report.healed_messages, 1);
+    assert_eq!(heal_report.healed_attachments, 1);
     assert_eq!(heal_report.remaining_messages, 0);
     assert_eq!(heal_report.remaining_attachments, 0);
     assert!(heal_report.done);
+    let compactions_after_heal = dual_store.custom_db().compactions();
     assert!(
-        dual_store.custom_db().compactions() > compactions_before,
+        compactions_after_heal > compactions_before,
         "healing final custom_db lag must trigger compaction"
+    );
+
+    // Calling reencrypt again when already done MUST NOT trigger another compaction.
+    let noop_report = dual_store.reencrypt_at_rest_batch(10, 10).await.unwrap();
+    assert!(noop_report.done);
+    assert_eq!(noop_report.messages_reencrypted, 0);
+    assert_eq!(noop_report.attachments_reencrypted, 0);
+    assert_eq!(
+        dual_store.custom_db().compactions(),
+        compactions_after_heal,
+        "no-op reencrypt after done must not trigger redundant compaction"
     );
 
     let audit = dual_store.run_full_audit().await.unwrap();

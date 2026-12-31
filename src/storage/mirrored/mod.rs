@@ -6,7 +6,7 @@ mod telemetry;
 pub use backfill::BackfillSummary;
 pub use telemetry::{MAX_AUDIT_DISCREPANCIES, MAX_SNAPSHOT_BYTES, redact_token, sanitize_value};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -80,6 +80,8 @@ pub struct MirroredStore {
     session_idle_ttl_days: u64,
     telemetry: Telemetry,
     maintenance_permit: Arc<Semaphore>,
+    reencrypt_skipped_msgs: Arc<Mutex<HashSet<Uuid>>>,
+    reencrypt_skipped_atts: Arc<Mutex<HashSet<Uuid>>>,
     conv_locks: KeyLockMap,
     user_locks: KeyLockMap,
 }
@@ -108,6 +110,8 @@ impl MirroredStore {
             session_idle_ttl_days: crate::config::DEFAULT_SESSION_IDLE_TTL_DAYS,
             telemetry: Arc::new(Mutex::new(TelemetryState::new(max_discrepancies))),
             maintenance_permit: Arc::new(Semaphore::new(1)),
+            reencrypt_skipped_msgs: Arc::new(Mutex::new(HashSet::new())),
+            reencrypt_skipped_atts: Arc::new(Mutex::new(HashSet::new())),
             conv_locks: Arc::new(Mutex::new(HashMap::new())),
             user_locks: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -116,12 +120,16 @@ impl MirroredStore {
     /// Configures a key-versioned AES-256-GCM key ring for encryption at rest and key rotation.
     pub fn with_key_ring(mut self, key_ring: Option<DataKeyRing>) -> Self {
         self.key_ring = key_ring;
+        self.reencrypt_skipped_msgs = Arc::new(Mutex::new(HashSet::new()));
+        self.reencrypt_skipped_atts = Arc::new(Mutex::new(HashSet::new()));
         self
     }
 
     /// Enables or disables single-key AES-256-GCM encryption at rest (wrapped as key ID `"v1"`).
     pub fn with_cipher(mut self, cipher: Option<DataCipher>) -> Self {
         self.key_ring = cipher.map(DataKeyRing::from_legacy_cipher);
+        self.reencrypt_skipped_msgs = Arc::new(Mutex::new(HashSet::new()));
+        self.reencrypt_skipped_atts = Arc::new(Mutex::new(HashSet::new()));
         self
     }
 
@@ -152,12 +160,27 @@ impl MirroredStore {
         &self.custom_db
     }
 
-    /// Drains any in-flight maintenance operation (audit or re-encryption) and every
-    /// pending mirrored `db-engine` operation, then stops the worker thread and releases
-    /// the custom DB file lock. Call once during graceful shutdown, after the HTTP server
-    /// has stopped accepting requests.
+    /// Drains any in-flight maintenance operation (audit or re-encryption) up to a bounded
+    /// timeout, drains every pending mirrored `db-engine` operation, then stops the worker
+    /// thread and releases the custom DB file lock. Call once during graceful shutdown.
     pub async fn shutdown(&self) {
-        let _maintenance = self.maintenance_permit.acquire().await;
+        const SHUTDOWN_MAINTENANCE_WAIT: Duration = Duration::from_secs(15);
+        let _maintenance = match tokio::time::timeout(
+            SHUTDOWN_MAINTENANCE_WAIT,
+            self.maintenance_permit.acquire(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Some(permit),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = SHUTDOWN_MAINTENANCE_WAIT.as_secs(),
+                    "timed out waiting for in-flight maintenance task during shutdown; draining mirror queue"
+                );
+                None
+            }
+        };
         let depth = self.custom_db.queue_depth();
         tracing::info!(pending = depth, "draining custom db mirror queue");
         self.custom_db.shutdown().await;

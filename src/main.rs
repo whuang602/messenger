@@ -192,10 +192,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if report.done {
                 break;
             }
-            if report.messages_reencrypted == 0 && report.attachments_reencrypted == 0 {
+            if report.messages_reencrypted == 0
+                && report.attachments_reencrypted == 0
+                && report.orphans_removed == 0
+            {
                 run_error = Some(format!(
-                    "re-encryption made no progress with {} messages and {} attachments remaining",
-                    report.remaining_messages, report.remaining_attachments
+                    "re-encryption stopped with {} remaining messages, {} remaining attachments, {} skipped corrupt messages, and {} skipped corrupt attachments",
+                    report.remaining_messages,
+                    report.remaining_attachments,
+                    report.skipped_messages,
+                    report.skipped_attachments
                 ));
                 break;
             }

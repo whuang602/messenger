@@ -22,11 +22,11 @@ impl MirroredStore {
     /// between PostgreSQL and `db-engine`.
     ///
     /// Only one audit or re-encryption batch may run at a time; a concurrent call fails
-    /// fast with `StorageError::InvalidInput("storage audit or re-encryption already in progress")`.
+    /// fast with `StorageError::Conflict("storage audit or re-encryption already in progress")`.
     /// Message bodies, raw image bytes, and session tokens are redacted from the report.
     pub async fn run_full_audit(&self) -> StorageResult<AuditReport> {
         let _permit = self.maintenance_permit.try_acquire().map_err(|_| {
-            StorageError::InvalidInput("storage audit or re-encryption already in progress".into())
+            StorageError::Conflict("storage audit or re-encryption already in progress".into())
         })?;
 
         if !self.mode.mirrors_writes() {

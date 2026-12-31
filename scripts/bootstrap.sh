@@ -1230,6 +1230,10 @@ export_runtime_env_vars() {
     PG_MAX_CONNECTIONS \
     MAX_DISCREPANCY_LOG
   do
+    if [[ "$var" == "DATA_ENCRYPTION_KEY" && -n "${DATA_ENCRYPTION_KEYS:-}" ]]; then
+      unset DATA_ENCRYPTION_KEY
+      continue
+    fi
     if [[ -n "${!var:-}" ]]; then
       export "${var?}"
     fi

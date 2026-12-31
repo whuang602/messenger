@@ -258,6 +258,12 @@ pub enum MirrorWrite {
         attachment_id: Uuid,
         new_data: Vec<u8>,
     },
+    DeleteOrphanMessage {
+        message_id: Uuid,
+    },
+    DeleteOrphanAttachment {
+        attachment_id: Uuid,
+    },
 }
 
 impl std::fmt::Debug for MirrorWrite {
@@ -352,6 +358,14 @@ impl std::fmt::Debug for MirrorWrite {
                 .field("attachment_id", attachment_id)
                 .field("bytes", &new_data.len())
                 .finish(),
+            MirrorWrite::DeleteOrphanMessage { message_id } => f
+                .debug_struct("DeleteOrphanMessage")
+                .field("message_id", message_id)
+                .finish(),
+            MirrorWrite::DeleteOrphanAttachment { attachment_id } => f
+                .debug_struct("DeleteOrphanAttachment")
+                .field("attachment_id", attachment_id)
+                .finish(),
         }
     }
 }
@@ -406,6 +420,12 @@ impl MirrorWrite {
                 attachment_id,
                 new_data,
             } => ops::update_attachment_data(engine, attachment_id, new_data),
+            MirrorWrite::DeleteOrphanMessage { message_id } => {
+                ops::delete_orphan_message(engine, message_id)
+            }
+            MirrorWrite::DeleteOrphanAttachment { attachment_id } => {
+                ops::delete_orphan_attachment(engine, attachment_id)
+            }
         }
     }
 }

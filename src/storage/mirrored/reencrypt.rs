@@ -45,12 +45,16 @@ impl MirroredStore {
     /// identical in [`MirroredStore::run_full_audit`].
     ///
     /// Mutually exclusive with [`MirroredStore::run_full_audit`] and other re-encryption
-    /// batches; a concurrent call fails fast with `StorageError::InvalidInput(...)`.
+    /// batches; a concurrent call fails fast with `StorageError::Conflict(...)` (HTTP 409).
     /// Passing `(0, 0)` performs a read-only progress check returning remaining counts.
     ///
+    /// Rows that fail decryption or SHA-256 verification are quarantined (skipped without
+    /// modifying either store) so a single corrupt row cannot block healthy rows from rotating;
+    /// `done` remains `false` whenever any rows were skipped.
+    ///
     /// When the final rows finish rotating (`done == true`) and mirroring is enabled, triggers
-    /// an online `db-engine` compaction so superseded plaintext or retired-key frames do not
-    /// remain on disk in `messenger_custom.db`.
+    /// an online `db-engine` compaction once (only when this call actually rotated, healed, or
+    /// pruned rows) to reclaim superseded frames from `messenger_custom.db`.
     pub async fn reencrypt_at_rest_batch(
         &self,
         max_messages: usize,
@@ -63,47 +67,79 @@ impl MirroredStore {
             ));
         };
 
-        // Read-only progress probe: return remaining counts immediately without blocking
-        // on or contending with an active audit or re-encryption batch.
+        // Read-only progress probe: avoid O(N) custom_db rescans while PostgreSQL still has
+        // unrotated rows or while another maintenance batch holds the permit.
         if max_messages == 0 && max_attachments == 0 {
             let active_key_id = key_ring.active_kid().to_string();
             let msg_prefix = key_ring.active_message_prefix();
             let att_prefix = key_ring.active_attachment_prefix();
+            let skipped_msg_ids: Vec<uuid::Uuid> = self
+                .reencrypt_skipped_msgs
+                .lock()
+                .map(|g| g.iter().copied().collect())
+                .unwrap_or_default();
+            let skipped_att_ids: Vec<uuid::Uuid> = self
+                .reencrypt_skipped_atts
+                .lock()
+                .map(|g| g.iter().copied().collect())
+                .unwrap_or_default();
             let pg_rem_msgs = self
                 .postgres
-                .count_messages_needing_reencrypt(&msg_prefix)
+                .count_messages_needing_reencrypt(&msg_prefix, &skipped_msg_ids)
                 .await?;
             let pg_rem_atts = self
                 .postgres
-                .count_attachments_needing_reencrypt(&att_prefix)
+                .count_attachments_needing_reencrypt(&att_prefix, &skipped_att_ids)
                 .await?;
-            let (remaining_messages, remaining_attachments) = if self.mode.mirrors_writes() {
-                let custom_rem_msgs = self
-                    .custom_db
-                    .list_unrotated_message_ids(msg_prefix)
-                    .await?
-                    .len() as u64;
-                let custom_rem_atts = self
-                    .custom_db
-                    .list_unrotated_attachment_ids(att_prefix)
-                    .await?
-                    .len() as u64;
-                (
-                    pg_rem_msgs.max(custom_rem_msgs),
-                    pg_rem_atts.max(custom_rem_atts),
-                )
-            } else {
-                (pg_rem_msgs, pg_rem_atts)
-            };
-            // Only report `done: true` when no maintenance batch/compaction holds the
-            // permit and neither store has unrotated rows remaining.
-            let done = self.maintenance_permit.available_permits() > 0
+
+            let probe_permit = self.maintenance_permit.clone().try_acquire_owned().ok();
+            let (remaining_messages, remaining_attachments) =
+                if self.mode.mirrors_writes() && probe_permit.is_some() {
+                    let custom_rem_msgs = if pg_rem_msgs == 0 {
+                        let skip_set: std::collections::HashSet<_> =
+                            skipped_msg_ids.iter().copied().collect();
+                        self.custom_db
+                            .list_unrotated_message_ids(msg_prefix)
+                            .await?
+                            .into_iter()
+                            .filter(|id| !skip_set.contains(id))
+                            .count() as u64
+                    } else {
+                        0
+                    };
+                    let custom_rem_atts = if pg_rem_atts == 0 {
+                        let skip_set: std::collections::HashSet<_> =
+                            skipped_att_ids.iter().copied().collect();
+                        self.custom_db
+                            .list_unrotated_attachment_ids(att_prefix)
+                            .await?
+                            .into_iter()
+                            .filter(|id| !skip_set.contains(id))
+                            .count() as u64
+                    } else {
+                        0
+                    };
+                    (
+                        pg_rem_msgs.max(custom_rem_msgs),
+                        pg_rem_atts.max(custom_rem_atts),
+                    )
+                } else {
+                    (pg_rem_msgs, pg_rem_atts)
+                };
+            let done = probe_permit.is_some()
                 && remaining_messages == 0
-                && remaining_attachments == 0;
+                && remaining_attachments == 0
+                && skipped_msg_ids.is_empty()
+                && skipped_att_ids.is_empty();
             return Ok(ReencryptReport {
                 active_key_id,
                 messages_reencrypted: 0,
                 attachments_reencrypted: 0,
+                healed_messages: 0,
+                healed_attachments: 0,
+                skipped_messages: skipped_msg_ids.len(),
+                skipped_attachments: skipped_att_ids.len(),
+                orphans_removed: 0,
                 remaining_messages,
                 remaining_attachments,
                 done,
@@ -115,7 +151,7 @@ impl MirroredStore {
             .clone()
             .try_acquire_owned()
             .map_err(|_| {
-                StorageError::InvalidInput(
+                StorageError::Conflict(
                     "storage audit or re-encryption already in progress".into(),
                 )
             })?;
@@ -131,10 +167,16 @@ impl MirroredStore {
             let att_prefix = key_ring.active_attachment_prefix();
 
             let mut messages_reencrypted = 0usize;
+            let mut skipped_messages_this_batch = 0usize;
             if max_messages > 0 {
+                let exclude_msgs: Vec<uuid::Uuid> = this
+                    .reencrypt_skipped_msgs
+                    .lock()
+                    .map(|g| g.iter().copied().collect())
+                    .unwrap_or_default();
                 let candidates = this
                     .postgres
-                    .list_messages_needing_reencrypt(&msg_prefix, max_messages)
+                    .list_messages_needing_reencrypt(&msg_prefix, &exclude_msgs, max_messages)
                     .await?;
                 for (msg_id, conv_id, old_body) in candidates {
                     if cancelled.load(Ordering::Acquire) {
@@ -143,11 +185,22 @@ impl MirroredStore {
                     if key_ring.is_message_on_active_key(&old_body) {
                         continue;
                     }
-                    let plaintext = Zeroizing::new(
-                        key_ring
-                            .decrypt_message_body(msg_id, conv_id, &old_body)
-                            .map_err(StorageError::Encryption)?,
-                    );
+                    let plaintext = match key_ring.decrypt_message_body(msg_id, conv_id, &old_body)
+                    {
+                        Ok(plain) => Zeroizing::new(plain),
+                        Err(err) => {
+                            tracing::error!(
+                                message_id = %msg_id,
+                                error = %err,
+                                "skipping undecryptable message during at-rest re-encryption"
+                            );
+                            if let Ok(mut guard) = this.reencrypt_skipped_msgs.lock() {
+                                guard.insert(msg_id);
+                            }
+                            skipped_messages_this_batch += 1;
+                            continue;
+                        }
+                    };
                     let new_body = key_ring
                         .encrypt_message_body(msg_id, conv_id, &plaintext)
                         .map_err(StorageError::Encryption)?;
@@ -198,10 +251,16 @@ impl MirroredStore {
             }
 
             let mut attachments_reencrypted = 0usize;
+            let mut skipped_attachments_this_batch = 0usize;
             if max_attachments > 0 && !cancelled.load(Ordering::Acquire) {
+                let exclude_atts: Vec<uuid::Uuid> = this
+                    .reencrypt_skipped_atts
+                    .lock()
+                    .map(|g| g.iter().copied().collect())
+                    .unwrap_or_default();
                 let att_ids = this
                     .postgres
-                    .list_attachment_ids_needing_reencrypt(&att_prefix, max_attachments)
+                    .list_attachment_ids_needing_reencrypt(&att_prefix, &exclude_atts, max_attachments)
                     .await?;
                 for att_id in att_ids {
                     if cancelled.load(Ordering::Acquire) {
@@ -222,7 +281,7 @@ impl MirroredStore {
                     let conv_id = att.meta.conversation_id;
                     let expected_plain_sha = att.meta.sha256;
                     let old_data = att.data;
-                    let (old_data_sha256, new_data) = tokio::task::spawn_blocking(move || {
+                    let crypto_res = tokio::task::spawn_blocking(move || {
                         let old_sha: [u8; 32] = Sha256::digest(&old_data).into();
                         let plaintext = Zeroizing::new(
                             ring_clone
@@ -242,7 +301,25 @@ impl MirroredStore {
                         Ok::<([u8; 32], Vec<u8>), StorageError>((old_sha, reencrypted))
                     })
                     .await
-                    .map_err(|e| StorageError::Join(format!("attachment re-encryption task failed: {e}")))??;
+                    .map_err(|e| {
+                        StorageError::Join(format!("attachment re-encryption task failed: {e}"))
+                    })?;
+
+                    let (old_data_sha256, new_data) = match crypto_res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::error!(
+                                attachment_id = %meta_id,
+                                error = %err,
+                                "skipping undecryptable or corrupted attachment during at-rest re-encryption"
+                            );
+                            if let Ok(mut guard) = this.reencrypt_skipped_atts.lock() {
+                                guard.insert(meta_id);
+                            }
+                            skipped_attachments_this_batch += 1;
+                            continue;
+                        }
+                    };
 
                     if cancelled.load(Ordering::Acquire) {
                         break;
@@ -292,23 +369,70 @@ impl MirroredStore {
                 }
             }
 
-            // Heal any `db-engine` mirror lag (e.g. a prior crash or ENOSPC between a
-            // PostgreSQL CAS commit and the `db-engine` mirror write) by copying the
-            // already-rotated authoritative ciphertext from PostgreSQL into `db-engine`.
-            if this.mode.mirrors_writes() && !cancelled.load(Ordering::Acquire) {
+            let skipped_msg_ids: Vec<uuid::Uuid> = this
+                .reencrypt_skipped_msgs
+                .lock()
+                .map(|g| g.iter().copied().collect())
+                .unwrap_or_default();
+            let skipped_att_ids: Vec<uuid::Uuid> = this
+                .reencrypt_skipped_atts
+                .lock()
+                .map(|g| g.iter().copied().collect())
+                .unwrap_or_default();
+            let pg_rem_msgs = this
+                .postgres
+                .count_messages_needing_reencrypt(&msg_prefix, &skipped_msg_ids)
+                .await?;
+            let pg_rem_atts = this
+                .postgres
+                .count_attachments_needing_reencrypt(&att_prefix, &skipped_att_ids)
+                .await?;
+
+            // Single-pass `db-engine` heal & orphan cleanup: only scan `db-engine` once
+            // PostgreSQL has finished rotating that table (avoiding O(N^2) rescans on
+            // intermediate batches and computing remaining counts from the same single pass).
+            let mut healed_messages = 0usize;
+            let mut healed_attachments = 0usize;
+            let mut orphans_removed = 0usize;
+            let mut custom_rem_msgs = 0u64;
+            let mut custom_rem_atts = 0u64;
+            let mirrors_writes = this.mode.mirrors_writes();
+            let mut checked_custom_msgs = !mirrors_writes;
+            let mut checked_custom_atts = !mirrors_writes;
+
+            if mirrors_writes && !cancelled.load(Ordering::Acquire) {
                 let _ = this.custom_db.flush().await;
 
-                if messages_reencrypted < max_messages {
-                    let lag_msgs = this
+                if pg_rem_msgs == 0 {
+                    let skip_set: std::collections::HashSet<_> =
+                        skipped_msg_ids.iter().copied().collect();
+                    let lag_msgs: Vec<_> = this
                         .custom_db
-                        .list_unrotated_message_ids(msg_prefix.clone())
-                        .await?;
-                    for msg_id in lag_msgs.into_iter().take(max_messages - messages_reencrypted) {
+                        .list_unrotated_message_ids(msg_prefix)
+                        .await?
+                        .into_iter()
+                        .filter(|id| !skip_set.contains(id))
+                        .collect();
+                    let total_lag = lag_msgs.len();
+                    let budget = max_messages.saturating_sub(messages_reencrypted);
+                    let mut processed = 0usize;
+                    for msg_id in lag_msgs.into_iter().take(budget) {
                         if cancelled.load(Ordering::Acquire) {
                             break;
                         }
                         let t0 = Instant::now();
                         let Some(pg_msg) = this.postgres.get_message(msg_id).await? else {
+                            let pending = this
+                                .enqueue_mirror_write(MirrorWrite::DeleteOrphanMessage {
+                                    message_id: msg_id,
+                                })
+                                .await;
+                            if let Some(pending) = pending {
+                                let (res, _) = pending.wait().await;
+                                res?;
+                            }
+                            orphans_removed += 1;
+                            processed += 1;
                             continue;
                         };
                         let pg_elapsed = t0.elapsed();
@@ -343,23 +467,43 @@ impl MirroredStore {
                             }
                         }
                         messages_reencrypted += 1;
+                        healed_messages += 1;
+                        processed += 1;
                     }
+                    custom_rem_msgs = total_lag.saturating_sub(processed) as u64;
+                    checked_custom_msgs = true;
                 }
 
-                if attachments_reencrypted < max_attachments && !cancelled.load(Ordering::Acquire) {
-                    let lag_atts = this
+                if pg_rem_atts == 0 && !cancelled.load(Ordering::Acquire) {
+                    let skip_set: std::collections::HashSet<_> =
+                        skipped_att_ids.iter().copied().collect();
+                    let lag_atts: Vec<_> = this
                         .custom_db
-                        .list_unrotated_attachment_ids(att_prefix.clone())
-                        .await?;
-                    for att_id in lag_atts
+                        .list_unrotated_attachment_ids(att_prefix)
+                        .await?
                         .into_iter()
-                        .take(max_attachments - attachments_reencrypted)
-                    {
+                        .filter(|id| !skip_set.contains(id))
+                        .collect();
+                    let total_lag = lag_atts.len();
+                    let budget = max_attachments.saturating_sub(attachments_reencrypted);
+                    let mut processed = 0usize;
+                    for att_id in lag_atts.into_iter().take(budget) {
                         if cancelled.load(Ordering::Acquire) {
                             break;
                         }
                         let t0 = Instant::now();
                         let Some(pg_att) = this.postgres.get_attachment(att_id).await? else {
+                            let pending = this
+                                .enqueue_mirror_write(MirrorWrite::DeleteOrphanAttachment {
+                                    attachment_id: att_id,
+                                })
+                                .await;
+                            if let Some(pending) = pending {
+                                let (res, _) = pending.wait().await;
+                                res?;
+                            }
+                            orphans_removed += 1;
+                            processed += 1;
                             continue;
                         };
                         let pg_elapsed = t0.elapsed();
@@ -392,48 +536,32 @@ impl MirroredStore {
                             }
                         }
                         attachments_reencrypted += 1;
+                        healed_attachments += 1;
+                        processed += 1;
                     }
+                    custom_rem_atts = total_lag.saturating_sub(processed) as u64;
+                    checked_custom_atts = true;
                 }
             }
 
-            let pg_rem_msgs = this
-                .postgres
-                .count_messages_needing_reencrypt(&msg_prefix)
-                .await?;
-            let pg_rem_atts = this
-                .postgres
-                .count_attachments_needing_reencrypt(&att_prefix)
-                .await?;
-            let (remaining_messages, remaining_attachments) = if this.mode.mirrors_writes() {
-                let _ = this.custom_db.flush().await;
-                let custom_rem_msgs = this
-                    .custom_db
-                    .list_unrotated_message_ids(msg_prefix)
-                    .await?
-                    .len() as u64;
-                let custom_rem_atts = this
-                    .custom_db
-                    .list_unrotated_attachment_ids(att_prefix)
-                    .await?
-                    .len() as u64;
-                (
-                    pg_rem_msgs.max(custom_rem_msgs),
-                    pg_rem_atts.max(custom_rem_atts),
-                )
-            } else {
-                (pg_rem_msgs, pg_rem_atts)
-            };
-            let done = remaining_messages == 0 && remaining_attachments == 0;
+            let was_cancelled = cancelled.load(Ordering::Acquire);
+            let remaining_messages = pg_rem_msgs.max(custom_rem_msgs);
+            let remaining_attachments = pg_rem_atts.max(custom_rem_atts);
+            let total_skipped_msgs = skipped_msg_ids.len().max(skipped_messages_this_batch);
+            let total_skipped_atts = skipped_att_ids.len().max(skipped_attachments_this_batch);
+            let done = !was_cancelled
+                && checked_custom_msgs
+                && checked_custom_atts
+                && remaining_messages == 0
+                && remaining_attachments == 0
+                && total_skipped_msgs == 0
+                && total_skipped_atts == 0;
 
-            // Compact `db-engine` once all rows in both stores are rotated so superseded
-            // plaintext or retired-key ciphertext frames are scrubbed from the append-only
-            // log on disk. Run even if the caller disconnected after the final row finished.
+            // Compact `db-engine` once when this batch finishes rotating/healing/pruning
+            // the final remaining rows (never on subsequent no-op calls after `done`).
             if done
-                && (max_messages > 0 || max_attachments > 0)
-                && this.mode.mirrors_writes()
-                && (messages_reencrypted > 0
-                    || attachments_reencrypted > 0
-                    || this.custom_db.stats().is_ok_and(|s| s.dead_bytes > 0))
+                && mirrors_writes
+                && (messages_reencrypted > 0 || attachments_reencrypted > 0 || orphans_removed > 0)
             {
                 this.custom_db.compact().await?;
             }
@@ -442,6 +570,11 @@ impl MirroredStore {
                 active_key_id,
                 messages_reencrypted,
                 attachments_reencrypted,
+                healed_messages,
+                healed_attachments,
+                skipped_messages: total_skipped_msgs,
+                skipped_attachments: total_skipped_atts,
+                orphans_removed,
                 remaining_messages,
                 remaining_attachments,
                 done,

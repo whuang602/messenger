@@ -1930,10 +1930,11 @@ impl PostgresStore {
     }
 
     /// Lists up to `limit` messages `(id, conversation_id, body)` whose stored body does not
-    /// start with `active_prefix` (e.g. `enc:v2:<active_kid>:`).
+    /// start with `active_prefix` (e.g. `enc:v2:<active_kid>:`), skipping any IDs in `exclude_ids`.
     pub async fn list_messages_needing_reencrypt(
         &self,
         active_prefix: &str,
+        exclude_ids: &[Uuid],
         limit: usize,
     ) -> StorageResult<Vec<(Uuid, Uuid, String)>> {
         if limit == 0 {
@@ -1943,10 +1944,12 @@ impl PostgresStore {
             "SELECT id, conversation_id, body
              FROM messages
              WHERE NOT starts_with(body, $1)
+               AND NOT (id = ANY($2))
              ORDER BY created_at ASC, id ASC
-             LIMIT $2",
+             LIMIT $3",
         )
         .bind(active_prefix)
+        .bind(exclude_ids)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
@@ -1957,14 +1960,20 @@ impl PostgresStore {
             .collect())
     }
 
-    /// Counts messages whose stored body does not start with `active_prefix`.
-    pub async fn count_messages_needing_reencrypt(&self, active_prefix: &str) -> StorageResult<u64> {
+    /// Counts messages whose stored body does not start with `active_prefix`, excluding `exclude_ids`.
+    pub async fn count_messages_needing_reencrypt(
+        &self,
+        active_prefix: &str,
+        exclude_ids: &[Uuid],
+    ) -> StorageResult<u64> {
         let row = sqlx::query(
             "SELECT COUNT(*)::BIGINT AS cnt
              FROM messages
-             WHERE NOT starts_with(body, $1)",
+             WHERE NOT starts_with(body, $1)
+               AND NOT (id = ANY($2))",
         )
         .bind(active_prefix)
+        .bind(exclude_ids)
         .fetch_one(&self.pool)
         .await?;
         let count: i64 = row.get("cnt");
@@ -1992,11 +2001,11 @@ impl PostgresStore {
     }
 
     /// Lists up to `limit` attachment IDs whose stored binary payload does not start with
-    /// `active_prefix` (e.g. `MENC\x02<kid_len><active_kid>`). IDs are returned so callers
-    /// can stream-reencrypt one attachment at a time without buffering an entire batch in RAM.
+    /// `active_prefix` (e.g. `MENC\x02<kid_len><active_kid>`), skipping any IDs in `exclude_ids`.
     pub async fn list_attachment_ids_needing_reencrypt(
         &self,
         active_prefix: &[u8],
+        exclude_ids: &[Uuid],
         limit: usize,
     ) -> StorageResult<Vec<Uuid>> {
         if limit == 0 {
@@ -2007,12 +2016,14 @@ impl PostgresStore {
         let rows = sqlx::query(
             "SELECT id
              FROM attachments
-             WHERE octet_length(data) < $2 OR substring(data FROM 1 FOR $2) <> $1
+             WHERE (octet_length(data) < $2 OR substring(data FROM 1 FOR $2) <> $1)
+               AND NOT (id = ANY($3))
              ORDER BY created_at ASC, id ASC
-             LIMIT $3",
+             LIMIT $4",
         )
         .bind(active_prefix)
         .bind(prefix_len)
+        .bind(exclude_ids)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
@@ -2020,20 +2031,23 @@ impl PostgresStore {
         Ok(rows.into_iter().map(|r| r.get("id")).collect())
     }
 
-    /// Counts attachments whose stored payload does not start with `active_prefix`.
+    /// Counts attachments whose stored payload does not start with `active_prefix`, excluding `exclude_ids`.
     pub async fn count_attachments_needing_reencrypt(
         &self,
         active_prefix: &[u8],
+        exclude_ids: &[Uuid],
     ) -> StorageResult<u64> {
         let prefix_len = i32::try_from(active_prefix.len())
             .map_err(|_| StorageError::InvalidInput("attachment prefix too long".into()))?;
         let row = sqlx::query(
             "SELECT COUNT(*)::BIGINT AS cnt
              FROM attachments
-             WHERE octet_length(data) < $2 OR substring(data FROM 1 FOR $2) <> $1",
+             WHERE (octet_length(data) < $2 OR substring(data FROM 1 FOR $2) <> $1)
+               AND NOT (id = ANY($3))",
         )
         .bind(active_prefix)
         .bind(prefix_len)
+        .bind(exclude_ids)
         .fetch_one(&self.pool)
         .await?;
         let count: i64 = row.get("cnt");

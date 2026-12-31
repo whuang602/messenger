@@ -1005,16 +1005,20 @@ pub(super) fn update_attachment_data(
     commit_batch(engine, &batch)
 }
 
-/// Scans `msg:*` records in `db-engine` and returns message IDs whose stored body
-/// does not yet start with `active_prefix` (detecting mirror drift after a crash
-/// or `ENOSPC` between PostgreSQL CAS commit and `db-engine` mirror write).
+/// Scans `msg:*` keys one-by-one in `db-engine` (without buffering all messages in RAM)
+/// and returns message IDs whose stored body does not yet start with `active_prefix`.
 pub(crate) fn list_unrotated_message_ids(
     engine: &Engine,
     active_prefix: &str,
 ) -> StorageResult<Vec<Uuid>> {
-    let entries = scan_prefix(engine, b"msg:")?;
+    let keys = engine.keys_with_prefix(b"msg:");
     let mut ids = Vec::new();
-    for (_, bytes) in entries {
+    for key in keys {
+        let key_str = std::str::from_utf8(&key)
+            .map_err(|e| StorageError::CustomDb(format!("invalid UTF-8 msg key: {e}")))?;
+        let Some(bytes) = get_bytes(engine, key_str)? else {
+            continue;
+        };
         let msg: Message = serde_json::from_slice(&bytes)?;
         if !msg.body.starts_with(active_prefix) {
             ids.push(msg.id);
@@ -1049,4 +1053,25 @@ pub(crate) fn list_unrotated_attachment_ids(
     }
     ids.sort();
     Ok(ids)
+}
+
+/// Deletes an orphaned `msg:*` record (and its conversation index key if present) that
+/// no longer exists in authoritative PostgreSQL.
+pub(crate) fn delete_orphan_message(engine: &Engine, message_id: Uuid) -> StorageResult<()> {
+    let key = msg_key(message_id);
+    let mut batch = WriteBatch::new();
+    if let Some(msg) = get_json::<Message>(engine, &key)? {
+        batch.delete(conv_msg_key(msg.conversation_id, msg.seq).into_bytes());
+    }
+    batch.delete(key.into_bytes());
+    commit_batch(engine, &batch)
+}
+
+/// Deletes an orphaned `att_data:*` / `att_meta:*` record that no longer exists in
+/// authoritative PostgreSQL.
+pub(crate) fn delete_orphan_attachment(engine: &Engine, attachment_id: Uuid) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    batch.delete(att_data_key(attachment_id).into_bytes());
+    batch.delete(att_meta_key(attachment_id).into_bytes());
+    commit_batch(engine, &batch)
 }
