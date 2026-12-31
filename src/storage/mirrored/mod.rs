@@ -1164,6 +1164,23 @@ impl MirroredStore {
                     .await;
                 custom_res = retry_res;
                 custom_elapsed = retry_elapsed;
+
+                // During active re-encryption (`maintenance_permit` held), a row can
+                // commit in PostgreSQL moments before the mirror write is enqueued;
+                // yield briefly and retry once more to avoid transient mismatch noise.
+                if let Ok(ref retry_val) = custom_res
+                    && *retry_val != pg_val
+                    && self.maintenance_permit.available_permits() == 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let _ = self.custom_db.flush().await;
+                    let (retry2_res, retry2_elapsed) = self
+                        .custom_db
+                        .read_timed(move |engine| ops::get_attachment(engine, id))
+                        .await;
+                    custom_res = retry2_res;
+                    custom_elapsed = retry2_elapsed;
+                }
             }
             match (custom_res, custom_elapsed) {
                 (Ok(custom_val), custom_elapsed) => {
@@ -1383,9 +1400,23 @@ impl MirroredStore {
             // multi-key `WriteBatch`. Flush pending writes and retry once before
             // recording a discrepancy.
             let _ = self.custom_db.flush().await;
-            let (retry_res, retry_elapsed) = self.custom_db.read_timed(f).await;
+            let (retry_res, retry_elapsed) = self.custom_db.read_timed(f.clone()).await;
             custom_res = retry_res;
             custom_elapsed = retry_elapsed;
+
+            // During active re-encryption (`maintenance_permit` held), a row can
+            // commit in PostgreSQL moments before the mirror write is enqueued;
+            // yield briefly and retry once more to avoid transient mismatch noise.
+            if let Ok(ref retry_val) = custom_res
+                && retry_val != pg_val
+                && self.maintenance_permit.available_permits() == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = self.custom_db.flush().await;
+                let (retry2_res, retry2_elapsed) = self.custom_db.read_timed(f).await;
+                custom_res = retry2_res;
+                custom_elapsed = retry2_elapsed;
+            }
         }
         verify_read(
             &self.telemetry,

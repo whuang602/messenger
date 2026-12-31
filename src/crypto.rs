@@ -295,6 +295,9 @@ impl DataCipher {
             return Err("v2 encrypted message body requires DataKeyRing::decrypt_message_body".into());
         }
         let Some(encoded) = stored.strip_prefix(ENCRYPTED_BODY_PREFIX) else {
+            if stored.starts_with("enc:") || stored.starts_with("raw:") {
+                return Err("unrecognized reserved storage prefix in message body".into());
+            }
             return Ok(stored.to_string());
         };
         let combined = BASE64_STD
@@ -368,6 +371,9 @@ impl DataCipher {
             );
         }
         let Some(rest) = stored.strip_prefix(ENCRYPTED_ATTACHMENT_MAGIC) else {
+            if stored.starts_with(b"MENC") {
+                return Err("unrecognized reserved MENC header in attachment payload".into());
+            }
             return Ok(stored.to_vec());
         };
         if rest.len() < AES_GCM_NONCE_LEN + 16 {
@@ -706,6 +712,9 @@ impl DataKeyRing {
             })?;
             return cipher.decrypt_message_body(message_id, conversation_id, stored);
         }
+        if stored.starts_with("enc:") || stored.starts_with("raw:") {
+            return Err("unrecognized reserved storage prefix in message body".into());
+        }
         Ok(stored.to_string())
     }
 
@@ -762,6 +771,9 @@ impl DataKeyRing {
             })?;
             return cipher.decrypt_attachment_bytes(attachment_id, conversation_id, stored);
         }
+        if stored.starts_with(b"MENC") {
+            return Err("unrecognized reserved MENC header in attachment payload".into());
+        }
         Ok(stored.to_vec())
     }
 }
@@ -783,6 +795,8 @@ pub fn decrypt_message_body_opt(
     } else if stored.starts_with(ENCRYPTED_BODY_PREFIX) || stored.starts_with(ENCRYPTED_BODY_V2_PREFIX)
     {
         Err("stored message is encrypted at rest; set DATA_ENCRYPTION_KEYS or DATA_ENCRYPTION_KEY".into())
+    } else if stored.starts_with("enc:") || stored.starts_with("raw:") {
+        Err("unrecognized reserved storage prefix in message body".into())
     } else {
         Ok(stored.to_string())
     }
@@ -802,6 +816,8 @@ pub fn decrypt_attachment_bytes_opt(
         || stored.starts_with(ENCRYPTED_ATTACHMENT_V2_MAGIC)
     {
         Err("stored attachment is encrypted at rest; set DATA_ENCRYPTION_KEYS or DATA_ENCRYPTION_KEY".into())
+    } else if stored.starts_with(b"MENC") {
+        Err("unrecognized reserved MENC header in attachment payload".into())
     } else {
         Ok(stored.to_vec())
     }
@@ -1152,5 +1168,47 @@ mod tests {
             "password123",
             "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAA"
         ));
+    }
+
+    #[test]
+    fn unrecognized_prefix_versions_fail_closed() {
+        let msg_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        let conv_id = Uuid::new_v4();
+        let cipher = DataCipher::from_bytes([0x42; 32]);
+        let ring = DataKeyRing::from_entries(vec![("k1".into(), cipher.clone())]).unwrap();
+
+        for bad_msg in ["enc:v3:k1:AAAA", "enc:future", "raw:v2:hello", "raw:"] {
+            assert!(
+                cipher.decrypt_message_body(msg_id, conv_id, bad_msg).is_err(),
+                "DataCipher must fail closed on {bad_msg:?}"
+            );
+            assert!(
+                ring.decrypt_message_body(msg_id, conv_id, bad_msg).is_err(),
+                "DataKeyRing must fail closed on {bad_msg:?}"
+            );
+            assert!(
+                decrypt_message_body_opt(None, msg_id, conv_id, bad_msg).is_err(),
+                "decrypt_message_body_opt(None) must fail closed on {bad_msg:?}"
+            );
+        }
+
+        for bad_att in [b"MENC\x03payload".as_slice(), b"MENC", b"MENC\xFF"] {
+            assert!(
+                cipher
+                    .decrypt_attachment_bytes(att_id, conv_id, bad_att)
+                    .is_err(),
+                "DataCipher must fail closed on {bad_att:?}"
+            );
+            assert!(
+                ring.decrypt_attachment_bytes(att_id, conv_id, bad_att)
+                    .is_err(),
+                "DataKeyRing must fail closed on {bad_att:?}"
+            );
+            assert!(
+                decrypt_attachment_bytes_opt(None, att_id, conv_id, bad_att).is_err(),
+                "decrypt_attachment_bytes_opt(None) must fail closed on {bad_att:?}"
+            );
+        }
     }
 }

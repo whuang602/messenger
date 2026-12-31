@@ -2284,3 +2284,145 @@ async fn reencrypt_integrity_cas_audit_message_decrypt_and_readonly_probe() {
     store_k1.shutdown().await;
 }
 
+#[tokio::test]
+async fn reencrypt_heals_custom_db_mirror_drift_and_probe_detects_lag() {
+    use messenger_server::crypto::{DataCipher, DataKeyRing};
+    use messenger_server::models::AttachmentMeta;
+
+    let isolated = create_isolated_pg_db().await;
+    let test_db_url = isolated.db_url;
+    let _db_guard = isolated.guard;
+    let db_dir = tempfile::tempdir().expect("temp db dir");
+    let custom_db_path = db_dir.path().join("drift_heal.db");
+
+    let k1_cipher = DataCipher::from_bytes([0x61; 32]);
+    let k2_cipher = DataCipher::from_bytes([0x72; 32]);
+
+    let ring_k1 = DataKeyRing::from_entries(vec![("k1".into(), k1_cipher.clone())]).unwrap();
+    let store_k1 = open_store(&test_db_url, &custom_db_path)
+        .await
+        .with_key_ring(Some(ring_k1));
+    store_k1.migrate().await.unwrap();
+
+    let state_k1 = AppState::with_admin_token(store_k1.clone(), Some(ADMIN_TOKEN.into()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            build_router(state_k1).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let alice = register_user(&client, &base_url, "drift_alice").await;
+    let _bob = register_user(&client, &base_url, "drift_bob").await;
+
+    let conv: Conversation = client
+        .post(format!("{base_url}/api/v1/conversations/direct"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "peer_username": "drift_bob" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let msg: Message = client
+        .post(format!("{base_url}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "conversation_id": conv.id, "body": "drift-heal-secret-msg" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(b"DRIFT-HEAL-PNG-BYTES");
+    let att: AttachmentMeta = client
+        .post(format!("{base_url}/api/v1/conversations/{}/images", conv.id))
+        .bearer_auth(&alice.token)
+        .header("Content-Type", "image/png")
+        .header("X-Filename", "drift.png")
+        .body(png.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    task.abort();
+
+    // Simulate a crash between PostgreSQL CAS commit and db-engine mirror write:
+    // rotate both rows ONLY in PostgreSQL under k2, leaving db-engine on k1.
+    let ring_k2_k1 = DataKeyRing::from_entries(vec![
+        ("k2".into(), k2_cipher.clone()),
+        ("k1".into(), k1_cipher),
+    ])
+    .unwrap();
+    let k2_msg_body = ring_k2_k1
+        .encrypt_message_body(msg.id, conv.id, "drift-heal-secret-msg")
+        .unwrap();
+    let k2_att_bytes = ring_k2_k1
+        .encrypt_attachment_bytes(att.id, conv.id, &png)
+        .unwrap();
+    sqlx::query("UPDATE messages SET body = $2 WHERE id = $1")
+        .bind(msg.id)
+        .bind(&k2_msg_body)
+        .execute(store_k1.postgres().pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE attachments SET data = $2 WHERE id = $1")
+        .bind(att.id)
+        .bind(&k2_att_bytes)
+        .execute(store_k1.postgres().pool())
+        .await
+        .unwrap();
+
+    let dual_store = store_k1.clone().with_key_ring(Some(ring_k2_k1));
+
+    // PostgreSQL has 0 unrotated rows, but db-engine still lags by 1 message + 1 attachment.
+    // The (0, 0) probe MUST detect the custom_db lag and report done == false.
+    let probe_before = dual_store.reencrypt_at_rest_batch(0, 0).await.unwrap();
+    assert!(!probe_before.done, "probe must not report done while custom_db lags");
+    assert_eq!(probe_before.remaining_messages, 1);
+    assert_eq!(probe_before.remaining_attachments, 1);
+
+    // Running a batch heals both rows in db-engine, compacts, and restores full parity.
+    let compactions_before = dual_store.custom_db().compactions();
+    let heal_report = dual_store.reencrypt_at_rest_batch(10, 10).await.unwrap();
+    assert_eq!(heal_report.messages_reencrypted, 1);
+    assert_eq!(heal_report.attachments_reencrypted, 1);
+    assert_eq!(heal_report.remaining_messages, 0);
+    assert_eq!(heal_report.remaining_attachments, 0);
+    assert!(heal_report.done);
+    assert!(
+        dual_store.custom_db().compactions() > compactions_before,
+        "healing final custom_db lag must trigger compaction"
+    );
+
+    let audit = dual_store.run_full_audit().await.unwrap();
+    assert!(
+        audit.in_sync,
+        "audit must be 100% in sync after custom_db drift heal: {:?}",
+        audit.discrepancies
+    );
+
+    // Retiring k1 now succeeds cleanly with both stores decryptable under k2 only.
+    let k2_only = dual_store
+        .clone()
+        .with_key_ring(Some(DataKeyRing::from_entries(vec![("k2".into(), k2_cipher)]).unwrap()));
+    let audit_k2 = k2_only.run_full_audit().await.unwrap();
+    assert!(audit_k2.in_sync, "k2-only audit failed: {:?}", audit_k2.discrepancies);
+    let decrypted_att = k2_only.get_attachment(att.id).await.unwrap().unwrap();
+    assert_eq!(decrypted_att.data, png);
+
+    store_k1.shutdown().await;
+}

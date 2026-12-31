@@ -992,7 +992,7 @@ pub(super) fn update_message_body(
 pub(super) fn update_attachment_data(
     engine: &Engine,
     attachment_id: Uuid,
-    new_data: &[u8],
+    new_data: Vec<u8>,
 ) -> StorageResult<()> {
     let meta_key = att_meta_key(attachment_id);
     if !engine.contains_key(meta_key.as_bytes()) {
@@ -1001,6 +1001,52 @@ pub(super) fn update_attachment_data(
         )));
     }
     let mut batch = WriteBatch::new();
-    batch.set(att_data_key(attachment_id).into_bytes(), new_data.to_vec());
+    batch.set(att_data_key(attachment_id).into_bytes(), new_data);
     commit_batch(engine, &batch)
+}
+
+/// Scans `msg:*` records in `db-engine` and returns message IDs whose stored body
+/// does not yet start with `active_prefix` (detecting mirror drift after a crash
+/// or `ENOSPC` between PostgreSQL CAS commit and `db-engine` mirror write).
+pub(crate) fn list_unrotated_message_ids(
+    engine: &Engine,
+    active_prefix: &str,
+) -> StorageResult<Vec<Uuid>> {
+    let entries = scan_prefix(engine, b"msg:")?;
+    let mut ids = Vec::new();
+    for (_, bytes) in entries {
+        let msg: Message = serde_json::from_slice(&bytes)?;
+        if !msg.body.starts_with(active_prefix) {
+            ids.push(msg.id);
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// Scans `att_data:*` keys one-by-one in `db-engine` (without loading all blobs
+/// into RAM concurrently) and returns attachment IDs whose stored payload does
+/// not yet start with `active_prefix`.
+pub(crate) fn list_unrotated_attachment_ids(
+    engine: &Engine,
+    active_prefix: &[u8],
+) -> StorageResult<Vec<Uuid>> {
+    let keys = engine.keys_with_prefix(b"att_data:");
+    let mut ids = Vec::new();
+    for key in keys {
+        let key_str = std::str::from_utf8(&key)
+            .map_err(|e| StorageError::CustomDb(format!("invalid UTF-8 att_data key: {e}")))?;
+        let Some(id_str) = key_str.strip_prefix("att_data:") else {
+            continue;
+        };
+        let att_id = Uuid::parse_str(id_str)
+            .map_err(|e| StorageError::CustomDb(format!("invalid UUID in '{key_str}': {e}")))?;
+        if let Some(bytes) = get_bytes(engine, key_str)?
+            && !bytes.starts_with(active_prefix)
+        {
+            ids.push(att_id);
+        }
+    }
+    ids.sort();
+    Ok(ids)
 }

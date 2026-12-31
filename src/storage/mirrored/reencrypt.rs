@@ -69,21 +69,44 @@ impl MirroredStore {
             let active_key_id = key_ring.active_kid().to_string();
             let msg_prefix = key_ring.active_message_prefix();
             let att_prefix = key_ring.active_attachment_prefix();
-            let remaining_messages = self
+            let pg_rem_msgs = self
                 .postgres
                 .count_messages_needing_reencrypt(&msg_prefix)
                 .await?;
-            let remaining_attachments = self
+            let pg_rem_atts = self
                 .postgres
                 .count_attachments_needing_reencrypt(&att_prefix)
                 .await?;
+            let (remaining_messages, remaining_attachments) = if self.mode.mirrors_writes() {
+                let custom_rem_msgs = self
+                    .custom_db
+                    .list_unrotated_message_ids(msg_prefix)
+                    .await?
+                    .len() as u64;
+                let custom_rem_atts = self
+                    .custom_db
+                    .list_unrotated_attachment_ids(att_prefix)
+                    .await?
+                    .len() as u64;
+                (
+                    pg_rem_msgs.max(custom_rem_msgs),
+                    pg_rem_atts.max(custom_rem_atts),
+                )
+            } else {
+                (pg_rem_msgs, pg_rem_atts)
+            };
+            // Only report `done: true` when no maintenance batch/compaction holds the
+            // permit and neither store has unrotated rows remaining.
+            let done = self.maintenance_permit.available_permits() > 0
+                && remaining_messages == 0
+                && remaining_attachments == 0;
             return Ok(ReencryptReport {
                 active_key_id,
                 messages_reencrypted: 0,
                 attachments_reencrypted: 0,
                 remaining_messages,
                 remaining_attachments,
-                done: remaining_messages == 0 && remaining_attachments == 0,
+                done,
             });
         }
 
@@ -269,23 +292,145 @@ impl MirroredStore {
                 }
             }
 
-            let remaining_messages = this
+            // Heal any `db-engine` mirror lag (e.g. a prior crash or ENOSPC between a
+            // PostgreSQL CAS commit and the `db-engine` mirror write) by copying the
+            // already-rotated authoritative ciphertext from PostgreSQL into `db-engine`.
+            if this.mode.mirrors_writes() && !cancelled.load(Ordering::Acquire) {
+                let _ = this.custom_db.flush().await;
+
+                if messages_reencrypted < max_messages {
+                    let lag_msgs = this
+                        .custom_db
+                        .list_unrotated_message_ids(msg_prefix.clone())
+                        .await?;
+                    for msg_id in lag_msgs.into_iter().take(max_messages - messages_reencrypted) {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let t0 = Instant::now();
+                        let Some(pg_msg) = this.postgres.get_message(msg_id).await? else {
+                            continue;
+                        };
+                        let pg_elapsed = t0.elapsed();
+                        if !key_ring.is_message_on_active_key(&pg_msg.body) {
+                            continue;
+                        }
+                        let conv_guard = this.lock_conversation(pg_msg.conversation_id).await;
+                        let pending = this
+                            .enqueue_mirror_write(MirrorWrite::ReencryptMessage {
+                                message_id: msg_id,
+                                new_body: pg_msg.body,
+                            })
+                            .await;
+                        drop(conv_guard);
+                        if let Some(pending) = pending {
+                            let (res, custom_elapsed) = pending.wait().await;
+                            let is_err = res.is_err();
+                            let err_msg = res.as_ref().err().map(ToString::to_string);
+                            record_write(
+                                &this.telemetry,
+                                "reencrypt_message_heal",
+                                msg_id.to_string(),
+                                pg_elapsed,
+                                custom_elapsed,
+                                res,
+                            );
+                            if is_err {
+                                return Err(StorageError::CustomDb(format!(
+                                    "failed to heal mirrored message '{msg_id}': {}",
+                                    err_msg.unwrap_or_default()
+                                )));
+                            }
+                        }
+                        messages_reencrypted += 1;
+                    }
+                }
+
+                if attachments_reencrypted < max_attachments && !cancelled.load(Ordering::Acquire) {
+                    let lag_atts = this
+                        .custom_db
+                        .list_unrotated_attachment_ids(att_prefix.clone())
+                        .await?;
+                    for att_id in lag_atts
+                        .into_iter()
+                        .take(max_attachments - attachments_reencrypted)
+                    {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let t0 = Instant::now();
+                        let Some(pg_att) = this.postgres.get_attachment(att_id).await? else {
+                            continue;
+                        };
+                        let pg_elapsed = t0.elapsed();
+                        if !key_ring.is_attachment_on_active_key(&pg_att.data) {
+                            continue;
+                        }
+                        let pending = this
+                            .enqueue_mirror_write(MirrorWrite::ReencryptAttachment {
+                                attachment_id: att_id,
+                                new_data: pg_att.data,
+                            })
+                            .await;
+                        if let Some(pending) = pending {
+                            let (res, custom_elapsed) = pending.wait().await;
+                            let is_err = res.is_err();
+                            let err_msg = res.as_ref().err().map(ToString::to_string);
+                            record_write(
+                                &this.telemetry,
+                                "reencrypt_attachment_heal",
+                                att_id.to_string(),
+                                pg_elapsed,
+                                custom_elapsed,
+                                res,
+                            );
+                            if is_err {
+                                return Err(StorageError::CustomDb(format!(
+                                    "failed to heal mirrored attachment '{att_id}': {}",
+                                    err_msg.unwrap_or_default()
+                                )));
+                            }
+                        }
+                        attachments_reencrypted += 1;
+                    }
+                }
+            }
+
+            let pg_rem_msgs = this
                 .postgres
                 .count_messages_needing_reencrypt(&msg_prefix)
                 .await?;
-            let remaining_attachments = this
+            let pg_rem_atts = this
                 .postgres
                 .count_attachments_needing_reencrypt(&att_prefix)
                 .await?;
+            let (remaining_messages, remaining_attachments) = if this.mode.mirrors_writes() {
+                let _ = this.custom_db.flush().await;
+                let custom_rem_msgs = this
+                    .custom_db
+                    .list_unrotated_message_ids(msg_prefix)
+                    .await?
+                    .len() as u64;
+                let custom_rem_atts = this
+                    .custom_db
+                    .list_unrotated_attachment_ids(att_prefix)
+                    .await?
+                    .len() as u64;
+                (
+                    pg_rem_msgs.max(custom_rem_msgs),
+                    pg_rem_atts.max(custom_rem_atts),
+                )
+            } else {
+                (pg_rem_msgs, pg_rem_atts)
+            };
             let done = remaining_messages == 0 && remaining_attachments == 0;
 
-            // Compact `db-engine` once all rows are rotated so superseded plaintext or
-            // retired-key ciphertext frames are scrubbed from the append-only log on disk.
-            // Keep `(0, 0)` strictly read-only.
+            // Compact `db-engine` once all rows in both stores are rotated so superseded
+            // plaintext or retired-key ciphertext frames are scrubbed from the append-only
+            // log on disk. Run even if the caller disconnected after the final row finished.
             if done
                 && (max_messages > 0 || max_attachments > 0)
                 && this.mode.mirrors_writes()
-                && !cancelled.load(Ordering::Acquire)
                 && (messages_reencrypted > 0
                     || attachments_reencrypted > 0
                     || this.custom_db.stats().is_ok_and(|s| s.dead_bytes > 0))

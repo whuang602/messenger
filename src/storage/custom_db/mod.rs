@@ -405,7 +405,7 @@ impl MirrorWrite {
             MirrorWrite::ReencryptAttachment {
                 attachment_id,
                 new_data,
-            } => ops::update_attachment_data(engine, attachment_id, &new_data),
+            } => ops::update_attachment_data(engine, attachment_id, new_data),
         }
     }
 }
@@ -1123,6 +1123,19 @@ impl CustomDbStore {
                 .collect()
         })
         .await
+    }
+
+    pub async fn list_unrotated_message_ids(&self, active_prefix: String) -> StorageResult<Vec<Uuid>> {
+        self.read(move |engine| ops::list_unrotated_message_ids(engine, &active_prefix))
+            .await
+    }
+
+    pub async fn list_unrotated_attachment_ids(
+        &self,
+        active_prefix: Vec<u8>,
+    ) -> StorageResult<Vec<Uuid>> {
+        self.read(move |engine| ops::list_unrotated_attachment_ids(engine, &active_prefix))
+            .await
     }
 
     pub async fn get_backfill_state(&self) -> StorageResult<Option<String>> {
