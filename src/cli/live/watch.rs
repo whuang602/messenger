@@ -156,6 +156,24 @@ pub(crate) async fn run_watch(
                                                 epoch
                                             );
                                         }
+                                        ServerWsMessage::E2eeIdentityChanged { user_id, .. } => {
+                                            println!(
+                                                "[e2ee] identity key changed for user {}",
+                                                &user_id.to_string()[..8]
+                                            );
+                                        }
+                                        ServerWsMessage::E2eeDeviceChanged {
+                                            user_id,
+                                            device_id,
+                                            action,
+                                        } => {
+                                            println!(
+                                                "[e2ee] device {} {} for user {}",
+                                                &device_id.to_string()[..8],
+                                                sanitize_terminal_text(action, false),
+                                                &user_id.to_string()[..8]
+                                            );
+                                        }
                                         ServerWsMessage::Pong => println!("pong"),
                                         ServerWsMessage::Error { code, message, .. } => {
                                             eprintln!(

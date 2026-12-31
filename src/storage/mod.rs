@@ -18,6 +18,9 @@ pub enum StorageError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("e2ee required: {0}")]
+    E2eeRequired(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -229,6 +232,7 @@ pub struct AuditReport {
 pub struct IdentityUpsertResult {
     pub identity: crate::models::UserIdentity,
     pub created: bool,
+    pub identity_changed: bool,
     pub revoked_devices: Vec<crate::models::UserDevice>,
     pub evicted_device_ids: Vec<Uuid>,
     pub evicted_envelopes: Vec<(Uuid, i32, Uuid)>,

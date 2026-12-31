@@ -27,6 +27,9 @@ pub enum AppError {
     Conflict(String),
 
     #[error("{0}")]
+    E2eeRequired(String),
+
+    #[error("{0}")]
     TooManyRequests(String),
 
     #[error("{0}")]
@@ -48,6 +51,7 @@ impl From<StorageError> for AppError {
             StorageError::AlreadyExists(msg) | StorageError::Conflict(msg) => {
                 AppError::Conflict(msg)
             }
+            StorageError::E2eeRequired(msg) => AppError::E2eeRequired(msg),
             StorageError::NotFound(msg) => AppError::NotFound(msg),
             StorageError::InvalidInput(msg) => AppError::BadRequest(msg),
             StorageError::Forbidden(msg) => AppError::Forbidden(msg),
@@ -80,6 +84,7 @@ impl AppError {
             AppError::InvalidCurrentPassword(_) => "invalid_current_password",
             AppError::NotFound(_) => "not_found",
             AppError::Conflict(_) => "conflict",
+            AppError::E2eeRequired(_) => "e2ee_required",
             AppError::TooManyRequests(_) => "too_many_requests",
             AppError::RequestTimeout(_) => "request_timeout",
             AppError::ServiceUnavailable(_) => "service_unavailable",
@@ -96,6 +101,7 @@ impl AppError {
             AppError::InvalidCurrentPassword(_) => StatusCode::FORBIDDEN,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Conflict(_) => StatusCode::CONFLICT,
+            AppError::E2eeRequired(_) => StatusCode::CONFLICT,
             AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::RequestTimeout(_) => StatusCode::REQUEST_TIMEOUT,
             AppError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,

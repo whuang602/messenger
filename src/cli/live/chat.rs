@@ -416,7 +416,9 @@ fn handle_chat_frame(
                 return Ok(ChatFrameAction::ExitRemoved);
             }
         }
-        ServerWsMessage::EpochRotated { .. } => {}
+        ServerWsMessage::EpochRotated { .. }
+        | ServerWsMessage::E2eeIdentityChanged { .. }
+        | ServerWsMessage::E2eeDeviceChanged { .. } => {}
         ServerWsMessage::Pong => {
             if !state.json_output {
                 println!("pong");

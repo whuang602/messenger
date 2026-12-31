@@ -636,6 +636,15 @@ pub enum ServerWsMessage {
         epoch: i32,
         sender_device_id: Uuid,
     },
+    E2eeIdentityChanged {
+        user_id: Uuid,
+        identity_pub: String,
+    },
+    E2eeDeviceChanged {
+        user_id: Uuid,
+        device_id: Uuid,
+        action: String,
+    },
     Pong,
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]

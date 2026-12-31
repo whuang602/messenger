@@ -1075,20 +1075,21 @@ impl PostgresStore {
     pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<(Message, Vec<Uuid>)> {
         let mut tx = self.pool.begin().await?;
 
-        let conv_exists = sqlx::query(
-            "SELECT id FROM conversations WHERE id = $1 FOR UPDATE",
+        let conv_row = sqlx::query(
+            "SELECT id, current_e2ee_epoch FROM conversations WHERE id = $1 FOR UPDATE",
         )
         .bind(new_msg.conversation_id)
         .fetch_optional(&mut *tx)
         .await?;
 
-        if conv_exists.is_none() {
+        let Some(conv_row) = conv_row else {
             tx.rollback().await?;
             return Err(StorageError::NotFound(format!(
                 "conversation '{}' not found",
                 new_msg.conversation_id
             )));
-        }
+        };
+        let current_e2ee_epoch: i32 = conv_row.get("current_e2ee_epoch");
 
         let member_rows = sqlx::query(
             "SELECT user_id FROM conversation_members
@@ -1109,6 +1110,15 @@ impl PostgresStore {
             ));
         }
 
+        if current_e2ee_epoch > 0
+            && !crate::models::is_e2ee_message_content_type(&new_msg.content_type)
+        {
+            tx.rollback().await?;
+            return Err(StorageError::E2eeRequired(
+                "this conversation has end-to-end encryption enabled; plaintext messages are not permitted".into(),
+            ));
+        }
+
         let attachment_meta = if let Some(att_id) = new_msg.attachment_id {
             let row = sqlx::query(
                 "SELECT id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, created_at
@@ -1124,7 +1134,14 @@ impl PostgresStore {
                     "attachment '{att_id}' not found"
                 )));
             };
-            Some(row_to_attachment_meta(&row))
+            let meta = row_to_attachment_meta(&row);
+            if current_e2ee_epoch > 0 && meta.content_type != "application/octet-stream" {
+                tx.rollback().await?;
+                return Err(StorageError::E2eeRequired(
+                    "this conversation has end-to-end encryption enabled; plaintext image attachments are not permitted".into(),
+                ));
+            }
+            Some(meta)
         } else {
             None
         };

@@ -83,7 +83,7 @@ pub(super) async fn health(State(state): State<AppState>) -> (StatusCode, Json<H
     )
 }
 
-fn deserialize_zeroizing_string<'de, D>(
+pub(super) fn deserialize_zeroizing_string<'de, D>(
     deserializer: D,
 ) -> Result<zeroize::Zeroizing<String>, D::Error>
 where
@@ -92,7 +92,7 @@ where
     String::deserialize(deserializer).map(zeroize::Zeroizing::new)
 }
 
-fn deserialize_opt_zeroizing_string<'de, D>(
+pub(super) fn deserialize_opt_zeroizing_string<'de, D>(
     deserializer: D,
 ) -> Result<Option<zeroize::Zeroizing<String>>, D::Error>
 where
@@ -375,6 +375,36 @@ async fn verify_user_password_with_guard(
         drop(attempt_guard);
         Ok(None)
     }
+}
+
+/// Verifies an authenticated user's current password under the login rate limiter
+/// and Argon2 concurrency semaphore, returning `AppError::InvalidCurrentPassword`
+/// (`403`, code `invalid_current_password`) on mismatch.
+pub(super) async fn verify_current_password(
+    state: &AppState,
+    client_ip: std::net::IpAddr,
+    username: &str,
+    current_password: Zeroizing<String>,
+) -> Result<(), AppError> {
+    if current_password.is_empty() {
+        return Err(AppError::BadRequest("current_password is required".into()));
+    }
+    if current_password.len() > crypto::MAX_PASSWORD_LEN {
+        return Err(AppError::BadRequest(format!(
+            "current_password must be at most {} bytes",
+            crypto::MAX_PASSWORD_LEN
+        )));
+    }
+    let attempt_guard = state.reserve_login_attempt(client_ip, username)?;
+    let Some((_creds, attempt_guard)) =
+        verify_user_password_with_guard(state, username, current_password, attempt_guard).await?
+    else {
+        return Err(AppError::InvalidCurrentPassword(
+            "current password is incorrect".into(),
+        ));
+    };
+    attempt_guard.mark_succeeded();
+    Ok(())
 }
 
 pub(super) async fn login_user(

@@ -12,6 +12,12 @@ use crate::models::{
 /// Message `content_type` identifying client-side AES-256-GCM E2EE payloads.
 pub const E2EE_MESSAGE_CONTENT_TYPE: &str = "application/x-e2ee-v1";
 
+/// Returns `true` when `raw` matches [`E2EE_MESSAGE_CONTENT_TYPE`] ignoring surrounding
+/// whitespace and ASCII case.
+pub fn is_e2ee_message_content_type(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case(E2EE_MESSAGE_CONTENT_TYPE)
+}
+
 /// Maximum body size (32 KiB) for `application/x-e2ee-v1` messages, leaving room
 /// for base64 + JSON envelope overhead on top of a 16 KiB plaintext message.
 pub const MAX_E2EE_MESSAGE_BYTES: usize = 32 * 1024;
@@ -37,8 +43,14 @@ pub const MAX_DEVICE_LABEL_BYTES: usize = 128;
 /// Maximum non-revoked E2EE devices a single user may hold simultaneously.
 pub const MAX_ACTIVE_DEVICES_PER_USER: usize = 32;
 
-/// Maximum total (active + revoked) E2EE device rows retained per user.
-pub const MAX_TOTAL_DEVICES_PER_USER: usize = 128;
+/// Soft threshold at which unreferenced revoked device rows are lazily pruned during
+/// registration to keep per-user device tables compact.
+pub const LAZY_EVICT_REVOKED_DEVICES_THRESHOLD: usize = 128;
+
+/// Hard ceiling on total (active + historical revoked) E2EE device rows retained per user.
+/// Sized well above `LAZY_EVICT_REVOKED_DEVICES_THRESHOLD` so historical revoked devices
+/// still referenced as `sender_device_id` (`ON DELETE RESTRICT`) do not lock a user out.
+pub const MAX_TOTAL_DEVICES_PER_USER: usize = 1024;
 
 /// Maximum key envelopes accepted in a single epoch rotation or backfill request.
 pub const MAX_ENVELOPES_PER_REQUEST: usize = MAX_GROUP_MEMBERS * MAX_ACTIVE_DEVICES_PER_USER;

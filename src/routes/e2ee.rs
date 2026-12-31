@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::error::AppError;
 use crate::models::{
@@ -15,7 +16,10 @@ use crate::models::{
     validate_p256_public_key_b64, validate_p256_signature_b64, validate_wrapped_key_b64,
 };
 
-use super::state::{AppState, AuthContext};
+use super::auth::{
+    deserialize_opt_zeroizing_string, deserialize_zeroizing_string, verify_current_password,
+};
+use super::state::{AppState, AuthContext, ClientIp};
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -27,12 +31,14 @@ fn is_false(b: &bool) -> bool {
 
 // ---- Request & Response Payloads ----
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PutIdentityRequest {
     identity_pub: String,
     #[serde(default)]
     reset: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_zeroizing_string")]
+    current_password: Option<Zeroizing<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +161,13 @@ pub(super) struct PutBackupRequest {
     ciphertext: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeleteBackupRequest {
+    #[serde(deserialize_with = "deserialize_zeroizing_string")]
+    current_password: Zeroizing<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct E2eeBackupResponse {
     pub user_id: Uuid,
@@ -178,22 +191,42 @@ pub struct E2eeBackupDeleteResponse {
 ///
 /// Publishes the authenticated user's Root Identity public key (`ECDSA P-256`).
 /// Re-submitting the identical key is idempotent (`200 OK`); replacing an existing
-/// key requires `reset: true` and atomically revokes all active devices and deletes
-/// any stale Recovery Key backup.
+/// key requires `reset: true` plus current-password re-authentication and atomically
+/// revokes all active devices, deletes any stale Recovery Key backup, and notifies
+/// conversation peers over WebSocket.
 pub(super) async fn put_identity(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     auth: AuthContext,
     Json(req): Json<PutIdentityRequest>,
 ) -> Result<(StatusCode, Json<E2eeIdentityResponse>), AppError> {
     state.check_e2ee_write_rate_limit(auth.user.id)?;
     let identity_pub =
         validate_p256_public_key_b64(&req.identity_pub, "identity_pub").map_err(AppError::BadRequest)?;
+    if req.reset {
+        let current_password = req.current_password.ok_or_else(|| {
+            AppError::BadRequest("current_password is required to reset an E2EE identity".into())
+        })?;
+        verify_current_password(&state, client_ip, &auth.user.username, current_password).await?;
+    }
     state.acquire_e2ee_write_rate_limit_slot(auth.user.id)?;
 
     let res = state
         .store
         .upsert_user_identity(auth.user.id, identity_pub, req.reset, utc_now_micros())
         .await?;
+
+    if res.identity_changed {
+        state
+            .broadcast_e2ee_peer_event(
+                auth.user.id,
+                ServerWsMessage::E2eeIdentityChanged {
+                    user_id: auth.user.id,
+                    identity_pub: res.identity.identity_pub.clone(),
+                },
+            )
+            .await;
+    }
 
     let status = if res.created {
         StatusCode::CREATED
@@ -290,6 +323,16 @@ pub(super) async fn register_device(
     };
 
     let created = state.store.register_user_device(device).await?;
+    state
+        .broadcast_e2ee_peer_event(
+            auth.user.id,
+            ServerWsMessage::E2eeDeviceChanged {
+                user_id: auth.user.id,
+                device_id: created.device_id,
+                action: "registered".into(),
+            },
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -342,6 +385,16 @@ pub(super) async fn revoke_device(
         .revoke_user_device(auth.user.id, device_id, utc_now_micros())
         .await?
         .ok_or_else(|| AppError::NotFound("device not found".into()))?;
+    state
+        .broadcast_e2ee_peer_event(
+            auth.user.id,
+            ServerWsMessage::E2eeDeviceChanged {
+                user_id: auth.user.id,
+                device_id: revoked.device_id,
+                action: "revoked".into(),
+            },
+        )
+        .await;
     Ok(Json(revoked))
 }
 
@@ -358,6 +411,7 @@ pub(super) async fn create_conversation_epoch(
     Json(req): Json<CreateEpochRequest>,
 ) -> Result<(StatusCode, Json<EpochRotationResponse>), AppError> {
     state.check_e2ee_write_rate_limit(auth.user.id)?;
+    state.check_e2ee_conv_epoch_rate_limit(conversation_id)?;
     if req.expected_current_epoch < 0 {
         return Err(AppError::BadRequest(
             "expected_current_epoch must be non-negative".into(),
@@ -412,6 +466,7 @@ pub(super) async fn create_conversation_epoch(
     }
 
     state.acquire_e2ee_write_rate_limit_slot(auth.user.id)?;
+    state.acquire_e2ee_conv_epoch_rate_limit_slot(conversation_id)?;
 
     let result = state
         .store
@@ -625,11 +680,17 @@ pub(super) async fn get_backup(
 
 /// `DELETE /api/v1/e2ee/backup`
 ///
-/// Deletes the authenticated user's encrypted Recovery Key backup (idempotent).
+/// Deletes the authenticated user's encrypted Recovery Key backup (idempotent),
+/// requiring current-password re-authentication so a stolen session alone cannot
+/// destroy a user's recovery blob.
 pub(super) async fn delete_backup(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     auth: AuthContext,
+    Json(req): Json<DeleteBackupRequest>,
 ) -> Result<Json<E2eeBackupDeleteResponse>, AppError> {
+    state.check_e2ee_backup_rate_limit(auth.user.id)?;
+    verify_current_password(&state, client_ip, &auth.user.username, req.current_password).await?;
     state.acquire_e2ee_backup_rate_limit_slot(auth.user.id)?;
     let deleted = state.store.delete_user_key_backup(auth.user.id).await?;
     Ok(Json(E2eeBackupDeleteResponse { deleted }))

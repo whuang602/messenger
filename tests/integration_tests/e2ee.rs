@@ -183,12 +183,45 @@ async fn e2ee_identity_publish_idempotency_conflict_and_atomic_reset() {
         .unwrap();
     assert_eq!(devs_before.devices.len(), 2);
 
-    // 6. Replacing identity WITH reset=true -> 200 OK, revokes all active devices, deletes backup.
-    let reset_resp = server
+    // 6. Replacing identity WITH reset=true requires current_password re-authentication.
+    let reset_missing_pw = server
         .client
         .put(server.url("/api/v1/e2ee/identity"))
         .bearer_auth(token)
         .json(&json!({ "identity_pub": sample_pubkey(0x99), "reset": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_error(reset_missing_pw, StatusCode::BAD_REQUEST, "bad_request").await;
+
+    let reset_wrong_pw = server
+        .client
+        .put(server.url("/api/v1/e2ee/identity"))
+        .bearer_auth(token)
+        .json(&json!({
+            "identity_pub": sample_pubkey(0x99),
+            "reset": true,
+            "current_password": "wrong-password-123",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_error(
+        reset_wrong_pw,
+        StatusCode::FORBIDDEN,
+        "invalid_current_password",
+    )
+    .await;
+
+    let reset_resp = server
+        .client
+        .put(server.url("/api/v1/e2ee/identity"))
+        .bearer_auth(token)
+        .json(&json!({
+            "identity_pub": sample_pubkey(0x99),
+            "reset": true,
+            "current_password": TEST_PASSWORD,
+        }))
         .send()
         .await
         .unwrap();
@@ -1415,11 +1448,27 @@ async fn e2ee_recovery_key_backup_optimistic_locking_and_limits() {
     assert!(audit1.in_sync, "audit discrepancies: {:?}", audit1.discrepancies);
     assert_eq!(audit1.e2ee_backups_checked, 1);
 
-    // 5. Delete backup (idempotent).
+    // 5. Delete backup requires current_password re-authentication (and is idempotent).
+    let del_wrong_pw = server
+        .client
+        .delete(server.url("/api/v1/e2ee/backup"))
+        .bearer_auth(token)
+        .json(&json!({ "current_password": "wrong-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_error(
+        del_wrong_pw,
+        StatusCode::FORBIDDEN,
+        "invalid_current_password",
+    )
+    .await;
+
     let del1: E2eeBackupDeleteResponse = server
         .client
         .delete(server.url("/api/v1/e2ee/backup"))
         .bearer_auth(token)
+        .json(&json!({ "current_password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap()
@@ -1432,6 +1481,7 @@ async fn e2ee_recovery_key_backup_optimistic_locking_and_limits() {
         .client
         .delete(server.url("/api/v1/e2ee/backup"))
         .bearer_auth(token)
+        .json(&json!({ "current_password": TEST_PASSWORD }))
         .send()
         .await
         .unwrap()
@@ -2052,7 +2102,7 @@ async fn e2ee_mraw_blob_escape_and_encryption_rotation_parity() {
 
 #[tokio::test]
 async fn e2ee_p256_validation_root_sig_eviction_and_device_lookup() {
-    use messenger_server::models::MAX_TOTAL_DEVICES_PER_USER;
+    use messenger_server::models::LAZY_EVICT_REVOKED_DEVICES_THRESHOLD;
 
     let server = TestServer::start().await;
     let alice = server.register("alice").await;
@@ -2167,12 +2217,12 @@ async fn e2ee_p256_validation_root_sig_eviction_and_device_lookup() {
     assert_eq!(batch.bundles.len(), 1);
     assert_eq!(batch.bundles[0].user_id, alice.user.id);
 
-    // 5. Device cap recovery (PR33-H3): seed revoked unreferenced devices up to MAX_TOTAL_DEVICES_PER_USER,
+    // 5. Device cap recovery (PR33-H3): seed revoked unreferenced devices up to LAZY_EVICT_REVOKED_DEVICES_THRESHOLD,
     //    then register a new device via MirroredStore -> oldest unreferenced revoked device is evicted,
     //    referenced `alice_dev` is preserved (ON DELETE RESTRICT), and PG <-> db-engine stay in sync.
     let now = messenger_server::models::utc_now_micros();
     let mut oldest_revoked_id = Uuid::nil();
-    for i in 1..MAX_TOTAL_DEVICES_PER_USER {
+    for i in 1..LAZY_EVICT_REVOKED_DEVICES_THRESHOLD {
         let dev_id = Uuid::new_v4();
         if i == 1 {
             oldest_revoked_id = dev_id;
@@ -2187,8 +2237,8 @@ async fn e2ee_p256_validation_root_sig_eviction_and_device_lookup() {
             sign_pub: s_pub,
             dh_pub: d_pub,
             root_signature: root_sig,
-            created_at: now - time::Duration::seconds((MAX_TOTAL_DEVICES_PER_USER - i) as i64),
-            revoked_at: Some(now - time::Duration::seconds((MAX_TOTAL_DEVICES_PER_USER - i) as i64)),
+            created_at: now - time::Duration::seconds((LAZY_EVICT_REVOKED_DEVICES_THRESHOLD - i) as i64),
+            revoked_at: Some(now - time::Duration::seconds((LAZY_EVICT_REVOKED_DEVICES_THRESHOLD - i) as i64)),
         };
         server.store.register_user_device(dev).await.unwrap();
     }
@@ -2199,7 +2249,7 @@ async fn e2ee_p256_validation_root_sig_eviction_and_device_lookup() {
             .await
             .unwrap()
             .len(),
-        MAX_TOTAL_DEVICES_PER_USER
+        LAZY_EVICT_REVOKED_DEVICES_THRESHOLD
     );
 
     // Attempting to re-register an existing revoked `device_id` while at the 128-device
@@ -2578,4 +2628,393 @@ async fn e2ee_ws_escaped_32kib_body_and_non_ascii_rejection() {
 
     let audit = server.audit().await;
     assert!(audit.in_sync, "audit discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn e2ee_audit_hardening_self_backfill_plaintext_block_ws_events_and_sender_min_epoch() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let carol = server.register("carol").await;
+
+    publish_identity(&server, &alice.token, 0x11).await;
+    publish_identity(&server, &bob.token, 0x22).await;
+    publish_identity(&server, &carol.token, 0x33).await;
+
+    let alice_dev1 =
+        register_device(&server, &alice.token, alice.user.id, 0x11, "Alice Dev 1", 0x12).await;
+    let bob_dev1 =
+        register_device(&server, &bob.token, bob.user.id, 0x22, "Bob Dev 1", 0x23).await;
+    let carol_dev1 =
+        register_device(&server, &carol.token, carol.user.id, 0x33, "Carol Dev 1", 0x34).await;
+
+    // Create a group with Alice & Bob, share_history_with_new_members = false.
+    let group: Conversation = server
+        .client
+        .post(server.url("/api/v1/conversations/group"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "name": "Hardened E2EE Group",
+            "member_ids": [bob.user.id],
+            "share_history_with_new_members": false,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Connect Bob's WS to verify real-time E2EE device/identity change fanout.
+    let mut bob_ws = server.connect_ws(&bob.token).await;
+
+    // 1. Epoch 1 creation by Alice covering Alice Dev 1 & Bob Dev 1.
+    let ep1_resp = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/epochs", group.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "expected_current_epoch": 0,
+            "sender_device_id": alice_dev1.device_id,
+            "envelopes": [
+                {
+                    "target_device_id": alice_dev1.device_id,
+                    "ephemeral_pub": sample_pubkey(0x41),
+                    "wrapped_key": sample_wrapped_key(0x41),
+                    "signature": sample_sig(0x41),
+                },
+                {
+                    "target_device_id": bob_dev1.device_id,
+                    "ephemeral_pub": sample_pubkey(0x42),
+                    "wrapped_key": sample_wrapped_key(0x42),
+                    "signature": sample_sig(0x42),
+                },
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ep1_resp.status(), StatusCode::CREATED);
+    match next_ws_frame(&mut bob_ws).await {
+        ServerWsMessage::EpochRotated {
+            conversation_id,
+            epoch,
+            ..
+        } => {
+            assert_eq!(conversation_id, group.id);
+            assert_eq!(epoch, 1);
+        }
+        other => panic!("expected EpochRotated(1), got {other:?}"),
+    }
+
+    // 2. Plaintext HTTP message, WS message, and plaintext image upload are rejected with 409 e2ee_required.
+    let plain_http = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "conversation_id": group.id,
+            "body": "should be rejected as plaintext",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_error(plain_http, StatusCode::CONFLICT, "e2ee_required").await;
+
+    let mut alice_ws = server.connect_ws(&alice.token).await;
+    alice_ws
+        .send(WsMsg::Text(
+            json!({
+                "type": "send_message",
+                "conversation_id": group.id,
+                "body": "plaintext over ws",
+                "client_msg_id": "plain-ws-1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match next_ws_frame(&mut alice_ws).await {
+        ServerWsMessage::Error {
+            client_msg_id,
+            code,
+            ..
+        } => {
+            assert_eq!(client_msg_id.as_deref(), Some("plain-ws-1"));
+            assert_eq!(code, "e2ee_required");
+        }
+        other => panic!("expected WS Error(e2ee_required), got {other:?}"),
+    }
+
+    // Plaintext PNG upload to /images is rejected with 409 e2ee_required.
+    let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+    let img_resp = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/images", group.id)))
+        .bearer_auth(&alice.token)
+        .body(png_bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_error(img_resp, StatusCode::CONFLICT, "e2ee_required").await;
+
+    // Case-insensitive E2EE content_type is accepted and normalized to canonical lowercase.
+    let e2ee_msg: Message = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "conversation_id": group.id,
+            "content_type": "  APPLICATION/X-E2EE-V1 ",
+            "body": "{\"v\":1,\"epoch\":1,\"ct\":\"ok\"}",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(e2ee_msg.content_type, E2EE_MESSAGE_CONTENT_TYPE);
+    // Drain Bob's incoming message frame.
+    let _ = next_ws_frame(&mut bob_ws).await;
+
+    // 3. Alice registers a second device -> Bob receives real-time E2eeDeviceChanged("registered").
+    let alice_dev2 =
+        register_device(&server, &alice.token, alice.user.id, 0x11, "Alice Dev 2", 0x13).await;
+    match next_ws_frame(&mut bob_ws).await {
+        ServerWsMessage::E2eeDeviceChanged {
+            user_id,
+            device_id,
+            action,
+        } => {
+            assert_eq!(user_id, alice.user.id);
+            assert_eq!(device_id, alice_dev2.device_id);
+            assert_eq!(action, "registered");
+        }
+        other => panic!("expected E2eeDeviceChanged(registered), got {other:?}"),
+    }
+
+    // 4. Bob squats Alice Dev 2's epoch-1 slot, then Alice rotates to epoch 2 WITH a
+    //    self-targeted historical_envelope for Alice Dev 2 (exercises bulk_upsert_self_envelopes
+    //    in create_conversation_e2ee_epoch with correct sender_device_id / actor_id order!).
+    let squat_resp = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/envelopes", group.id)))
+        .bearer_auth(&bob.token)
+        .json(&json!({
+            "sender_device_id": bob_dev1.device_id,
+            "envelopes": [{
+                "epoch": 1,
+                "target_device_id": alice_dev2.device_id,
+                "ephemeral_pub": sample_pubkey(0x55),
+                "wrapped_key": sample_wrapped_key(0x55),
+                "signature": sample_sig(0x55),
+            }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(squat_resp.status(), StatusCode::OK);
+
+    let ep2_resp = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/epochs", group.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "expected_current_epoch": 1,
+            "sender_device_id": alice_dev1.device_id,
+            "envelopes": [
+                {
+                    "target_device_id": alice_dev1.device_id,
+                    "ephemeral_pub": sample_pubkey(0x61),
+                    "wrapped_key": sample_wrapped_key(0x61),
+                    "signature": sample_sig(0x61),
+                },
+                {
+                    "target_device_id": alice_dev2.device_id,
+                    "ephemeral_pub": sample_pubkey(0x62),
+                    "wrapped_key": sample_wrapped_key(0x62),
+                    "signature": sample_sig(0x62),
+                },
+                {
+                    "target_device_id": bob_dev1.device_id,
+                    "ephemeral_pub": sample_pubkey(0x63),
+                    "wrapped_key": sample_wrapped_key(0x63),
+                    "signature": sample_sig(0x63),
+                },
+            ],
+            "historical_envelopes": [
+                {
+                    "epoch": 1,
+                    "target_device_id": alice_dev2.device_id,
+                    "ephemeral_pub": sample_pubkey(0x64),
+                    "wrapped_key": sample_wrapped_key(0x64),
+                    "signature": sample_sig(0x64),
+                },
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ep2_resp.status(),
+        StatusCode::CREATED,
+        "rotating epoch with self-targeted historical_envelopes must succeed"
+    );
+    // Drain Bob's EpochRotated(2) frame.
+    let _ = next_ws_frame(&mut bob_ws).await;
+
+    // Verify Alice Dev 2's epoch-1 envelope is now Alice's own envelope (overwriting Bob's squat).
+    let alice_dev2_envs: EnvelopesListResponse = server
+        .client
+        .get(server.url(&format!(
+            "/api/v1/conversations/{}/e2ee/envelopes?device_id={}",
+            group.id, alice_dev2.device_id
+        )))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep1_for_dev2 = alice_dev2_envs
+        .envelopes
+        .iter()
+        .find(|e| e.epoch == 1)
+        .expect("epoch 1 envelope for alice_dev2");
+    assert_eq!(ep1_for_dev2.sender_device_id, alice_dev1.device_id);
+    assert_eq!(ep1_for_dev2.wrapped_key, sample_wrapped_key(0x64));
+
+    // 5. Add Carol (restricted: min_e2ee_epoch = 3). Carol CANNOT backfill epoch 1/2
+    //    envelopes even targeting Alice's/Bob's devices (sender min_e2ee_epoch check!).
+    let add_carol = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/members", group.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "user_id": carol.user.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_carol.status(), StatusCode::OK);
+    // Drain Bob's ConversationUpdated frame.
+    let _ = next_ws_frame(&mut bob_ws).await;
+
+    let carol_backfill = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/envelopes", group.id)))
+        .bearer_auth(&carol.token)
+        .json(&json!({
+            "sender_device_id": carol_dev1.device_id,
+            "envelopes": [{
+                "epoch": 1,
+                "target_device_id": alice_dev1.device_id,
+                "ephemeral_pub": sample_pubkey(0x71),
+                "wrapped_key": sample_wrapped_key(0x71),
+                "signature": sample_sig(0x71),
+            }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_error(carol_backfill, StatusCode::FORBIDDEN, "forbidden").await;
+
+    let carol_rot_backfill = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/epochs", group.id)))
+        .bearer_auth(&carol.token)
+        .json(&json!({
+            "expected_current_epoch": 2,
+            "sender_device_id": carol_dev1.device_id,
+            "envelopes": [
+                {
+                    "target_device_id": alice_dev1.device_id,
+                    "ephemeral_pub": sample_pubkey(0x72),
+                    "wrapped_key": sample_wrapped_key(0x72),
+                    "signature": sample_sig(0x72),
+                },
+                {
+                    "target_device_id": alice_dev2.device_id,
+                    "ephemeral_pub": sample_pubkey(0x73),
+                    "wrapped_key": sample_wrapped_key(0x73),
+                    "signature": sample_sig(0x73),
+                },
+                {
+                    "target_device_id": bob_dev1.device_id,
+                    "ephemeral_pub": sample_pubkey(0x74),
+                    "wrapped_key": sample_wrapped_key(0x74),
+                    "signature": sample_sig(0x74),
+                },
+                {
+                    "target_device_id": carol_dev1.device_id,
+                    "ephemeral_pub": sample_pubkey(0x75),
+                    "wrapped_key": sample_wrapped_key(0x75),
+                    "signature": sample_sig(0x75),
+                },
+            ],
+            "historical_envelopes": [{
+                "epoch": 2,
+                "target_device_id": bob_dev1.device_id,
+                "ephemeral_pub": sample_pubkey(0x76),
+                "wrapped_key": sample_wrapped_key(0x76),
+                "signature": sample_sig(0x76),
+            }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_error(carol_rot_backfill, StatusCode::FORBIDDEN, "forbidden").await;
+
+    // 6. Alice revokes Dev 2 -> Bob receives E2eeDeviceChanged("revoked"),
+    //    and Alice resets identity with password -> Bob receives E2eeIdentityChanged.
+    let revoke_resp = server
+        .client
+        .delete(server.url(&format!("/api/v1/e2ee/devices/{}", alice_dev2.device_id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+    match next_ws_frame(&mut bob_ws).await {
+        ServerWsMessage::E2eeDeviceChanged {
+            user_id,
+            device_id,
+            action,
+        } => {
+            assert_eq!(user_id, alice.user.id);
+            assert_eq!(device_id, alice_dev2.device_id);
+            assert_eq!(action, "revoked");
+        }
+        other => panic!("expected E2eeDeviceChanged(revoked), got {other:?}"),
+    }
+
+    let new_alice_pub = sample_pubkey(0x88);
+    let reset_resp = server
+        .client
+        .put(server.url("/api/v1/e2ee/identity"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "identity_pub": new_alice_pub,
+            "reset": true,
+            "current_password": TEST_PASSWORD,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), StatusCode::OK);
+    match next_ws_frame(&mut bob_ws).await {
+        ServerWsMessage::E2eeIdentityChanged {
+            user_id,
+            identity_pub,
+        } => {
+            assert_eq!(user_id, alice.user.id);
+            assert_eq!(identity_pub, new_alice_pub);
+        }
+        other => panic!("expected E2eeIdentityChanged, got {other:?}"),
+    }
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "audit discrepancies: {:?}", audit.discrepancies);
+    assert_eq!(server.stats().await.read_mismatches, 0);
 }

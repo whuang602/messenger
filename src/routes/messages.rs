@@ -73,8 +73,10 @@ impl AppState {
                 "message caption cannot be whitespace or invisible characters only".into(),
             ));
         }
-        let is_e2ee =
-            input.content_type.as_deref().map(str::trim) == Some(E2EE_MESSAGE_CONTENT_TYPE);
+        let is_e2ee = input
+            .content_type
+            .as_deref()
+            .is_some_and(crate::models::is_e2ee_message_content_type);
         if is_e2ee && !input.body.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
             return Err(AppError::BadRequest(
                 "E2EE message body must contain printable ASCII characters only".into(),
@@ -139,6 +141,12 @@ impl AppState {
             }
         };
 
+        if conversation.current_e2ee_epoch > 0 && !is_e2ee {
+            return Err(AppError::E2eeRequired(
+                "this conversation has end-to-end encryption enabled; plaintext messages are not permitted".into(),
+            ));
+        }
+
         let attachment_meta = if let Some(att_id) = input.attachment_id {
             let meta = self
                 .store
@@ -150,6 +158,12 @@ impl AppState {
                     "you do not have permission to attach this image to this conversation".into(),
                 ));
             }
+            if conversation.current_e2ee_epoch > 0 && meta.content_type != "application/octet-stream"
+            {
+                return Err(AppError::E2eeRequired(
+                    "this conversation has end-to-end encryption enabled; plaintext image attachments are not permitted".into(),
+                ));
+            }
             Some(meta)
         } else {
             None
@@ -159,12 +173,16 @@ impl AppState {
             .as_ref()
             .map(|a| a.content_type.as_str())
             .unwrap_or("text/plain");
-        let content_type = input
-            .content_type
-            .as_deref()
-            .unwrap_or(default_ct)
-            .trim()
-            .to_string();
+        let content_type = if is_e2ee {
+            E2EE_MESSAGE_CONTENT_TYPE.to_string()
+        } else {
+            input
+                .content_type
+                .as_deref()
+                .unwrap_or(default_ct)
+                .trim()
+                .to_string()
+        };
         if content_type.is_empty()
             || content_type.len() > MAX_CONTENT_TYPE_LEN
             || !content_type

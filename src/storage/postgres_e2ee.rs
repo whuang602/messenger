@@ -5,9 +5,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::models::{
-    Conversation, ConversationKeyEnvelope, ConversationKind, MAX_ACTIVE_DEVICES_PER_USER,
-    MAX_TOTAL_DEVICES_PER_USER, NewKeyEnvelope, UserDevice, UserE2eeBundle, UserIdentity,
-    UserKeyBackup, UserKeyBackupMeta, verify_device_root_signature,
+    Conversation, ConversationKeyEnvelope, ConversationKind, LAZY_EVICT_REVOKED_DEVICES_THRESHOLD,
+    MAX_ACTIVE_DEVICES_PER_USER, MAX_TOTAL_DEVICES_PER_USER, NewKeyEnvelope, UserDevice,
+    UserE2eeBundle, UserIdentity, UserKeyBackup, UserKeyBackupMeta, verify_device_root_signature,
 };
 use crate::storage::postgres::PostgresStore;
 use crate::storage::{
@@ -138,7 +138,7 @@ impl PostgresStore {
     ) -> StorageResult<IdentityUpsertResult> {
         let mut tx = self.pool().begin().await?;
 
-        let user_exists = sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        let user_exists = sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -179,6 +179,7 @@ impl PostgresStore {
                         updated_at: now,
                     },
                     created: true,
+                    identity_changed: false,
                     revoked_devices: Vec::new(),
                     evicted_device_ids: Vec::new(),
                     evicted_envelopes: Vec::new(),
@@ -190,6 +191,7 @@ impl PostgresStore {
                 Ok(IdentityUpsertResult {
                     identity: current,
                     created: false,
+                    identity_changed: false,
                     revoked_devices: Vec::new(),
                     evicted_device_ids: Vec::new(),
                     evicted_envelopes: Vec::new(),
@@ -260,6 +262,7 @@ impl PostgresStore {
                         updated_at: now,
                     },
                     created: false,
+                    identity_changed: true,
                     revoked_devices,
                     evicted_device_ids: Vec::new(),
                     evicted_envelopes: Vec::new(),
@@ -313,7 +316,7 @@ impl PostgresStore {
     ) -> StorageResult<DeviceRegisterResult> {
         let mut tx = self.pool().begin().await?;
 
-        let user_exists = sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        let user_exists = sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
             .bind(device.user_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -338,7 +341,7 @@ impl PostgresStore {
 
         // Verify the ECDSA P-256 `root_signature` server-side against the published
         // Root Identity public key so a compromised session token alone cannot forge
-        // cross-signed devices or exhaust device slots (PR33-H3).
+        // cross-signed devices or exhaust device slots.
         if let Err(err) = verify_device_root_signature(
             &identity_pub,
             device.user_id,
@@ -370,8 +373,8 @@ impl PostgresStore {
             )));
         }
 
-        // Reject duplicate `device_id` BEFORE evicting revoked rows so a caller at the
-        // 128-device cap can never resurrect an evicted revoked `device_id` (and keeps
+        // Reject duplicate `device_id` BEFORE evicting revoked rows so a caller
+        // can never resurrect an evicted revoked `device_id` (and keeps
         // 409 Conflict behavior consistent across all device counts).
         let already_exists = sqlx::query("SELECT 1 FROM user_devices WHERE device_id = $1")
             .bind(device.device_id)
@@ -385,22 +388,26 @@ impl PostgresStore {
             ));
         }
 
-        // Reclaim oldest unreferenced soft-revoked devices when approaching the total cap
-        // so normal device churn never permanently locks out a user (PR33-H3).
-        let (evicted_device_ids, evicted_envelopes) = if total >= MAX_TOTAL_DEVICES_PER_USER as i64 {
-            let needed = total - MAX_TOTAL_DEVICES_PER_USER as i64 + 1;
-            let (evicted_ids, evicted_envs) =
-                evict_unreferenced_revoked_devices(&mut tx, device.user_id, needed).await?;
-            if total - evicted_ids.len() as i64 >= MAX_TOTAL_DEVICES_PER_USER as i64 {
-                tx.rollback().await?;
-                return Err(StorageError::InvalidInput(format!(
-                    "maximum total E2EE devices limit ({MAX_TOTAL_DEVICES_PER_USER}) reached"
-                )));
-            }
-            (evicted_ids, evicted_envs)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        // Lazily prune unreferenced soft-revoked devices once total rows cross the soft
+        // threshold so normal churn stays compact, while keeping a generous hard total cap
+        // (`MAX_TOTAL_DEVICES_PER_USER`) so revoked devices referenced as `sender_device_id`
+        // (`ON DELETE RESTRICT`) never prematurely lock out new device registrations.
+        let (evicted_device_ids, evicted_envelopes) =
+            if total >= LAZY_EVICT_REVOKED_DEVICES_THRESHOLD as i64 {
+                let prune_limit = (total - LAZY_EVICT_REVOKED_DEVICES_THRESHOLD as i64 + 1).max(1);
+                let (evicted_ids, evicted_envs) =
+                    evict_unreferenced_revoked_devices(&mut tx, device.user_id, prune_limit)
+                        .await?;
+                if total - evicted_ids.len() as i64 >= MAX_TOTAL_DEVICES_PER_USER as i64 {
+                    tx.rollback().await?;
+                    return Err(StorageError::InvalidInput(format!(
+                        "maximum total E2EE devices limit ({MAX_TOTAL_DEVICES_PER_USER}) reached"
+                    )));
+                }
+                (evicted_ids, evicted_envs)
+            } else {
+                (Vec::new(), Vec::new())
+            };
 
         let insert_res = sqlx::query(
             "INSERT INTO user_devices (device_id, user_id, label, sign_pub, dh_pub, root_signature, created_at, revoked_at)
@@ -561,7 +568,7 @@ impl PostgresStore {
     ) -> StorageResult<Option<UserDevice>> {
         let mut tx = self.pool().begin().await?;
 
-        let _ = sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        let _ = sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -784,12 +791,21 @@ impl PostgresStore {
             ));
         }
 
+        let sender_min_epoch = *min_epoch_by_user.get(&actor_id).unwrap_or(&1);
+
         for env in historical_envelopes {
             if env.epoch < 1 || env.epoch > current_epoch {
                 tx.rollback().await?;
                 return Err(StorageError::InvalidInput(format!(
                     "historical envelope epoch must be between 1 and {current_epoch}"
                 )));
+            }
+            if env.epoch < sender_min_epoch {
+                tx.rollback().await?;
+                return Err(StorageError::Forbidden(
+                    "cannot backfill historical epoch keys earlier than your own permitted epoch"
+                        .into(),
+                ));
             }
             if !seen_keys.insert((env.epoch, env.target_device_id)) {
                 tx.rollback().await?;
@@ -848,8 +864,8 @@ impl PostgresStore {
         let self_upserted = bulk_upsert_self_envelopes(
             &mut tx,
             conversation_id,
-            actor_id,
             sender_device_id,
+            actor_id,
             &self_historical_envelopes,
             now,
         )
@@ -980,6 +996,8 @@ impl PostgresStore {
             }
         }
 
+        let sender_min_epoch = *min_epoch_by_user.get(&actor_id).unwrap_or(&1);
+
         let mut seen_keys: HashSet<(i32, Uuid)> = HashSet::new();
         let mut self_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
         let mut peer_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
@@ -989,6 +1007,13 @@ impl PostgresStore {
                 return Err(StorageError::InvalidInput(format!(
                     "envelope epoch must be between 1 and {current_epoch}"
                 )));
+            }
+            if env.epoch < sender_min_epoch {
+                tx.rollback().await?;
+                return Err(StorageError::Forbidden(
+                    "cannot backfill historical epoch keys earlier than your own permitted epoch"
+                        .into(),
+                ));
             }
             if !seen_keys.insert((env.epoch, env.target_device_id)) {
                 tx.rollback().await?;
@@ -1206,7 +1231,7 @@ impl PostgresStore {
 
         let mut tx = self.pool().begin().await?;
 
-        let user_exists = sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        let user_exists = sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -1319,7 +1344,7 @@ impl PostgresStore {
 
     pub async fn delete_user_key_backup(&self, user_id: Uuid) -> StorageResult<bool> {
         let mut tx = self.pool().begin().await?;
-        let _ = sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        let _ = sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;

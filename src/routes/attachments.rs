@@ -30,9 +30,14 @@ pub(super) async fn upload_conversation_image(
 ) -> Result<(StatusCode, Json<AttachmentMeta>), AppError> {
     state.check_attachment_rate_limit(auth.user.id)?;
 
-    state
+    let conv = state
         .require_conversation_member(conversation_id, auth.user.id)
         .await?;
+    if conv.current_e2ee_epoch > 0 {
+        return Err(AppError::E2eeRequired(
+            "this conversation has end-to-end encryption enabled; upload encrypted blobs via /blobs instead".into(),
+        ));
+    }
 
     if body.is_empty() {
         return Err(AppError::BadRequest("image payload cannot be empty".into()));
