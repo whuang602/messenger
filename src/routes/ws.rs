@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::hub::{ConnId, ConnectionHub};
 use crate::models::{ClientWsMessage, ServerWsMessage, User, utc_now_micros};
+use crate::tls::wait_shutdown;
 use super::{AppState, SendMessageInput, extract_bearer_token};
 
 const MAX_WS_MESSAGE_BYTES: usize = 32 * 1024;
@@ -576,17 +577,6 @@ async fn handle_socket(
 async fn close_ws_sink(sender: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>) {
     let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, sender.send(WsMessage::Close(None))).await;
     let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, sender.close()).await;
-}
-
-async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
-    }
-    while rx.changed().await.is_ok() {
-        if *rx.borrow() {
-            return;
-        }
-    }
 }
 
 async fn send_frame(

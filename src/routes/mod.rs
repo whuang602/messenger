@@ -2,6 +2,7 @@ mod admin;
 mod attachments;
 mod auth;
 mod conversations;
+mod extractors;
 mod messages;
 mod rate_limit;
 mod state;
@@ -36,10 +37,12 @@ pub use auth::{
     SESSION_TTL_DAYS, SessionsListResponse, UsersListResponse, WsTicketResponse,
 };
 pub use conversations::ConversationsListResponse;
+pub use extractors::{
+    AuthContext, extract_bearer_token, extract_cookie_token, verify_cookie_csrf,
+};
 pub use messages::{MessagesListResponse, SendMessageInput};
 pub use state::{
-    AppState, AuthContext, DEFAULT_SESSION_TOUCH_INTERVAL, HEADER_X_AUTH_MODE,
-    SESSION_COOKIE_NAME, extract_bearer_token, extract_cookie_token, verify_cookie_csrf,
+    AppState, DEFAULT_SESSION_TOUCH_INTERVAL, HEADER_X_AUTH_MODE, SESSION_COOKIE_NAME,
 };
 
 /// HTTP request timeouts (mitigates slow-body Slowloris).

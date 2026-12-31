@@ -19,7 +19,8 @@ use crate::models::{
 };
 use crate::routes::{
     AdminRevokeSessionsResponse, AuthResponse, ChangePasswordResponse, ConversationsListResponse,
-    LogoutAllResponse, MessagesListResponse, SessionsListResponse, UsersListResponse,
+    LogoutAllResponse, MessagesListResponse, RevokeSessionResponse, SessionsListResponse,
+    UsersListResponse,
 };
 use crate::storage::{AuditReport, ValidationStats};
 
@@ -52,11 +53,6 @@ struct ErrorEnvelope {
 struct ApiErrorBody {
     code: String,
     message: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct RevokeSessionResponse {
-    revoked_current: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -256,6 +252,69 @@ impl ApiClient {
         format!("{}{}", self.base_url, path)
     }
 
+    async fn send_json<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<T, ClientError> {
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| ClientError::Network(err.to_string()))?;
+        decode_json(resp).await
+    }
+
+    async fn get_bearer<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+    ) -> Result<T, ClientError> {
+        self.send_json(self.http.get(self.url(path)).bearer_auth(token))
+            .await
+    }
+
+    async fn post_bearer<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+    ) -> Result<T, ClientError> {
+        self.send_json(self.http.post(self.url(path)).bearer_auth(token))
+            .await
+    }
+
+    async fn post_bearer_json<T: serde::de::DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        token: &str,
+        body: &B,
+    ) -> Result<T, ClientError> {
+        self.send_json(self.http.post(self.url(path)).bearer_auth(token).json(body))
+            .await
+    }
+
+    async fn patch_bearer_json<T: serde::de::DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        token: &str,
+        body: &B,
+    ) -> Result<T, ClientError> {
+        self.send_json(
+            self.http
+                .patch(self.url(path))
+                .bearer_auth(token)
+                .json(body),
+        )
+        .await
+    }
+
+    async fn delete_bearer<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+    ) -> Result<T, ClientError> {
+        self.send_json(self.http.delete(self.url(path)).bearer_auth(token))
+            .await
+    }
+
     pub async fn health(&self) -> Result<(StatusCode, HealthStatus), ClientError> {
         let resp = self
             .http
@@ -292,14 +351,8 @@ impl ApiClient {
         if let Some(code) = invite_code {
             payload["invite_code"] = json!(code);
         }
-        let resp = self
-            .http
-            .post(self.url("/api/v1/users/register"))
-            .json(&payload)
-            .send()
+        self.send_json(self.http.post(self.url("/api/v1/users/register")).json(&payload))
             .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
     }
 
     pub async fn login(
@@ -307,14 +360,12 @@ impl ApiClient {
         username: &str,
         password: &str,
     ) -> Result<AuthResponse, ClientError> {
-        let resp = self
-            .http
-            .post(self.url("/api/v1/auth/login"))
-            .json(&json!({ "username": username, "password": password }))
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.send_json(
+            self.http
+                .post(self.url("/api/v1/auth/login"))
+                .json(&json!({ "username": username, "password": password })),
+        )
+        .await
     }
 
     pub async fn logout(&self, token: &str) -> Result<(), ClientError> {
@@ -338,15 +389,12 @@ impl ApiClient {
         token: &str,
         keep_current: bool,
     ) -> Result<LogoutAllResponse, ClientError> {
-        let resp = self
-            .http
-            .post(self.url("/api/v1/auth/logout-all"))
-            .bearer_auth(token)
-            .json(&json!({ "keep_current": keep_current }))
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.post_bearer_json(
+            "/api/v1/auth/logout-all",
+            token,
+            &json!({ "keep_current": keep_current }),
+        )
+        .await
     }
 
     pub async fn change_password(
@@ -356,30 +404,20 @@ impl ApiClient {
         new_password: &str,
         keep_current_session: bool,
     ) -> Result<ChangePasswordResponse, ClientError> {
-        let resp = self
-            .http
-            .post(self.url("/api/v1/auth/change-password"))
-            .bearer_auth(token)
-            .json(&json!({
+        self.post_bearer_json(
+            "/api/v1/auth/change-password",
+            token,
+            &json!({
                 "current_password": current_password,
                 "new_password": new_password,
                 "keep_current_session": keep_current_session,
-            }))
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+            }),
+        )
+        .await
     }
 
     pub async fn list_sessions(&self, token: &str) -> Result<Vec<SessionInfo>, ClientError> {
-        let resp = self
-            .http
-            .get(self.url("/api/v1/sessions"))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        let list: SessionsListResponse = decode_json(resp).await?;
+        let list: SessionsListResponse = self.get_bearer("/api/v1/sessions", token).await?;
         Ok(list.sessions)
     }
 
@@ -387,37 +425,18 @@ impl ApiClient {
     /// Returns `Ok(true)` if the server reports `revoked_current: true`
     /// (indicating the revoked session was the caller's active session).
     pub async fn revoke_session(&self, token: &str, session_id: Uuid) -> Result<bool, ClientError> {
-        let resp = self
-            .http
-            .delete(self.url(&format!("/api/v1/sessions/{session_id}")))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        let body: RevokeSessionResponse = decode_json(resp).await?;
+        let body: RevokeSessionResponse = self
+            .delete_bearer(&format!("/api/v1/sessions/{session_id}"), token)
+            .await?;
         Ok(body.revoked_current)
     }
 
     pub async fn get_me(&self, token: &str) -> Result<User, ClientError> {
-        let resp = self
-            .http
-            .get(self.url("/api/v1/users/me"))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.get_bearer("/api/v1/users/me", token).await
     }
 
     pub async fn list_users(&self, token: &str) -> Result<Vec<User>, ClientError> {
-        let resp = self
-            .http
-            .get(self.url("/api/v1/users"))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        let list: UsersListResponse = decode_json(resp).await?;
+        let list: UsersListResponse = self.get_bearer("/api/v1/users", token).await?;
         Ok(list.users)
     }
 
@@ -425,14 +444,8 @@ impl ApiClient {
         &self,
         token: &str,
     ) -> Result<Vec<ConversationSummary>, ClientError> {
-        let resp = self
-            .http
-            .get(self.url("/api/v1/conversations"))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        let list: ConversationsListResponse = decode_json(resp).await?;
+        let list: ConversationsListResponse =
+            self.get_bearer("/api/v1/conversations", token).await?;
         Ok(list.conversations)
     }
 
@@ -442,15 +455,12 @@ impl ApiClient {
         conversation_id: Uuid,
         seq: i64,
     ) -> Result<ReadCursor, ClientError> {
-        let resp = self
-            .http
-            .post(self.url(&format!("/api/v1/conversations/{conversation_id}/read")))
-            .bearer_auth(token)
-            .json(&json!({ "seq": seq }))
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.post_bearer_json(
+            &format!("/api/v1/conversations/{conversation_id}/read"),
+            token,
+            &json!({ "seq": seq }),
+        )
+        .await
     }
 
     pub async fn create_direct_by_username(
@@ -458,15 +468,12 @@ impl ApiClient {
         token: &str,
         peer_username: &str,
     ) -> Result<Conversation, ClientError> {
-        let resp = self
-            .http
-            .post(self.url("/api/v1/conversations/direct"))
-            .bearer_auth(token)
-            .json(&json!({ "peer_username": peer_username }))
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.post_bearer_json(
+            "/api/v1/conversations/direct",
+            token,
+            &json!({ "peer_username": peer_username }),
+        )
+        .await
     }
 
     pub async fn create_direct_by_user_id(
@@ -474,15 +481,12 @@ impl ApiClient {
         token: &str,
         peer_user_id: Uuid,
     ) -> Result<Conversation, ClientError> {
-        let resp = self
-            .http
-            .post(self.url("/api/v1/conversations/direct"))
-            .bearer_auth(token)
-            .json(&json!({ "peer_user_id": peer_user_id }))
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.post_bearer_json(
+            "/api/v1/conversations/direct",
+            token,
+            &json!({ "peer_user_id": peer_user_id }),
+        )
+        .await
     }
 
     pub async fn create_group(
@@ -503,15 +507,8 @@ impl ApiClient {
         if !member_ids.is_empty() {
             payload["member_ids"] = json!(member_ids);
         }
-        let resp = self
-            .http
-            .post(self.url("/api/v1/conversations/group"))
-            .bearer_auth(token)
-            .json(&payload)
-            .send()
+        self.post_bearer_json("/api/v1/conversations/group", token, &payload)
             .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
     }
 
     pub async fn rename_conversation(
@@ -520,15 +517,12 @@ impl ApiClient {
         conversation_id: Uuid,
         name: &str,
     ) -> Result<Conversation, ClientError> {
-        let resp = self
-            .http
-            .patch(self.url(&format!("/api/v1/conversations/{conversation_id}")))
-            .bearer_auth(token)
-            .json(&json!({ "name": name }))
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.patch_bearer_json(
+            &format!("/api/v1/conversations/{conversation_id}"),
+            token,
+            &json!({ "name": name }),
+        )
+        .await
     }
 
     pub async fn set_group_history_visibility(
@@ -537,17 +531,12 @@ impl ApiClient {
         conversation_id: Uuid,
         share_history_with_new_members: bool,
     ) -> Result<Conversation, ClientError> {
-        let resp = self
-            .http
-            .patch(self.url(&format!("/api/v1/conversations/{conversation_id}")))
-            .bearer_auth(token)
-            .json(&json!({
-                "share_history_with_new_members": share_history_with_new_members,
-            }))
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.patch_bearer_json(
+            &format!("/api/v1/conversations/{conversation_id}"),
+            token,
+            &json!({ "share_history_with_new_members": share_history_with_new_members }),
+        )
+        .await
     }
 
     pub async fn add_conversation_member_by_username(
@@ -556,15 +545,12 @@ impl ApiClient {
         conversation_id: Uuid,
         username: &str,
     ) -> Result<Conversation, ClientError> {
-        let resp = self
-            .http
-            .post(self.url(&format!("/api/v1/conversations/{conversation_id}/members")))
-            .bearer_auth(token)
-            .json(&json!({ "username": username }))
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.post_bearer_json(
+            &format!("/api/v1/conversations/{conversation_id}/members"),
+            token,
+            &json!({ "username": username }),
+        )
+        .await
     }
 
     pub async fn add_conversation_member_by_id(
@@ -573,15 +559,12 @@ impl ApiClient {
         conversation_id: Uuid,
         user_id: Uuid,
     ) -> Result<Conversation, ClientError> {
-        let resp = self
-            .http
-            .post(self.url(&format!("/api/v1/conversations/{conversation_id}/members")))
-            .bearer_auth(token)
-            .json(&json!({ "user_id": user_id }))
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.post_bearer_json(
+            &format!("/api/v1/conversations/{conversation_id}/members"),
+            token,
+            &json!({ "user_id": user_id }),
+        )
+        .await
     }
 
     pub async fn remove_conversation_member(
@@ -590,16 +573,11 @@ impl ApiClient {
         conversation_id: Uuid,
         user_id: Uuid,
     ) -> Result<Conversation, ClientError> {
-        let resp = self
-            .http
-            .delete(self.url(&format!(
-                "/api/v1/conversations/{conversation_id}/members/{user_id}"
-            )))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.delete_bearer(
+            &format!("/api/v1/conversations/{conversation_id}/members/{user_id}"),
+            token,
+        )
+        .await
     }
 
     pub async fn list_messages(
@@ -629,11 +607,7 @@ impl ApiClient {
             req = req.query(&params);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.send_json(req).await
     }
 
     pub async fn send_message(
@@ -665,16 +639,8 @@ impl ApiClient {
         if let Some(att_id) = attachment_id {
             payload["attachment_id"] = json!(att_id);
         }
-
-        let resp = self
-            .http
-            .post(self.url("/api/v1/messages"))
-            .bearer_auth(token)
-            .json(&payload)
-            .send()
+        self.post_bearer_json("/api/v1/messages", token, &payload)
             .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
     }
 
     pub async fn upload_image(
@@ -694,11 +660,7 @@ impl ApiClient {
         if let Ok(val) = HeaderValue::from_str(filename) {
             req = req.header("X-Filename", val);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.send_json(req).await
     }
 
     pub async fn download_attachment(
@@ -763,25 +725,12 @@ impl ApiClient {
         &self,
         admin_token: &str,
     ) -> Result<ValidationStats, ClientError> {
-        let resp = self
-            .http
-            .get(self.url("/api/v1/storage/validation"))
-            .bearer_auth(admin_token)
-            .send()
+        self.get_bearer("/api/v1/storage/validation", admin_token)
             .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
     }
 
     pub async fn storage_audit(&self, admin_token: &str) -> Result<AuditReport, ClientError> {
-        let resp = self
-            .http
-            .post(self.url("/api/v1/storage/audit"))
-            .bearer_auth(admin_token)
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.post_bearer("/api/v1/storage/audit", admin_token).await
     }
 
     pub async fn admin_revoke_user_sessions(
@@ -790,14 +739,11 @@ impl ApiClient {
         target: &str,
     ) -> Result<AdminRevokeSessionsResponse, ClientError> {
         let safe_target = normalize_admin_user_target(target)?;
-        let resp = self
-            .http
-            .post(self.url(&format!("/api/v1/admin/users/{safe_target}/revoke-sessions")))
-            .bearer_auth(admin_token)
-            .send()
-            .await
-            .map_err(|err| ClientError::Network(err.to_string()))?;
-        decode_json(resp).await
+        self.post_bearer(
+            &format!("/api/v1/admin/users/{safe_target}/revoke-sessions"),
+            admin_token,
+        )
+        .await
     }
 
     /// Connects to `/ws` using `Authorization: Bearer <token>` (never puts the token in a query string).

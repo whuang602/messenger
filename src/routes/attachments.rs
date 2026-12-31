@@ -29,16 +29,9 @@ pub(super) async fn upload_conversation_image(
 ) -> Result<(StatusCode, Json<AttachmentMeta>), AppError> {
     state.check_attachment_rate_limit(auth.user.id)?;
 
-    let conv = state
-        .store
-        .get_conversation(conversation_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
-    if !conv.has_member(auth.user.id) {
-        return Err(AppError::Forbidden(
-            "you are not a member of this conversation".into(),
-        ));
-    }
+    state
+        .require_conversation_member(conversation_id, auth.user.id)
+        .await?;
 
     if body.is_empty() {
         return Err(AppError::BadRequest("image payload cannot be empty".into()));
@@ -100,16 +93,9 @@ pub(super) async fn download_attachment(
         .await?
         .ok_or_else(|| AppError::NotFound("attachment not found".into()))?;
 
-    let conv = state
-        .store
-        .get_conversation(meta.conversation_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("conversation not found".into()))?;
-    if !conv.has_member(auth.user.id) {
-        return Err(AppError::Forbidden(
-            "you are not a member of this conversation".into(),
-        ));
-    }
+    state
+        .require_conversation_member(meta.conversation_id, auth.user.id)
+        .await?;
 
     let visible_from_seq = state
         .store

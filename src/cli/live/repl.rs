@@ -1,11 +1,9 @@
-use std::collections::HashMap;
 use std::io::{self, Write};
 
 use futures_util::SinkExt;
 use serde_json::json;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use uuid::Uuid;
 
 use crate::cli::client::ApiClient;
 use crate::cli::format::{format_history_for, format_message_line_for, sanitize_terminal_text};
@@ -13,7 +11,7 @@ use crate::cli::session::SavedSession;
 use crate::cli::{CliFailure, DEFAULT_HISTORY_LIMIT, print_json_line};
 use crate::models::ClientWsMessage;
 
-use super::chat::update_seq_bounds;
+use super::chat::{ChatSessionState, update_seq_bounds};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum BoundedLine {
@@ -102,19 +100,12 @@ pub(super) enum SlashOutcome {
     Quit,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_slash_command<S>(
     cmd_line: &str,
     api: &ApiClient,
     saved: &SavedSession,
-    conv_id: Uuid,
-    is_group: bool,
-    peer_label: &str,
-    users_by_id: &HashMap<Uuid, String>,
-    oldest_seq: &mut Option<i64>,
-    newest_seq: &mut i64,
+    state: &mut ChatSessionState,
     ws_sink: &mut S,
-    json_output: bool,
 ) -> Result<SlashOutcome, CliFailure>
 where
     S: futures_util::Sink<WsMessage> + Unpin,
@@ -125,7 +116,7 @@ where
     match cmd {
         "/quit" | "/exit" | "/q" => Ok(SlashOutcome::Quit),
         "/help" => {
-            if !json_output {
+            if !state.json_output {
                 println!("Commands: /history [N], /sync, /ping, /quit");
                 let _ = io::stdout().flush();
             }
@@ -145,17 +136,17 @@ where
                 .next()
                 .and_then(|n| n.parse::<usize>().ok())
                 .unwrap_or(20);
-            let before = oldest_seq.unwrap_or(i64::MAX);
+            let before = state.oldest_seq.unwrap_or(i64::MAX);
             let page = api
-                .list_messages(&saved.token, conv_id, Some(limit), Some(before), None)
+                .list_messages(&saved.token, state.conv_id, Some(limit), Some(before), None)
                 .await?;
             if let Some(first) = page.messages.first() {
-                *oldest_seq = Some(oldest_seq.map_or(first.seq, |cur| cur.min(first.seq)));
+                state.oldest_seq = Some(state.oldest_seq.map_or(first.seq, |cur| cur.min(first.seq)));
             }
             if let Some(last) = page.messages.last() {
-                *newest_seq = (*newest_seq).max(last.seq);
+                state.newest_seq = state.newest_seq.max(last.seq);
             }
-            if json_output {
+            if state.json_output {
                 print_json_line(&json!({ "type": "history", "messages": page.messages, "has_more": page.has_more }))?;
             } else if page.messages.is_empty() {
                 println!("(no older messages)");
@@ -163,12 +154,12 @@ where
                 println!(
                     "{}",
                     format_history_for(
-                        peer_label,
+                        &state.current_label,
                         &page.messages,
                         page.has_more,
                         saved.user.id,
-                        users_by_id,
-                        is_group,
+                        &state.users_by_id,
+                        state.is_group,
                     )
                 );
             }
@@ -179,36 +170,41 @@ where
             let page = api
                 .list_messages(
                     &saved.token,
-                    conv_id,
+                    state.conv_id,
                     Some(DEFAULT_HISTORY_LIMIT),
                     None,
-                    Some(*newest_seq),
+                    Some(state.newest_seq),
                 )
                 .await?;
             for msg in &page.messages {
-                update_seq_bounds(oldest_seq, newest_seq, msg.seq);
-                if json_output {
+                update_seq_bounds(&mut state.oldest_seq, &mut state.newest_seq, msg.seq);
+                if state.json_output {
                     print_json_line(&json!({ "type": "sync", "message": msg }))?;
                 } else {
                     println!(
                         "{}",
-                        format_message_line_for(msg, saved.user.id, users_by_id, is_group)
+                        format_message_line_for(
+                            msg,
+                            saved.user.id,
+                            &state.users_by_id,
+                            state.is_group,
+                        )
                     );
                 }
             }
             if let Some(last) = page.messages.last()
                 && last.seq > 0
             {
-                let _ = api.mark_read(&saved.token, conv_id, last.seq).await;
+                let _ = api.mark_read(&saved.token, state.conv_id, last.seq).await;
             }
-            if page.messages.is_empty() && !json_output {
+            if page.messages.is_empty() && !state.json_output {
                 println!("(up to date)");
             }
             let _ = io::stdout().flush();
             Ok(SlashOutcome::Continue)
         }
         other => {
-            if !json_output {
+            if !state.json_output {
                 eprintln!(
                     "unknown command '{}' — try /help or /quit",
                     sanitize_terminal_text(other, false)

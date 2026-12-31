@@ -8,6 +8,7 @@ mod auth;
 mod groups;
 mod live;
 mod messages;
+mod secrets;
 
 use std::collections::HashMap;
 use std::io::{self, Write};

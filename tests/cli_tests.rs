@@ -18,72 +18,12 @@ use messenger_server::storage::custom_db::CustomDbStore;
 use messenger_server::storage::mirrored::MirroredStore;
 use messenger_server::storage::postgres::PostgresStore;
 
+mod common;
+
+use common::{DbGuard, create_isolated_pg_db, generate_test_tls_certs};
+
 const ADMIN_TOKEN: &str = "cli-test-admin-secret-0123456789";
 const TEST_PASSWORD: &str = "cli-test-password-123";
-
-fn base_database_url() -> String {
-    std::env::var("TEST_DATABASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("DATABASE_URL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "CLI integration tests require PostgreSQL: set TEST_DATABASE_URL or DATABASE_URL \
-                 (e.g. postgres://messenger:messenger_dev_password@localhost:5432/messenger)"
-            )
-        })
-}
-
-fn replace_db_name(url: &str, new_db: &str) -> String {
-    let (without_query, query) = match url.split_once('?') {
-        Some((base, q)) => (base, Some(q)),
-        None => (url, None),
-    };
-    let (prefix, _) = without_query
-        .rsplit_once('/')
-        .expect("DATABASE_URL must contain /<database>");
-    match query {
-        Some(q) => format!("{prefix}/{new_db}?{q}"),
-        None => format!("{prefix}/{new_db}"),
-    }
-}
-
-struct DbGuard {
-    admin_url: String,
-    db_name: String,
-}
-
-impl Drop for DbGuard {
-    fn drop(&mut self) {
-        let admin_url = self.admin_url.clone();
-        let db_name = self.db_name.clone();
-        let cleanup = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("cleanup runtime");
-            rt.block_on(async move {
-                if let Ok(pool) = PgPoolOptions::new()
-                    .max_connections(1)
-                    .connect(&admin_url)
-                    .await
-                {
-                    let _ = sqlx::query(&format!(
-                        r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#
-                    ))
-                    .execute(&pool)
-                    .await;
-                    pool.close().await;
-                }
-            });
-        });
-        let _ = cleanup.join();
-    }
-}
 
 struct CliTestServer {
     base_url: String,
@@ -102,26 +42,9 @@ impl CliTestServer {
     where
         F: FnOnce(AppState) -> AppState,
     {
-        let base = base_database_url();
-        let admin_url = replace_db_name(&base, "postgres");
-        let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
-
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&admin_url)
-            .await
-            .expect("connect to postgres admin database");
-        sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-            .execute(&admin_pool)
-            .await
-            .expect("create isolated test database");
-        admin_pool.close().await;
-
-        let db_guard = DbGuard {
-            admin_url,
-            db_name: db_name.clone(),
-        };
-        let db_url = replace_db_name(&base, &db_name);
+        let isolated = create_isolated_pg_db().await;
+        let db_guard = isolated.guard;
+        let db_url = isolated.db_url;
 
         let pool = PgPoolOptions::new()
             .max_connections(4)
@@ -838,54 +761,18 @@ async fn cli_end_to_end_tls_ca_cert_password_sources_and_encrypted_storage() {
     use messenger_server::tls;
 
     // 1. Generate ephemeral CA + localhost/127.0.0.1 leaf certificate with rcgen.
-    let cert_dir = TempDir::new().expect("tempdir for certs");
-    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca_key = rcgen::KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
-
-    let server_params = rcgen::CertificateParams::new(vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-    ])
-    .unwrap();
-    let server_key = rcgen::KeyPair::generate().unwrap();
-    let server_cert = server_params
-        .signed_by(&server_key, &ca_issuer)
-        .unwrap();
-
-    let ca_path = cert_dir.path().join("ca.pem");
-    let cert_path = cert_dir.path().join("server.crt");
-    let key_path = cert_dir.path().join("server.key");
-    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
-    std::fs::write(&cert_path, server_cert.pem()).unwrap();
-    std::fs::write(&key_path, server_key.serialize_pem()).unwrap();
+    let certs = generate_test_tls_certs();
+    let ca_path = certs.ca_path;
+    let cert_path = certs.cert_path;
+    let key_path = certs.key_path;
 
     // 2. Spin up an isolated Postgres + custom DB server with BOTH native TLS and AES-256-GCM at rest.
-    let base = base_database_url();
-    let admin_url = replace_db_name(&base, "postgres");
-    let db_name = format!("messenger_test_{}", Uuid::new_v4().simple());
+    let isolated = create_isolated_pg_db().await;
+    let _db_guard = isolated.guard;
 
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&admin_url)
-        .await
-        .expect("connect to postgres admin database");
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin_pool)
-        .await
-        .expect("create isolated test database");
-    admin_pool.close().await;
-    let _db_guard = DbGuard {
-        admin_url,
-        db_name: db_name.clone(),
-    };
-
-    let db_url = replace_db_name(&base, &db_name);
     let pool = PgPoolOptions::new()
         .max_connections(4)
-        .connect(&db_url)
+        .connect(&isolated.db_url)
         .await
         .expect("connect test postgres");
     let pg = PostgresStore::new(pool);
@@ -988,7 +875,7 @@ async fn cli_end_to_end_tls_ca_cert_password_sources_and_encrypted_storage() {
         String::from_utf8_lossy(&alice_out.stderr)
     );
 
-    let bob_pw_file = cert_dir.path().join("bob.pw");
+    let bob_pw_file = certs.dir.path().join("bob.pw");
     std::fs::write(&bob_pw_file, "bob-tls-secret-pw\n").unwrap();
     let bob_out = base_cmd()
         .args([

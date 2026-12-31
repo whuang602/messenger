@@ -58,7 +58,9 @@ pub(crate) async fn run_watch(
                                                 user.id
                                             );
                                         }
-                                        ServerWsMessage::Message { message } => {
+                                        ServerWsMessage::Message { message }
+                                        | ServerWsMessage::MessageAck { message, .. } => {
+                                            let is_ack = matches!(frame, ServerWsMessage::MessageAck { .. });
                                             if !convs_by_id.contains_key(&message.conversation_id)
                                                 && let Ok(convs) = api.list_conversations(&saved.token).await
                                             {
@@ -75,42 +77,16 @@ pub(crate) async fn run_watch(
                                                     .get(&message.conversation_id)
                                                     .map(group_display_name)
                                                     .unwrap_or_else(|| message.conversation_id.to_string()[..8].to_string());
-                                                println!(
-                                                    "{}",
-                                                    format_watch_group_message(&group_name, message, &users_by_id)
-                                                );
-                                            } else {
-                                                println!(
-                                                    "[conv {}] {}",
-                                                    &message.conversation_id.to_string()[..8],
-                                                    format_message_line(message, saved.user.id, &users_by_id)
-                                                );
-                                            }
-                                        }
-                                        ServerWsMessage::MessageAck { message, .. } => {
-                                            if !convs_by_id.contains_key(&message.conversation_id)
-                                                && let Ok(convs) = api.list_conversations(&saved.token).await
-                                            {
-                                                for c in convs {
-                                                    convs_by_id.insert(c.id, c.conversation);
+                                                let rendered = format_watch_group_message(&group_name, message, &users_by_id);
+                                                if is_ack {
+                                                    println!("[ack] {rendered}");
+                                                } else {
+                                                    println!("{rendered}");
                                                 }
-                                            }
-                                            let is_group = convs_by_id
-                                                .get(&message.conversation_id)
-                                                .map(|c| c.kind == ConversationKind::Group)
-                                                .unwrap_or(message.recipient_id.is_none());
-                                            if is_group {
-                                                let group_name = convs_by_id
-                                                    .get(&message.conversation_id)
-                                                    .map(group_display_name)
-                                                    .unwrap_or_else(|| message.conversation_id.to_string()[..8].to_string());
-                                                println!(
-                                                    "[ack] {}",
-                                                    format_watch_group_message(&group_name, message, &users_by_id)
-                                                );
                                             } else {
+                                                let tag = if is_ack { "ack" } else { "conv" };
                                                 println!(
-                                                    "[ack {}] {}",
+                                                    "[{tag} {}] {}",
                                                     &message.conversation_id.to_string()[..8],
                                                     format_message_line(message, saved.user.id, &users_by_id)
                                                 );

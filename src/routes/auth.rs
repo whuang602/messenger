@@ -4,7 +4,9 @@ use axum::http::header::{SET_COOKIE, USER_AGENT};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::crypto;
 use crate::error::AppError;
@@ -297,16 +299,7 @@ pub(super) async fn register_user(
         .create_user_with_password(&user, Some(password_hash))
         .await?;
 
-    let raw_token = crypto::generate_session_token();
-    let session = Session {
-        id: Uuid::new_v4(),
-        token: crypto::hash_session_token(&raw_token),
-        user_id: user.id,
-        user_agent: extract_user_agent(&headers),
-        created_at: now,
-        last_seen_at: now,
-        expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
-    };
+    let (raw_token, session) = build_new_session(user.id, &headers, now);
     state.store.create_session(&session).await?;
 
     Ok(auth_response_with_cookie(
@@ -316,6 +309,72 @@ pub(super) async fn register_user(
         state.secure_cookies,
         wants_cookie_only_response(&headers),
     ))
+}
+
+fn build_new_session(user_id: Uuid, headers: &HeaderMap, now: OffsetDateTime) -> (String, Session) {
+    let raw_token = crypto::generate_session_token();
+    let session = Session {
+        id: Uuid::new_v4(),
+        token: crypto::hash_session_token(&raw_token),
+        user_id,
+        user_agent: extract_user_agent(headers),
+        created_at: now,
+        last_seen_at: now,
+        expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
+    };
+    (raw_token, session)
+}
+
+/// Fetches credentials for `username` and verifies `password` under the login Argon2 permit,
+/// canceling `attempt_guard` on internal/transient errors so they don't penalize rate limits.
+async fn verify_user_password_with_guard(
+    state: &AppState,
+    username: &str,
+    password: Zeroizing<String>,
+    attempt_guard: super::rate_limit::LoginAttemptGuard,
+) -> Result<Option<(crate::models::UserCredentials, super::rate_limit::LoginAttemptGuard)>, AppError> {
+    let maybe_creds = match state.store.get_user_credentials_by_username(username).await {
+        Ok(creds) => creds,
+        Err(err) => {
+            attempt_guard.cancel();
+            return Err(err.into());
+        }
+    };
+    let permit = match state.acquire_argon2_login_permit().await {
+        Ok(permit) => permit,
+        Err(err) => {
+            attempt_guard.cancel();
+            return Err(err);
+        }
+    };
+    let hash_opt = maybe_creds.as_ref().and_then(|c| c.password_hash.clone());
+    let verified = match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match hash_opt {
+            Some(hash) => crypto::verify_password(&password, &hash),
+            None => {
+                crypto::dummy_verify_password(&password);
+                false
+            }
+        }
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            attempt_guard.cancel();
+            return Err(AppError::Internal(format!(
+                "password verification task failed: {e}"
+            )));
+        }
+    };
+
+    if verified {
+        Ok(maybe_creds.map(|creds| (creds, attempt_guard)))
+    } else {
+        drop(attempt_guard);
+        Ok(None)
+    }
 }
 
 pub(super) async fn login_user(
@@ -336,61 +395,21 @@ pub(super) async fn login_user(
     }
 
     let attempt_guard = state.reserve_login_attempt(client_ip, &username)?;
-
-    let maybe_creds = match state.store.get_user_credentials_by_username(&username).await {
-        Ok(creds) => creds,
-        Err(err) => {
-            attempt_guard.cancel();
-            return Err(err.into());
-        }
-    };
-    let permit = match state.acquire_argon2_login_permit().await {
-        Ok(permit) => permit,
-        Err(err) => {
-            attempt_guard.cancel();
-            return Err(err);
-        }
-    };
-    let password = req.password;
-    let hash_opt = maybe_creds.as_ref().and_then(|c| c.password_hash.clone());
-
-    let verified = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        match hash_opt {
-            Some(hash) => crypto::verify_password(&password, &hash),
-            None => {
-                crypto::dummy_verify_password(&password);
-                false
-            }
-        }
-    })
-    .await
-    .map_err(|e| AppError::Internal(format!("password verification task failed: {e}")))?;
-
-    if !verified {
-        drop(attempt_guard);
+    let Some((creds, attempt_guard)) =
+        verify_user_password_with_guard(&state, &username, req.password, attempt_guard).await?
+    else {
         return Err(AppError::Unauthorized(
             "invalid username or password".into(),
         ));
-    }
+    };
 
-    let creds = maybe_creds.expect("verified login implies user credentials exist");
     let expected_password_hash = creds
         .password_hash
         .expect("verified login implies password hash exists");
     let user = creds.user;
 
     let now = utc_now_micros();
-    let raw_token = crypto::generate_session_token();
-    let session = Session {
-        id: Uuid::new_v4(),
-        token: crypto::hash_session_token(&raw_token),
-        user_id: user.id,
-        user_agent: extract_user_agent(&headers),
-        created_at: now,
-        last_seen_at: now,
-        expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
-    };
+    let (raw_token, session) = build_new_session(user.id, &headers, now);
     let inserted = match state
         .store
         .create_session_if_password_hash_matches(&session, &expected_password_hash)
@@ -556,57 +575,21 @@ pub(super) async fn change_password(
     let keep_current_session = req.keep_current_session.unwrap_or(true);
     let attempt_guard = state.reserve_login_attempt(client_ip, &auth.user.username)?;
 
-    let maybe_creds = match state
-        .store
-        .get_user_credentials_by_username(&auth.user.username)
-        .await
-    {
-        Ok(creds) => creds,
-        Err(err) => {
-            attempt_guard.cancel();
-            return Err(err.into());
-        }
-    };
-    let verify_permit = match state.acquire_argon2_login_permit().await {
-        Ok(permit) => permit,
-        Err(err) => {
-            attempt_guard.cancel();
-            return Err(err);
-        }
-    };
-
-    let current_password = req.current_password;
-    let hash_opt = maybe_creds.as_ref().and_then(|c| c.password_hash.clone());
-    let verified = match tokio::task::spawn_blocking(move || {
-        let _permit = verify_permit;
-        match hash_opt {
-            Some(hash) => crypto::verify_password(&current_password, &hash),
-            None => {
-                crypto::dummy_verify_password(&current_password);
-                false
-            }
-        }
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            attempt_guard.cancel();
-            return Err(AppError::Internal(format!(
-                "password verification task failed: {e}"
-            )));
-        }
-    };
-
-    if !verified {
-        drop(attempt_guard);
+    let Some((creds, attempt_guard)) = verify_user_password_with_guard(
+        &state,
+        &auth.user.username,
+        req.current_password,
+        attempt_guard,
+    )
+    .await?
+    else {
         return Err(AppError::InvalidCurrentPassword(
             "current password is incorrect".into(),
         ));
-    }
+    };
 
-    let expected_password_hash = maybe_creds
-        .and_then(|c| c.password_hash)
+    let expected_password_hash = creds
+        .password_hash
         .expect("verified password change implies password hash exists");
 
     let hash_permit = match state.acquire_argon2_register_permit().await {
@@ -638,98 +621,58 @@ pub(super) async fn change_password(
 
     let now = utc_now_micros();
     let idle_cutoff = state.session_idle_cutoff(now);
+    let rotated = keep_current_session.then(|| build_new_session(auth.user.id, &headers, now));
 
-    if keep_current_session {
-        let new_raw_token = crypto::generate_session_token();
-        let new_token_hash = crypto::hash_session_token(&new_raw_token);
-        let rotated_session = Session {
-            id: Uuid::new_v4(),
-            token: new_token_hash.clone(),
+    let revoked_count = match state
+        .store
+        .change_password_and_rotate_sessions(crate::storage::PasswordRotation {
             user_id: auth.user.id,
-            user_agent: extract_user_agent(&headers),
-            created_at: now,
-            last_seen_at: now,
-            expires_at: Some(now + time::Duration::days(SESSION_TTL_DAYS)),
-        };
+            current_token_hash: &auth.token_hash,
+            expected_password_hash: &expected_password_hash,
+            new_password_hash: &new_password_hash,
+            new_session: rotated.as_ref().map(|(_, s)| s),
+            now,
+            idle_cutoff,
+        })
+        .await
+    {
+        Ok(Some(count)) => count,
+        Ok(None) => {
+            attempt_guard.cancel();
+            return Err(AppError::Unauthorized("invalid or expired token".into()));
+        }
+        Err(err) => {
+            attempt_guard.cancel();
+            return Err(err.into());
+        }
+    };
 
-        let revoked_count = match state
-            .store
-            .change_password_and_rotate_sessions(
-                auth.user.id,
-                &auth.token_hash,
-                &expected_password_hash,
-                new_password_hash,
-                Some(&rotated_session),
-                now,
-                idle_cutoff,
-            )
-            .await
-        {
-            Ok(Some(count)) => count,
-            Ok(None) => {
-                attempt_guard.cancel();
-                return Err(AppError::Unauthorized("invalid or expired token".into()));
-            }
-            Err(err) => {
-                attempt_guard.cancel();
-                return Err(err.into());
-            }
-        };
+    attempt_guard.mark_succeeded();
+    let revoked_sessions = usize::try_from(revoked_count).unwrap_or(usize::MAX);
 
-        attempt_guard.mark_succeeded();
-
+    if let Some((new_raw_token, rotated_session)) = rotated {
         state
             .hub
-            .disconnect_user_except_session(auth.user.id, &new_token_hash);
+            .disconnect_user_except_session(auth.user.id, &rotated_session.token);
         state
-            .prune_ws_tickets_for_user(auth.user.id, Some(&new_token_hash));
+            .prune_ws_tickets_for_user(auth.user.id, Some(&rotated_session.token));
 
         let cookie_only = wants_cookie_only_response(&headers);
         let cookie = build_session_cookie(&new_raw_token, state.secure_cookies);
         let mut resp = Json(ChangePasswordResponse {
-            revoked_sessions: usize::try_from(revoked_count).unwrap_or(usize::MAX),
+            revoked_sessions,
             session_rotated: true,
-            token: if cookie_only {
-                None
-            } else {
-                Some(new_raw_token)
-            },
+            token: (!cookie_only).then_some(new_raw_token),
         })
         .into_response();
         resp.headers_mut().append(SET_COOKIE, cookie);
         Ok(resp)
     } else {
-        let revoked_count = match state
-            .store
-            .change_password_and_rotate_sessions(
-                auth.user.id,
-                &auth.token_hash,
-                &expected_password_hash,
-                new_password_hash,
-                None,
-                now,
-                idle_cutoff,
-            )
-            .await
-        {
-            Ok(Some(count)) => count,
-            Ok(None) => {
-                attempt_guard.cancel();
-                return Err(AppError::Unauthorized("invalid or expired token".into()));
-            }
-            Err(err) => {
-                attempt_guard.cancel();
-                return Err(err.into());
-            }
-        };
-
-        attempt_guard.mark_succeeded();
-
         state.hub.disconnect_user(auth.user.id);
         state.prune_ws_tickets_for_user(auth.user.id, None);
 
         let mut resp = Json(ChangePasswordResponse {
-            revoked_sessions: usize::try_from(revoked_count).unwrap_or(usize::MAX),
+            revoked_sessions,
             session_rotated: false,
             token: None,
         })

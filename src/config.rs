@@ -30,7 +30,7 @@ pub struct Config {
     pub custom_db_path: PathBuf,
     /// Maximum number of recent storage discrepancies to keep in memory.
     pub max_discrepancy_log: usize,
-    /// Optional bearer token required for `/api/v1/storage/*` admin endpoints.
+    /// Optional bearer token required for `/api/v1/storage/*` and `/api/v1/admin/*` endpoints.
     pub admin_token: Option<String>,
     /// Optional comma-separated CORS allowlist; `None` permits any origin for local dev.
     pub allowed_origins: Option<Vec<String>>,
@@ -114,12 +114,19 @@ impl Config {
     /// CSRF checks should expect `https://` (native TLS, explicit `SECURE_COOKIES=true`,
     /// or `SECURE_COOKIES` unset with an HTTPS-only `ALLOWED_ORIGINS` list).
     pub fn effective_secure_cookies(&self) -> bool {
-        self.tls_enabled()
-            || self.secure_cookies == Some(true)
-            || (self.secure_cookies.is_none()
-                && self.allowed_origins.as_ref().is_some_and(|origins| {
-                    !origins.is_empty() && origins.iter().all(|o| o.starts_with("https://"))
-                }))
+        compute_secure_cookies(
+            self.tls_enabled(),
+            self.secure_cookies,
+            self.allowed_origins.as_deref(),
+        )
+    }
+
+    /// Returns the public registration policy string (`"disabled"`, `"invite_only"`, or `"open"`).
+    pub fn registration_mode(&self) -> &'static str {
+        registration_mode_str(
+            self.allow_registration,
+            self.registration_invite_code.is_some(),
+        )
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -136,15 +143,7 @@ impl Config {
             env::var("CUSTOM_DB_PATH").unwrap_or_else(|_| "./messenger_custom.db".into()),
         );
 
-        let max_discrepancy_log = match env::var("MAX_DISCREPANCY_LOG") {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                trimmed
-                    .parse::<usize>()
-                    .map_err(|e| format!("invalid MAX_DISCREPANCY_LOG '{trimmed}': {e}"))?
-            }
-            Err(_) => 200,
-        };
+        let max_discrepancy_log: usize = parse_env_num("MAX_DISCREPANCY_LOG", 200)?;
 
         let admin_token = env::var("ADMIN_TOKEN")
             .ok()
@@ -166,19 +165,10 @@ impl Config {
             Err(_) => MirrorMode::Sync,
         };
 
-        let pg_max_connections = match env::var("PG_MAX_CONNECTIONS") {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                let value = trimmed
-                    .parse::<u32>()
-                    .map_err(|e| format!("invalid PG_MAX_CONNECTIONS '{trimmed}': {e}"))?;
-                if value == 0 {
-                    return Err("PG_MAX_CONNECTIONS must be at least 1".into());
-                }
-                value
-            }
-            Err(_) => 16,
-        };
+        let pg_max_connections: u32 = parse_env_num("PG_MAX_CONNECTIONS", 16)?;
+        if pg_max_connections == 0 {
+            return Err("PG_MAX_CONNECTIONS must be at least 1".into());
+        }
 
         let backfill_custom_db_on_start = match env::var("MIRROR_BACKFILL_ON_START") {
             Ok(raw) => parse_bool_env("MIRROR_BACKFILL_ON_START", &raw)?,
@@ -251,66 +241,23 @@ impl Config {
             Err(_) => true,
         };
 
-        let registration_invite_code = match env::var("REGISTRATION_INVITE_CODE") {
-            Ok(raw) => {
-                let raw = Zeroizing::new(raw);
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else if trimmed.len() == raw.len() {
-                    Some(raw)
-                } else {
-                    Some(Zeroizing::new(trimmed.to_string()))
-                }
-            }
-            Err(_) => None,
-        };
+        let registration_invite_code = env::var("REGISTRATION_INVITE_CODE")
+            .ok()
+            .and_then(|raw| normalize_invite_code(Zeroizing::new(raw)));
 
-        let max_messages_per_minute = match env::var("MAX_MESSAGES_PER_MINUTE") {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                trimmed
-                    .parse::<usize>()
-                    .map_err(|e| format!("invalid MAX_MESSAGES_PER_MINUTE '{trimmed}': {e}"))?
-            }
-            Err(_) => DEFAULT_MAX_MESSAGES_PER_MINUTE,
-        };
-
-        let max_attachments_per_minute = match env::var("MAX_ATTACHMENTS_PER_MINUTE") {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                trimmed
-                    .parse::<usize>()
-                    .map_err(|e| format!("invalid MAX_ATTACHMENTS_PER_MINUTE '{trimmed}': {e}"))?
-            }
-            Err(_) => DEFAULT_MAX_ATTACHMENTS_PER_MINUTE,
-        };
-
-        let max_total_attachment_bytes = match env::var("MAX_TOTAL_ATTACHMENT_BYTES") {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                trimmed
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid MAX_TOTAL_ATTACHMENT_BYTES '{trimmed}': {e}"))?
-            }
-            Err(_) => DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES,
-        };
-
-        let session_idle_ttl_days = match env::var("SESSION_IDLE_TTL_DAYS") {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                let days = trimmed
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid SESSION_IDLE_TTL_DAYS '{trimmed}': {e}"))?;
-                if days > MAX_SESSION_IDLE_TTL_DAYS {
-                    return Err(format!(
-                        "SESSION_IDLE_TTL_DAYS must be at most {MAX_SESSION_IDLE_TTL_DAYS}"
-                    ));
-                }
-                days
-            }
-            Err(_) => DEFAULT_SESSION_IDLE_TTL_DAYS,
-        };
+        let max_messages_per_minute: usize =
+            parse_env_num("MAX_MESSAGES_PER_MINUTE", DEFAULT_MAX_MESSAGES_PER_MINUTE)?;
+        let max_attachments_per_minute: usize =
+            parse_env_num("MAX_ATTACHMENTS_PER_MINUTE", DEFAULT_MAX_ATTACHMENTS_PER_MINUTE)?;
+        let max_total_attachment_bytes: u64 =
+            parse_env_num("MAX_TOTAL_ATTACHMENT_BYTES", DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES)?;
+        let session_idle_ttl_days: u64 =
+            parse_env_num("SESSION_IDLE_TTL_DAYS", DEFAULT_SESSION_IDLE_TTL_DAYS)?;
+        if session_idle_ttl_days > MAX_SESSION_IDLE_TTL_DAYS {
+            return Err(format!(
+                "SESSION_IDLE_TTL_DAYS must be at most {MAX_SESSION_IDLE_TTL_DAYS}"
+            ));
+        }
 
         Ok(Self {
             bind_addr,
@@ -602,39 +549,78 @@ pub fn validate_static_dir(
         ));
     }
 
-    if let Ok(resolved_db) = resolve_path_for_containment(custom_db_path)
-        && resolved_db.starts_with(&canonical_dir)
-    {
-        return Err(format!(
-            "CUSTOM_DB_PATH '{}' must not reside inside STATIC_DIR '{}'",
-            custom_db_path.display(),
-            canonical_dir.display()
-        ));
+    reject_path_inside_dir("CUSTOM_DB_PATH", custom_db_path, &canonical_dir)?;
+    if let Some(cert_path) = tls_cert_path {
+        reject_path_inside_dir("TLS_CERT_PATH", cert_path, &canonical_dir)?;
     }
-
-    if let Some(cert_path) = tls_cert_path
-        && let Ok(resolved_cert) = resolve_path_for_containment(cert_path)
-        && resolved_cert.starts_with(&canonical_dir)
-    {
-        return Err(format!(
-            "TLS_CERT_PATH '{}' must not reside inside STATIC_DIR '{}'",
-            cert_path.display(),
-            canonical_dir.display()
-        ));
-    }
-
-    if let Some(key_path) = tls_key_path
-        && let Ok(resolved_key) = resolve_path_for_containment(key_path)
-        && resolved_key.starts_with(&canonical_dir)
-    {
-        return Err(format!(
-            "TLS_KEY_PATH '{}' must not reside inside STATIC_DIR '{}'",
-            key_path.display(),
-            canonical_dir.display()
-        ));
+    if let Some(key_path) = tls_key_path {
+        reject_path_inside_dir("TLS_KEY_PATH", key_path, &canonical_dir)?;
     }
 
     Ok(canonical_dir)
+}
+
+pub(crate) fn compute_secure_cookies(
+    tls_enabled: bool,
+    secure_cookies_override: Option<bool>,
+    allowed_origins: Option<&[String]>,
+) -> bool {
+    tls_enabled
+        || secure_cookies_override == Some(true)
+        || (secure_cookies_override.is_none()
+            && allowed_origins.is_some_and(|origins| {
+                !origins.is_empty() && origins.iter().all(|o| o.starts_with("https://"))
+            }))
+}
+
+pub(crate) fn registration_mode_str(allow_registration: bool, has_invite_code: bool) -> &'static str {
+    if !allow_registration {
+        "disabled"
+    } else if has_invite_code {
+        "invite_only"
+    } else {
+        "open"
+    }
+}
+
+pub(crate) fn normalize_invite_code(raw: Zeroizing<String>) -> Option<Zeroizing<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == raw.len() {
+        Some(raw)
+    } else {
+        Some(Zeroizing::new(trimmed.to_string()))
+    }
+}
+
+fn parse_env_num<T>(name: &str, default: T) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match env::var(name) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            trimmed
+                .parse::<T>()
+                .map_err(|e| format!("invalid {name} '{trimmed}': {e}"))
+        }
+        Err(_) => Ok(default),
+    }
+}
+
+fn reject_path_inside_dir(label: &str, path: &Path, dir: &Path) -> Result<(), String> {
+    if let Ok(resolved) = resolve_path_for_containment(path)
+        && resolved.starts_with(dir)
+    {
+        return Err(format!(
+            "{label} '{}' must not reside inside STATIC_DIR '{}'",
+            path.display(),
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_path_for_containment(path: &Path) -> std::io::Result<PathBuf> {
