@@ -20,8 +20,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::models::{
-    Attachment, AttachmentMeta, Conversation, ConversationSummary, MemberVisibility, Message,
-    ReadCursor, Session, User, UserCredentials,
+    Attachment, AttachmentMeta, Conversation, ConversationKeyEnvelope, ConversationSummary,
+    MemberVisibility, Message, ReadCursor, Session, User, UserCredentials, UserDevice,
+    UserE2eeBundle, UserIdentity, UserKeyBackup, UserKeyBackupMeta,
 };
 use crate::storage::{StorageError, StorageResult};
 
@@ -264,6 +265,19 @@ pub enum MirrorWrite {
     DeleteOrphanAttachment {
         attachment_id: Uuid,
     },
+    PutUserIdentity {
+        identity: UserIdentity,
+        revoked_devices: Vec<UserDevice>,
+        delete_backup: bool,
+    },
+    PutUserDevice(UserDevice),
+    PutConversationE2eeEpoch {
+        conversation: Conversation,
+        envelopes: Vec<ConversationKeyEnvelope>,
+    },
+    PutConversationE2eeEnvelopes(Vec<ConversationKeyEnvelope>),
+    PutUserKeyBackup(UserKeyBackup),
+    DeleteUserKeyBackup(Uuid),
 }
 
 impl std::fmt::Debug for MirrorWrite {
@@ -366,6 +380,36 @@ impl std::fmt::Debug for MirrorWrite {
                 .debug_struct("DeleteOrphanAttachment")
                 .field("attachment_id", attachment_id)
                 .finish(),
+            MirrorWrite::PutUserIdentity {
+                identity,
+                revoked_devices,
+                delete_backup,
+            } => f
+                .debug_struct("PutUserIdentity")
+                .field("user_id", &identity.user_id)
+                .field("revoked_devices_count", &revoked_devices.len())
+                .field("delete_backup", delete_backup)
+                .finish(),
+            MirrorWrite::PutUserDevice(dev) => f.debug_tuple("PutUserDevice").field(dev).finish(),
+            MirrorWrite::PutConversationE2eeEpoch {
+                conversation,
+                envelopes,
+            } => f
+                .debug_struct("PutConversationE2eeEpoch")
+                .field("conversation_id", &conversation.id)
+                .field("epoch", &conversation.current_e2ee_epoch)
+                .field("envelopes_count", &envelopes.len())
+                .finish(),
+            MirrorWrite::PutConversationE2eeEnvelopes(envelopes) => f
+                .debug_struct("PutConversationE2eeEnvelopes")
+                .field("count", &envelopes.len())
+                .finish(),
+            MirrorWrite::PutUserKeyBackup(backup) => {
+                f.debug_tuple("PutUserKeyBackup").field(backup).finish()
+            }
+            MirrorWrite::DeleteUserKeyBackup(user_id) => {
+                f.debug_tuple("DeleteUserKeyBackup").field(user_id).finish()
+            }
         }
     }
 }
@@ -426,6 +470,21 @@ impl MirrorWrite {
             MirrorWrite::DeleteOrphanAttachment { attachment_id } => {
                 ops::delete_orphan_attachment(engine, attachment_id)
             }
+            MirrorWrite::PutUserIdentity {
+                identity,
+                revoked_devices,
+                delete_backup,
+            } => ops::put_user_identity(engine, &identity, &revoked_devices, delete_backup),
+            MirrorWrite::PutUserDevice(device) => ops::put_user_device(engine, &device),
+            MirrorWrite::PutConversationE2eeEpoch {
+                conversation,
+                envelopes,
+            } => ops::put_conversation_e2ee_epoch(engine, conversation, &envelopes),
+            MirrorWrite::PutConversationE2eeEnvelopes(envelopes) => {
+                ops::put_conversation_e2ee_envelopes(engine, &envelopes)
+            }
+            MirrorWrite::PutUserKeyBackup(backup) => ops::put_user_key_backup(engine, &backup),
+            MirrorWrite::DeleteUserKeyBackup(user_id) => ops::delete_user_key_backup(engine, user_id),
         }
     }
 }
@@ -1156,6 +1215,145 @@ impl CustomDbStore {
     ) -> StorageResult<Vec<Uuid>> {
         self.read(move |engine| ops::list_unrotated_attachment_ids(engine, &active_prefix))
             .await
+    }
+
+    // ---- E2EE Identities, Devices, Envelopes, and Backups ----
+
+    pub async fn put_user_identity(
+        &self,
+        identity: UserIdentity,
+        revoked_devices: Vec<UserDevice>,
+        delete_backup: bool,
+    ) -> StorageResult<()> {
+        self.write(MirrorWrite::PutUserIdentity {
+            identity,
+            revoked_devices,
+            delete_backup,
+        })
+        .await
+    }
+
+    pub async fn get_user_identity(&self, user_id: Uuid) -> StorageResult<Option<UserIdentity>> {
+        self.read(move |engine| ops::get_user_identity(engine, user_id))
+            .await
+    }
+
+    pub async fn list_all_user_identities(&self) -> StorageResult<Vec<UserIdentity>> {
+        self.read(ops::list_all_user_identities).await
+    }
+
+    pub async fn put_user_device(&self, device: UserDevice) -> StorageResult<()> {
+        self.write(MirrorWrite::PutUserDevice(device)).await
+    }
+
+    pub async fn get_user_device(&self, device_id: Uuid) -> StorageResult<Option<UserDevice>> {
+        self.read(move |engine| ops::get_user_device(engine, device_id))
+            .await
+    }
+
+    pub async fn list_user_devices(
+        &self,
+        user_id: Uuid,
+        include_revoked: bool,
+    ) -> StorageResult<Vec<UserDevice>> {
+        self.read(move |engine| ops::list_user_devices(engine, user_id, include_revoked))
+            .await
+    }
+
+    pub async fn list_users_e2ee_bundles(
+        &self,
+        user_ids: Vec<Uuid>,
+    ) -> StorageResult<Vec<UserE2eeBundle>> {
+        self.read(move |engine| ops::list_users_e2ee_bundles(engine, &user_ids))
+            .await
+    }
+
+    pub async fn list_all_user_devices(&self) -> StorageResult<Vec<UserDevice>> {
+        self.read(ops::list_all_user_devices).await
+    }
+
+    /// Returns the raw `e2ee_dev_by_id:{device_id}` secondary index target user ID for each device.
+    pub async fn verify_e2ee_device_by_id_index(
+        &self,
+        device_ids: Vec<Uuid>,
+    ) -> StorageResult<Vec<Option<Uuid>>> {
+        self.read(move |engine| {
+            device_ids
+                .iter()
+                .map(|&id| get_uuid(engine, &e2ee_dev_by_id_key(id)))
+                .collect()
+        })
+        .await
+    }
+
+    pub async fn list_all_e2ee_dev_by_id_keys(&self) -> StorageResult<Vec<Uuid>> {
+        self.read(ops::list_all_e2ee_dev_by_id_keys).await
+    }
+
+    pub async fn put_conversation_e2ee_epoch(
+        &self,
+        conversation: Conversation,
+        envelopes: Vec<ConversationKeyEnvelope>,
+    ) -> StorageResult<()> {
+        self.write(MirrorWrite::PutConversationE2eeEpoch {
+            conversation,
+            envelopes,
+        })
+        .await
+    }
+
+    pub async fn put_conversation_e2ee_envelopes(
+        &self,
+        envelopes: Vec<ConversationKeyEnvelope>,
+    ) -> StorageResult<()> {
+        self.write(MirrorWrite::PutConversationE2eeEnvelopes(envelopes))
+            .await
+    }
+
+    pub async fn list_conversation_e2ee_envelopes_for_device(
+        &self,
+        conversation_id: Uuid,
+        target_device_id: Uuid,
+        after_epoch: i32,
+        limit: usize,
+    ) -> StorageResult<Vec<ConversationKeyEnvelope>> {
+        self.read(move |engine| {
+            ops::list_conversation_e2ee_envelopes_for_device(
+                engine,
+                conversation_id,
+                target_device_id,
+                after_epoch,
+                limit,
+            )
+        })
+        .await
+    }
+
+    pub async fn list_all_conversation_e2ee_envelopes(
+        &self,
+    ) -> StorageResult<Vec<ConversationKeyEnvelope>> {
+        self.read(ops::list_all_conversation_e2ee_envelopes).await
+    }
+
+    pub async fn put_user_key_backup(&self, backup: UserKeyBackup) -> StorageResult<()> {
+        self.write(MirrorWrite::PutUserKeyBackup(backup)).await
+    }
+
+    pub async fn delete_user_key_backup(&self, user_id: Uuid) -> StorageResult<()> {
+        self.write(MirrorWrite::DeleteUserKeyBackup(user_id)).await
+    }
+
+    pub async fn get_user_key_backup(&self, user_id: Uuid) -> StorageResult<Option<UserKeyBackup>> {
+        self.read(move |engine| ops::get_user_key_backup(engine, user_id))
+            .await
+    }
+
+    pub async fn list_all_user_key_backup_metas(&self) -> StorageResult<Vec<UserKeyBackupMeta>> {
+        self.read(ops::list_all_user_key_backup_metas).await
+    }
+
+    pub async fn list_all_e2ee_backup_data_keys(&self) -> StorageResult<Vec<Uuid>> {
+        self.read(ops::list_all_e2ee_backup_data_keys).await
     }
 
     pub async fn get_backfill_state(&self) -> StorageResult<Option<String>> {

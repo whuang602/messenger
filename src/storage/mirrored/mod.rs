@@ -1,5 +1,6 @@
 mod audit;
 mod backfill;
+mod e2ee;
 mod reencrypt;
 mod telemetry;
 

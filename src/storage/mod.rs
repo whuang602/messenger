@@ -1,6 +1,7 @@
 pub mod custom_db;
 pub mod mirrored;
 pub mod postgres;
+mod postgres_e2ee;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -212,7 +213,39 @@ pub struct AuditReport {
     pub messages_checked: usize,
     #[serde(default)]
     pub attachments_checked: usize,
+    #[serde(default)]
+    pub e2ee_identities_checked: usize,
+    #[serde(default)]
+    pub e2ee_devices_checked: usize,
+    #[serde(default)]
+    pub e2ee_envelopes_checked: usize,
+    #[serde(default)]
+    pub e2ee_backups_checked: usize,
     pub discrepancies: Vec<AuditDiscrepancy>,
+}
+
+/// Result of publishing or resetting a user's E2EE Root Identity public key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityUpsertResult {
+    pub identity: crate::models::UserIdentity,
+    pub created: bool,
+    pub revoked_devices: Vec<crate::models::UserDevice>,
+    pub deleted_backup: bool,
+}
+
+/// Result of atomically advancing a conversation's E2EE epoch and inserting envelopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochRotationResult {
+    pub conversation: crate::models::Conversation,
+    pub committed_members: Vec<Uuid>,
+    pub inserted_envelopes: Vec<crate::models::ConversationKeyEnvelope>,
+}
+
+/// Result of creating or updating a user's encrypted Recovery Key backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupUpsertResult {
+    pub backup: crate::models::UserKeyBackup,
+    pub created: bool,
 }
 
 /// Parameters for creating a new message in storage.

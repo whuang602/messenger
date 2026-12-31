@@ -45,6 +45,7 @@ async fn custom_db_roundtrip_and_persistence() {
         name: None,
         creator_id: None,
         share_history_with_new_members: false,
+        current_e2ee_epoch: 0,
         members,
         last_seq: 0,
         created_at: utc_now_micros(),
@@ -214,6 +215,7 @@ fn make_conversation(a: Uuid, b: Uuid) -> Conversation {
         name: None,
         creator_id: None,
         share_history_with_new_members: false,
+        current_e2ee_epoch: 0,
         members,
         last_seq: 0,
         created_at: utc_now_micros(),
@@ -800,6 +802,7 @@ async fn custom_db_group_lifecycle_and_member_cleanup() {
         name: Some("Launch Squad".into()),
         creator_id: Some(alice.id),
         share_history_with_new_members: false,
+        current_e2ee_epoch: 0,
         members: initial_members.clone(),
         last_seq: 0,
         created_at: utc_now_micros(),
@@ -955,6 +958,7 @@ async fn group_history_visibility_and_member_cutoff_persistence() {
         name: Some("Private Launch".into()),
         creator_id: Some(alice.id),
         share_history_with_new_members: false,
+        current_e2ee_epoch: 0,
         members: initial_members.clone(),
         last_seq: 0,
         created_at: utc_now_micros(),
@@ -1214,6 +1218,7 @@ async fn custom_db_attachment_max_seq_sentinel_zero_and_linking() {
         name: None,
         creator_id: None,
         share_history_with_new_members: false,
+        current_e2ee_epoch: 0,
         members: vec![alice.id, bob.id],
         last_seq: 1_000_000, // Large last_seq ensures O(1) sentinel avoids scanning.
         created_at: utc_now_micros(),
@@ -2314,4 +2319,137 @@ fn sanitize_user_agent_strips_zwj_variation_selectors_and_tags() {
         sanitize_user_agent(Some("Mozilla\u{200D}/5.0\u{FE0F}\u{E0020}Firefox")),
         Some("Mozilla/5.0Firefox".to_string())
     );
+}
+
+#[tokio::test]
+async fn e2ee_custom_db_persistence_reopen_and_monotonic_epoch() {
+    use messenger_server::models::{
+        ConversationKeyEnvelope, UserDevice, UserIdentity, UserKeyBackup,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("e2ee_custom.db");
+
+    let alice_id = Uuid::new_v4();
+    let bob_id = Uuid::new_v4();
+    let dev_id = Uuid::new_v4();
+    let conv_id = Uuid::new_v4();
+    let now = utc_now_micros();
+
+    let identity = UserIdentity {
+        user_id: alice_id,
+        identity_pub: "BGVzdC1wdWJrZXktcGxhY2Vob2xkZXI=".into(),
+        created_at: now,
+        updated_at: now,
+    };
+    let device = UserDevice {
+        device_id: dev_id,
+        user_id: alice_id,
+        label: "CLI Linux".into(),
+        sign_pub: "c2lnbi1wdWI=".into(),
+        dh_pub: "ZGgtcHVi".into(),
+        root_signature: "cm9vdC1zaWc=".into(),
+        created_at: now,
+        revoked_at: None,
+    };
+    let mut members = vec![alice_id, bob_id];
+    members.sort();
+    let mut conv = Conversation {
+        id: conv_id,
+        kind: ConversationKind::Direct,
+        direct_key: Some(direct_conversation_key(alice_id, bob_id)),
+        name: None,
+        creator_id: None,
+        share_history_with_new_members: false,
+        current_e2ee_epoch: 0,
+        members,
+        last_seq: 0,
+        created_at: now,
+    };
+    let env = ConversationKeyEnvelope {
+        conversation_id: conv_id,
+        epoch: 1,
+        target_device_id: dev_id,
+        sender_device_id: dev_id,
+        ephemeral_pub: "ZXBoLXB1Yg==".into(),
+        wrapped_key: "d3JhcHBlZC1rZXk=".into(),
+        signature: "c2lnbmF0dXJl".into(),
+        created_at: now,
+    };
+    let backup = UserKeyBackup {
+        user_id: alice_id,
+        version: 1,
+        nonce: "bm9uY2UxMjM0NTY=".into(),
+        ciphertext: b"opaque-backup-ciphertext-bytes".to_vec(),
+        updated_at: now,
+    };
+
+    {
+        let store = CustomDbStore::open(&db_path).expect("open");
+        store.put_conversation(conv.clone()).await.unwrap();
+        store
+            .put_user_identity(identity.clone(), Vec::new(), false)
+            .await
+            .unwrap();
+        store.put_user_device(device.clone()).await.unwrap();
+
+        conv.current_e2ee_epoch = 1;
+        store
+            .put_conversation_e2ee_epoch(conv.clone(), vec![env.clone()])
+            .await
+            .unwrap();
+
+        // Stale put_conversation with epoch=0 must NEVER regress current_e2ee_epoch!
+        let mut stale = conv.clone();
+        stale.current_e2ee_epoch = 0;
+        store.put_conversation(stale).await.unwrap();
+        assert_eq!(
+            store.get_conversation(conv_id).await.unwrap().unwrap().current_e2ee_epoch,
+            1
+        );
+
+        store.put_user_key_backup(backup.clone()).await.unwrap();
+        store.shutdown().await;
+    }
+
+    // Reopen from disk and verify every E2EE table & secondary index survived.
+    {
+        let store = CustomDbStore::open(&db_path).expect("reopen");
+        assert_eq!(store.get_user_identity(alice_id).await.unwrap(), Some(identity));
+        assert_eq!(store.get_user_device(dev_id).await.unwrap(), Some(device.clone()));
+        assert_eq!(
+            store.verify_e2ee_device_by_id_index(vec![dev_id]).await.unwrap(),
+            vec![Some(alice_id)]
+        );
+        assert_eq!(
+            store
+                .list_conversation_e2ee_envelopes_for_device(conv_id, dev_id, 0, 200)
+                .await
+                .unwrap(),
+            vec![env]
+        );
+        assert_eq!(store.get_user_key_backup(alice_id).await.unwrap(), Some(backup));
+
+        // Atomic identity reset revokes device and deletes backup in one WriteBatch.
+        let mut revoked_dev = device;
+        revoked_dev.revoked_at = Some(now);
+        let reset_id = UserIdentity {
+            user_id: alice_id,
+            identity_pub: "bmV3LWlkZW50aXR5".into(),
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .put_user_identity(reset_id.clone(), vec![revoked_dev.clone()], true)
+            .await
+            .unwrap();
+        assert_eq!(store.get_user_identity(alice_id).await.unwrap(), Some(reset_id));
+        assert!(store.list_user_devices(alice_id, false).await.unwrap().is_empty());
+        assert_eq!(
+            store.list_user_devices(alice_id, true).await.unwrap(),
+            vec![revoked_dev]
+        );
+        assert_eq!(store.get_user_key_backup(alice_id).await.unwrap(), None);
+        store.shutdown().await;
+    }
 }

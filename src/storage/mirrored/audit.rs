@@ -3,27 +3,30 @@ use std::collections::{BTreeSet, HashMap};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::models::{Conversation, Message, User, sha256_hex, utc_now_micros};
+use crate::models::{Conversation, Message, User, UserDevice, sha256_hex, utc_now_micros};
 use crate::storage::{AuditDiscrepancy, AuditReport, StorageError, StorageResult};
 
 use super::{
     MirroredStore, decrypt_attachment_bytes_opt, decrypt_message_body_opt, redact_token,
 };
 use super::telemetry::{
-    MAX_AUDIT_DISCREPANCIES, redacted_attachment_summary, snapshot,
+    MAX_AUDIT_DISCREPANCIES, redacted_attachment_summary, redacted_backup_summary, snapshot,
 };
 
 impl MirroredStore {
     // ---- Full 1-to-1 Parity Audit ----
 
     /// Performs an exhaustive 1-to-1 comparison of every user, session,
-    /// conversation, message, read cursor, and binary attachment — plus the custom
-    /// DB secondary indexes (`user_by_name`, `user_convs`, `user_undelivered`) —
-    /// between PostgreSQL and `db-engine`.
+    /// conversation, message, read cursor, binary attachment, and E2EE record
+    /// (`user_identities`, `user_devices`, `conversation_key_envelopes`,
+    /// `user_key_backups`) — plus the custom DB secondary indexes (`user_by_name`,
+    /// `user_convs`, `user_undelivered`, `e2ee_dev_by_id`) — between PostgreSQL
+    /// and `db-engine`.
     ///
     /// Only one audit or re-encryption batch may run at a time; a concurrent call fails
     /// fast with `StorageError::Conflict("storage audit or re-encryption already in progress")`.
-    /// Message bodies, raw image bytes, and session tokens are redacted from the report.
+    /// Message bodies, raw image bytes, wrapped keys, backup ciphertexts, and session
+    /// tokens are redacted from the report.
     pub async fn run_full_audit(&self) -> StorageResult<AuditReport> {
         let _permit = self.maintenance_permit.try_acquire().map_err(|_| {
             StorageError::Conflict("storage audit or re-encryption already in progress".into())
@@ -213,9 +216,135 @@ impl MirroredStore {
             }
         }
 
-        // 7. Secondary indexes
-        self.audit_secondary_indexes(&pg_users, &pg_convs, &pg_msgs, &mut discrepancies)
-            .await?;
+        // 7. E2EE Root Identities
+        let pg_e2ee_ids = self.postgres.list_all_user_identities().await?;
+        self.custom_db.flush().await?;
+        let custom_e2ee_ids = self.custom_db.list_all_user_identities().await?;
+        compare_maps(
+            "e2ee_identity",
+            pg_e2ee_ids.iter().map(|i| (i.user_id.to_string(), i)).collect(),
+            custom_e2ee_ids
+                .iter()
+                .map(|i| (i.user_id.to_string(), i))
+                .collect(),
+            |id| id.to_string(),
+            &mut discrepancies,
+        );
+
+        // 8. E2EE Cross-Signed Devices
+        let pg_e2ee_devs = self.postgres.list_all_user_devices().await?;
+        self.custom_db.flush().await?;
+        let custom_e2ee_devs = self.custom_db.list_all_user_devices().await?;
+        compare_maps(
+            "e2ee_device",
+            pg_e2ee_devs
+                .iter()
+                .map(|d| (d.device_id.to_string(), d))
+                .collect(),
+            custom_e2ee_devs
+                .iter()
+                .map(|d| (d.device_id.to_string(), d))
+                .collect(),
+            |id| id.to_string(),
+            &mut discrepancies,
+        );
+
+        // 9. E2EE Conversation Key Envelopes (`wrapped_key` redacted in snapshots)
+        let pg_e2ee_envs = self.postgres.list_all_conversation_e2ee_envelopes().await?;
+        self.custom_db.flush().await?;
+        let custom_e2ee_envs = self.custom_db.list_all_conversation_e2ee_envelopes().await?;
+        compare_maps(
+            "e2ee_envelope",
+            pg_e2ee_envs
+                .iter()
+                .map(|e| (format!("{}:{}:{}", e.conversation_id, e.epoch, e.target_device_id), e))
+                .collect(),
+            custom_e2ee_envs
+                .iter()
+                .map(|e| (format!("{}:{}:{}", e.conversation_id, e.epoch, e.target_device_id), e))
+                .collect(),
+            |id| id.to_string(),
+            &mut discrepancies,
+        );
+
+        // 10. E2EE Recovery Key Backups (metadata + exact ciphertext byte-for-byte comparison)
+        let pg_bak_metas = self.postgres.list_all_user_key_backup_metas().await?;
+        self.custom_db.flush().await?;
+        let custom_bak_metas = self.custom_db.list_all_user_key_backup_metas().await?;
+        compare_maps(
+            "e2ee_backup",
+            pg_bak_metas
+                .iter()
+                .map(|b| (b.user_id.to_string(), b))
+                .collect(),
+            custom_bak_metas
+                .iter()
+                .map(|b| (b.user_id.to_string(), b))
+                .collect(),
+            |id| id.to_string(),
+            &mut discrepancies,
+        );
+        for meta in &pg_bak_metas {
+            let pg_bak = self.postgres.get_user_key_backup(meta.user_id).await?;
+            let custom_bak = self.custom_db.get_user_key_backup(meta.user_id).await;
+            match (pg_bak, custom_bak) {
+                (Some(pg), Ok(Some(custom))) => {
+                    if pg.ciphertext != custom.ciphertext || pg != custom {
+                        discrepancies.push(AuditDiscrepancy {
+                            entity_type: "e2ee_backup".into(),
+                            entity_id: meta.user_id.to_string(),
+                            issue: "e2ee backup ciphertext or metadata mismatch".into(),
+                            postgres_value: Some(redacted_backup_summary(&pg)),
+                            custom_db_value: Some(redacted_backup_summary(&custom)),
+                        });
+                    }
+                }
+                (Some(pg), Ok(None)) => {
+                    if custom_bak_metas.iter().any(|m| m.user_id == meta.user_id) {
+                        discrepancies.push(AuditDiscrepancy {
+                            entity_type: "e2ee_backup".into(),
+                            entity_id: meta.user_id.to_string(),
+                            issue: "e2ee backup ciphertext bytes missing in custom db".into(),
+                            postgres_value: Some(redacted_backup_summary(&pg)),
+                            custom_db_value: None,
+                        });
+                    }
+                }
+                (Some(pg), Err(err)) => {
+                    discrepancies.push(AuditDiscrepancy {
+                        entity_type: "e2ee_backup".into(),
+                        entity_id: meta.user_id.to_string(),
+                        issue: format!("custom db e2ee backup read error: {err}"),
+                        postgres_value: Some(redacted_backup_summary(&pg)),
+                        custom_db_value: None,
+                    });
+                }
+                (None, _) => {}
+            }
+        }
+        // Check for orphaned `e2ee_bak_data:{user_id}` blobs in `db-engine` with no PG row (MEDIUM-3).
+        let pg_bak_user_ids: BTreeSet<Uuid> = pg_bak_metas.iter().map(|m| m.user_id).collect();
+        for data_user_id in self.custom_db.list_all_e2ee_backup_data_keys().await? {
+            if !pg_bak_user_ids.contains(&data_user_id) {
+                discrepancies.push(AuditDiscrepancy {
+                    entity_type: "e2ee_backup".into(),
+                    entity_id: data_user_id.to_string(),
+                    issue: "orphaned e2ee backup ciphertext blob in custom db not present in postgres".into(),
+                    postgres_value: None,
+                    custom_db_value: Some(serde_json::json!({ "user_id": data_user_id, "ciphertext": "<redacted>" })),
+                });
+            }
+        }
+
+        // 11. Secondary indexes
+        self.audit_secondary_indexes(
+            &pg_users,
+            &pg_convs,
+            &pg_msgs,
+            &pg_e2ee_devs,
+            &mut discrepancies,
+        )
+        .await?;
 
         let in_sync = discrepancies.is_empty();
         if discrepancies.len() > MAX_AUDIT_DISCREPANCIES {
@@ -238,6 +367,10 @@ impl MirroredStore {
             conversations_checked: pg_convs.len(),
             messages_checked: pg_msgs.len(),
             attachments_checked: pg_att_metas.len(),
+            e2ee_identities_checked: pg_e2ee_ids.len(),
+            e2ee_devices_checked: pg_e2ee_devs.len(),
+            e2ee_envelopes_checked: pg_e2ee_envs.len(),
+            e2ee_backups_checked: pg_bak_metas.len(),
             discrepancies,
         })
     }
@@ -247,6 +380,7 @@ impl MirroredStore {
         pg_users: &[User],
         pg_convs: &[Conversation],
         pg_msgs: &[Message],
+        pg_e2ee_devs: &[UserDevice],
         out: &mut Vec<AuditDiscrepancy>,
     ) -> StorageResult<()> {
         let user_ids: Vec<Uuid> = pg_users.iter().map(|u| u.id).collect();
@@ -300,6 +434,43 @@ impl MirroredStore {
         for (&user_id, custom) in user_ids.iter().zip(custom_undelivered) {
             let expected = pg_undelivered.remove(&user_id).unwrap_or_default();
             compare_index("user_undelivered_index", user_id, expected, custom, out);
+        }
+
+        // e2ee_dev_by_id:{device_id} -> user id (both missing/wrong and extra/orphaned entries)
+        let device_ids: Vec<Uuid> = pg_e2ee_devs.iter().map(|d| d.device_id).collect();
+        let pg_device_id_set: BTreeSet<Uuid> = device_ids.iter().copied().collect();
+        let indexed_device_owners = self
+            .custom_db
+            .verify_e2ee_device_by_id_index(device_ids)
+            .await?;
+        for (dev, indexed) in pg_e2ee_devs.iter().zip(indexed_device_owners) {
+            if indexed != Some(dev.user_id) {
+                out.push(AuditDiscrepancy {
+                    entity_type: "e2ee_dev_by_id_index".into(),
+                    entity_id: dev.device_id.to_string(),
+                    issue: match indexed {
+                        None => "e2ee device index entry missing in custom db".into(),
+                        Some(_) => "e2ee device index points at a different user id".into(),
+                    },
+                    postgres_value: Some(serde_json::json!({
+                        "device_id": dev.device_id,
+                        "user_id": dev.user_id,
+                    })),
+                    custom_db_value: indexed.map(|id| serde_json::json!({ "user_id": id })),
+                });
+            }
+        }
+        for indexed_dev_id in self.custom_db.list_all_e2ee_dev_by_id_keys().await? {
+            if !pg_device_id_set.contains(&indexed_dev_id) {
+                out.push(AuditDiscrepancy {
+                    entity_type: "e2ee_dev_by_id_index".into(),
+                    entity_id: indexed_dev_id.to_string(),
+                    issue: "extra e2ee device index entry in custom db not present in postgres"
+                        .into(),
+                    postgres_value: None,
+                    custom_db_value: Some(serde_json::json!({ "device_id": indexed_dev_id })),
+                });
+            }
         }
 
         Ok(())

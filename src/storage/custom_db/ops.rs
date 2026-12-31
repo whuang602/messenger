@@ -285,12 +285,14 @@ pub(super) fn delete_expired_sessions(
 pub(super) fn put_conversation(engine: &Engine, mut conv: Conversation) -> StorageResult<()> {
     conv.members.sort();
     conv.members.dedup();
-    // Never regress `last_seq`: an idempotent re-put of a conversation (e.g.
-    // get-or-create racing with message writes) may carry a stale value.
+    // Never regress `last_seq` or `current_e2ee_epoch`: an idempotent re-put of a
+    // conversation (e.g. get-or-create racing with message or epoch writes) may
+    // carry a stale value.
     let mut batch = WriteBatch::new();
     let mut conv_changed = true;
     if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
         conv.last_seq = existing.last_seq.max(conv.last_seq);
+        conv.current_e2ee_epoch = existing.current_e2ee_epoch.max(conv.current_e2ee_epoch);
         if existing == conv {
             conv_changed = false;
         }
@@ -312,6 +314,7 @@ pub(super) fn add_conversation_member(
     conv.members.dedup();
     if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
         conv.last_seq = existing.last_seq.max(conv.last_seq);
+        conv.current_e2ee_epoch = existing.current_e2ee_epoch.max(conv.current_e2ee_epoch);
     }
     let mut batch = WriteBatch::new();
     batch_put_json(&mut batch, &conv_key(conv.id), &conv)?;
@@ -377,6 +380,7 @@ pub(super) fn remove_conversation_member(
     conv.members.dedup();
     if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
         conv.last_seq = existing.last_seq.max(conv.last_seq);
+        conv.current_e2ee_epoch = existing.current_e2ee_epoch.max(conv.current_e2ee_epoch);
     }
     let mut batch = WriteBatch::new();
     batch_put_json(&mut batch, &conv_key(conv.id), &conv)?;
@@ -1150,4 +1154,312 @@ pub(crate) fn delete_orphan_attachment(engine: &Engine, attachment_id: Uuid) -> 
     batch.delete(att_data_key(attachment_id).into_bytes());
     batch.delete(att_meta_key(attachment_id).into_bytes());
     commit_batch(engine, &batch)
+}
+
+// ---- E2EE Identities, Devices, Envelopes, and Backups ----
+
+pub(super) fn put_user_identity(
+    engine: &Engine,
+    identity: &UserIdentity,
+    revoked_devices: &[UserDevice],
+    delete_backup: bool,
+) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &e2ee_id_key(identity.user_id), identity)?;
+    for device in revoked_devices {
+        batch_put_json(
+            &mut batch,
+            &e2ee_dev_key(device.user_id, device.device_id),
+            device,
+        )?;
+        batch.set(
+            e2ee_dev_by_id_key(device.device_id).into_bytes(),
+            device.user_id.to_string().into_bytes(),
+        );
+    }
+    if delete_backup {
+        let meta_key = e2ee_bak_meta_key(identity.user_id);
+        if engine.contains_key(meta_key.as_bytes()) {
+            batch.delete(meta_key.into_bytes());
+        }
+        let data_key = e2ee_bak_data_key(identity.user_id);
+        if engine.contains_key(data_key.as_bytes()) {
+            batch.delete(data_key.into_bytes());
+        }
+    }
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn get_user_identity(
+    engine: &Engine,
+    user_id: Uuid,
+) -> StorageResult<Option<UserIdentity>> {
+    get_json(engine, &e2ee_id_key(user_id))
+}
+
+pub(crate) fn list_all_user_identities(engine: &Engine) -> StorageResult<Vec<UserIdentity>> {
+    let entries = scan_prefix(engine, b"e2ee_id:")?;
+    let mut out = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        out.push(serde_json::from_slice::<UserIdentity>(&bytes)?);
+    }
+    out.sort_by_key(|a| a.user_id);
+    Ok(out)
+}
+
+pub(super) fn put_user_device(engine: &Engine, device: &UserDevice) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    batch_put_json(
+        &mut batch,
+        &e2ee_dev_key(device.user_id, device.device_id),
+        device,
+    )?;
+    batch.set(
+        e2ee_dev_by_id_key(device.device_id).into_bytes(),
+        device.user_id.to_string().into_bytes(),
+    );
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn get_user_device(
+    engine: &Engine,
+    device_id: Uuid,
+) -> StorageResult<Option<UserDevice>> {
+    let Some(user_id) = get_uuid(engine, &e2ee_dev_by_id_key(device_id))? else {
+        return Ok(None);
+    };
+    get_json(engine, &e2ee_dev_key(user_id, device_id))
+}
+
+pub(crate) fn list_user_devices(
+    engine: &Engine,
+    user_id: Uuid,
+    include_revoked: bool,
+) -> StorageResult<Vec<UserDevice>> {
+    let prefix = format!("e2ee_dev:{user_id}:");
+    let entries = scan_prefix(engine, prefix.as_bytes())?;
+    let mut devices = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        let dev: UserDevice = serde_json::from_slice(&bytes)?;
+        if include_revoked || dev.revoked_at.is_none() {
+            devices.push(dev);
+        }
+    }
+    devices.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then(a.device_id.cmp(&b.device_id))
+    });
+    Ok(devices)
+}
+
+pub(crate) fn list_users_e2ee_bundles(
+    engine: &Engine,
+    user_ids: &[Uuid],
+) -> StorageResult<Vec<UserE2eeBundle>> {
+    let mut sorted = user_ids.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let mut bundles = Vec::with_capacity(sorted.len());
+    for user_id in sorted {
+        let identity = get_user_identity(engine, user_id)?;
+        let devices = list_user_devices(engine, user_id, false)?;
+        bundles.push(UserE2eeBundle {
+            user_id,
+            identity,
+            devices,
+        });
+    }
+    Ok(bundles)
+}
+
+pub(crate) fn list_all_user_devices(engine: &Engine) -> StorageResult<Vec<UserDevice>> {
+    let entries = scan_prefix(engine, b"e2ee_dev:")?;
+    let mut devices = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        devices.push(serde_json::from_slice::<UserDevice>(&bytes)?);
+    }
+    devices.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then(a.device_id.cmp(&b.device_id))
+    });
+    Ok(devices)
+}
+
+pub(super) fn put_conversation_e2ee_epoch(
+    engine: &Engine,
+    mut conv: Conversation,
+    envelopes: &[ConversationKeyEnvelope],
+) -> StorageResult<()> {
+    conv.members.sort();
+    conv.members.dedup();
+    if let Some(existing) = get_json::<Conversation>(engine, &conv_key(conv.id))? {
+        conv.last_seq = existing.last_seq.max(conv.last_seq);
+        conv.current_e2ee_epoch = existing.current_e2ee_epoch.max(conv.current_e2ee_epoch);
+    }
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &conv_key(conv.id), &conv)?;
+    stage_index_conversation(engine, &mut batch, &conv, None)?;
+    for env in envelopes {
+        batch_put_json(
+            &mut batch,
+            &e2ee_env_key(env.conversation_id, env.epoch, env.target_device_id),
+            env,
+        )?;
+    }
+    commit_batch(engine, &batch)
+}
+
+pub(super) fn put_conversation_e2ee_envelopes(
+    engine: &Engine,
+    envelopes: &[ConversationKeyEnvelope],
+) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    for env in envelopes {
+        batch_put_json(
+            &mut batch,
+            &e2ee_env_key(env.conversation_id, env.epoch, env.target_device_id),
+            env,
+        )?;
+    }
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn list_conversation_e2ee_envelopes_for_device(
+    engine: &Engine,
+    conversation_id: Uuid,
+    target_device_id: Uuid,
+    after_epoch: i32,
+    limit: usize,
+) -> StorageResult<Vec<ConversationKeyEnvelope>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let min_epoch = after_epoch.max(0);
+    let prefix = format!("e2ee_env:{conversation_id}:{target_device_id}:");
+    let entries = scan_prefix(engine, prefix.as_bytes())?;
+    let mut envelopes = Vec::new();
+    for (_, bytes) in entries {
+        let env: ConversationKeyEnvelope = serde_json::from_slice(&bytes)?;
+        if env.epoch > min_epoch {
+            envelopes.push(env);
+        }
+    }
+    envelopes.sort_by_key(|e| e.epoch);
+    envelopes.truncate(limit);
+    Ok(envelopes)
+}
+
+pub(crate) fn list_all_conversation_e2ee_envelopes(
+    engine: &Engine,
+) -> StorageResult<Vec<ConversationKeyEnvelope>> {
+    let entries = scan_prefix(engine, b"e2ee_env:")?;
+    let mut envelopes = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        envelopes.push(serde_json::from_slice::<ConversationKeyEnvelope>(&bytes)?);
+    }
+    envelopes.sort_by(|a, b| {
+        a.conversation_id
+            .cmp(&b.conversation_id)
+            .then(a.epoch.cmp(&b.epoch))
+            .then(a.target_device_id.cmp(&b.target_device_id))
+    });
+    Ok(envelopes)
+}
+
+pub(super) fn put_user_key_backup(engine: &Engine, backup: &UserKeyBackup) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &e2ee_bak_meta_key(backup.user_id), &backup.meta())?;
+    batch.set(
+        e2ee_bak_data_key(backup.user_id).into_bytes(),
+        backup.ciphertext.clone(),
+    );
+    commit_batch(engine, &batch)
+}
+
+pub(super) fn delete_user_key_backup(engine: &Engine, user_id: Uuid) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    let meta_key = e2ee_bak_meta_key(user_id);
+    if engine.contains_key(meta_key.as_bytes()) {
+        batch.delete(meta_key.into_bytes());
+    }
+    let data_key = e2ee_bak_data_key(user_id);
+    if engine.contains_key(data_key.as_bytes()) {
+        batch.delete(data_key.into_bytes());
+    }
+    commit_batch(engine, &batch)
+}
+
+pub(crate) fn get_user_key_backup(
+    engine: &Engine,
+    user_id: Uuid,
+) -> StorageResult<Option<UserKeyBackup>> {
+    let Some(meta) = get_json::<UserKeyBackupMeta>(engine, &e2ee_bak_meta_key(user_id))? else {
+        return Ok(None);
+    };
+    let Some(ciphertext) = get_bytes(engine, &e2ee_bak_data_key(user_id))? else {
+        return Err(StorageError::CustomDb(format!(
+            "e2ee backup for user '{user_id}' metadata exists but ciphertext bytes are missing"
+        )));
+    };
+    Ok(Some(UserKeyBackup {
+        user_id: meta.user_id,
+        version: meta.version,
+        nonce: meta.nonce,
+        ciphertext,
+        updated_at: meta.updated_at,
+    }))
+}
+
+pub(crate) fn list_all_user_key_backup_metas(
+    engine: &Engine,
+) -> StorageResult<Vec<UserKeyBackupMeta>> {
+    let entries = scan_prefix(engine, b"e2ee_bak:")?;
+    let mut metas = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        metas.push(serde_json::from_slice::<UserKeyBackupMeta>(&bytes)?);
+    }
+    metas.sort_by_key(|a| a.user_id);
+    Ok(metas)
+}
+
+/// Returns every `device_id` present in the `e2ee_dev_by_id:` secondary index without
+/// scanning primary device records, allowing full audits to catch orphaned index keys.
+pub(crate) fn list_all_e2ee_dev_by_id_keys(engine: &Engine) -> StorageResult<Vec<Uuid>> {
+    let keys = engine.keys_with_prefix(b"e2ee_dev_by_id:");
+    let mut ids = Vec::with_capacity(keys.len());
+    for key in keys {
+        let key_str = std::str::from_utf8(&key)
+            .map_err(|e| StorageError::CustomDb(format!("invalid UTF-8 e2ee_dev_by_id key: {e}")))?;
+        let suffix = key_str
+            .strip_prefix("e2ee_dev_by_id:")
+            .unwrap_or_default();
+        let id = Uuid::parse_str(suffix).map_err(|e| {
+            StorageError::CustomDb(format!("invalid UUID in e2ee_dev_by_id key '{key_str}': {e}"))
+        })?;
+        ids.push(id);
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// Returns every `user_id` present in `e2ee_bak_data:` without loading ciphertext blobs
+/// into memory, allowing full audits to catch orphaned backup ciphertext blobs.
+pub(crate) fn list_all_e2ee_backup_data_keys(engine: &Engine) -> StorageResult<Vec<Uuid>> {
+    let keys = engine.keys_with_prefix(b"e2ee_bak_data:");
+    let mut ids = Vec::with_capacity(keys.len());
+    for key in keys {
+        let key_str = std::str::from_utf8(&key)
+            .map_err(|e| StorageError::CustomDb(format!("invalid UTF-8 e2ee_bak_data key: {e}")))?;
+        let suffix = key_str
+            .strip_prefix("e2ee_bak_data:")
+            .unwrap_or_default();
+        let id = Uuid::parse_str(suffix).map_err(|e| {
+            StorageError::CustomDb(format!("invalid UUID in e2ee_bak_data key '{key_str}': {e}"))
+        })?;
+        ids.push(id);
+    }
+    ids.sort();
+    Ok(ids)
 }

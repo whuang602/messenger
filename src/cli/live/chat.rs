@@ -416,6 +416,7 @@ fn handle_chat_frame(
                 return Ok(ChatFrameAction::ExitRemoved);
             }
         }
+        ServerWsMessage::EpochRotated { .. } => {}
         ServerWsMessage::Pong => {
             if !state.json_output {
                 println!("pong");

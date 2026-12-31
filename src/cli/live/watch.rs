@@ -145,6 +145,17 @@ pub(crate) async fn run_watch(
                                                 );
                                             }
                                         }
+                                        ServerWsMessage::EpochRotated {
+                                            conversation_id,
+                                            epoch,
+                                            ..
+                                        } => {
+                                            println!(
+                                                "[e2ee] conversation {} rotated to epoch {}",
+                                                &conversation_id.to_string()[..8],
+                                                epoch
+                                            );
+                                        }
                                         ServerWsMessage::Pong => println!("pong"),
                                         ServerWsMessage::Error { code, message, .. } => {
                                             eprintln!(

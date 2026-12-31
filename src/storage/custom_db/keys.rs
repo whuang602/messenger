@@ -69,6 +69,30 @@ pub(super) fn att_data_key(id: Uuid) -> String {
     format!("att_data:{id}")
 }
 
+pub(super) fn e2ee_id_key(user_id: Uuid) -> String {
+    format!("e2ee_id:{user_id}")
+}
+
+pub(super) fn e2ee_dev_key(user_id: Uuid, device_id: Uuid) -> String {
+    format!("e2ee_dev:{user_id}:{device_id}")
+}
+
+pub(super) fn e2ee_dev_by_id_key(device_id: Uuid) -> String {
+    format!("e2ee_dev_by_id:{device_id}")
+}
+
+pub(super) fn e2ee_env_key(conversation_id: Uuid, epoch: i32, target_device_id: Uuid) -> String {
+    format!("e2ee_env:{conversation_id}:{target_device_id}:{epoch:020}")
+}
+
+pub(super) fn e2ee_bak_meta_key(user_id: Uuid) -> String {
+    format!("e2ee_bak:{user_id}")
+}
+
+pub(super) fn e2ee_bak_data_key(user_id: Uuid) -> String {
+    format!("e2ee_bak_data:{user_id}")
+}
+
 pub(super) fn commit_batch(engine: &Engine, batch: &WriteBatch) -> StorageResult<()> {
     if batch.is_empty() {
         return Ok(());

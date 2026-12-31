@@ -7,7 +7,8 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::hub::ConnId;
 use crate::models::{
-    ConversationKind, Message, ServerWsMessage, has_visible_message_content, utc_now_micros,
+    ConversationKind, E2EE_MESSAGE_CONTENT_TYPE, MAX_E2EE_MESSAGE_BYTES, Message, ServerWsMessage,
+    has_visible_message_content, utc_now_micros,
 };
 use crate::storage::NewMessage;
 
@@ -72,9 +73,16 @@ impl AppState {
                 "message caption cannot be whitespace or invisible characters only".into(),
             ));
         }
-        if input.body.len() > MAX_MESSAGE_BYTES {
+        let max_body_bytes = if input.content_type.as_deref().map(str::trim)
+            == Some(E2EE_MESSAGE_CONTENT_TYPE)
+        {
+            MAX_E2EE_MESSAGE_BYTES
+        } else {
+            MAX_MESSAGE_BYTES
+        };
+        if input.body.len() > max_body_bytes {
             return Err(AppError::BadRequest(format!(
-                "message body exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
+                "message body exceeds maximum size of {max_body_bytes} bytes"
             )));
         }
 

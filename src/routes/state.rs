@@ -76,6 +76,9 @@ pub struct AppState {
     pub(super) group_creations: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
     pub(super) message_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
     pub(super) attachment_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
+    pub(super) e2ee_write_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
+    pub(super) e2ee_backup_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
+    pub(super) e2ee_bundle_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
     ws_tickets: Arc<Mutex<HashMap<String, WsTicketEntry>>>,
 }
 
@@ -144,6 +147,9 @@ impl AppState {
             group_creations: Arc::new(Mutex::new(HashMap::new())),
             message_rate_limits: Arc::new(Mutex::new(HashMap::new())),
             attachment_rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            e2ee_write_rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            e2ee_backup_rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            e2ee_bundle_rate_limits: Arc::new(Mutex::new(HashMap::new())),
             ws_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
     }

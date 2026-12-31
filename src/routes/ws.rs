@@ -20,8 +20,8 @@ use crate::models::{ClientWsMessage, ServerWsMessage, User, utc_now_micros};
 use crate::tls::wait_shutdown;
 use super::{AppState, SendMessageInput, extract_bearer_token};
 
-const MAX_WS_MESSAGE_BYTES: usize = 32 * 1024;
-const MAX_WS_FRAME_BYTES: usize = 32 * 1024;
+const MAX_WS_MESSAGE_BYTES: usize = 48 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 48 * 1024;
 const INBOUND_SEND_QUEUE_CAPACITY: usize = 32;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);

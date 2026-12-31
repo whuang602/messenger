@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod config;
 pub mod crypto;
+pub mod e2ee;
 pub mod error;
 pub mod hub;
 pub mod models;

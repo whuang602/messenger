@@ -41,6 +41,7 @@ use common::{
 
 mod attachments;
 mod auth_sessions;
+mod e2ee;
 mod groups;
 mod messaging;
 mod storage_parity;

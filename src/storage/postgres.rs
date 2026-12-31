@@ -492,7 +492,7 @@ impl PostgresStore {
         .await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              WHERE direct_key = $1",
         )
@@ -539,6 +539,7 @@ impl PostgresStore {
             name: row.get("name"),
             creator_id: row.get("creator_id"),
             share_history_with_new_members: row.get("share_history_with_new_members"),
+            current_e2ee_epoch: row.get("current_e2ee_epoch"),
             members: member_rows.into_iter().map(|r| r.get("user_id")).collect(),
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
@@ -619,6 +620,7 @@ impl PostgresStore {
             name: Some(name.to_string()),
             creator_id: Some(creator_id),
             share_history_with_new_members: conv.share_history_with_new_members,
+            current_e2ee_epoch: 0,
             members,
             last_seq: conv.last_seq,
             created_at: conv.created_at,
@@ -638,7 +640,7 @@ impl PostgresStore {
         let mut tx = self.pool.begin().await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              WHERE id = $1
              FOR UPDATE",
@@ -728,6 +730,7 @@ impl PostgresStore {
                 name: row.get("name"),
                 creator_id,
                 share_history_with_new_members: share_history,
+                current_e2ee_epoch: row.get("current_e2ee_epoch"),
                 members,
                 last_seq,
                 created_at: row.get("created_at"),
@@ -750,7 +753,7 @@ impl PostgresStore {
         let mut tx = self.pool.begin().await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              WHERE id = $1
              FOR UPDATE",
@@ -875,6 +878,7 @@ impl PostgresStore {
             name: row.get("name"),
             creator_id,
             share_history_with_new_members: row.get("share_history_with_new_members"),
+            current_e2ee_epoch: row.get("current_e2ee_epoch"),
             members,
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
@@ -899,7 +903,7 @@ impl PostgresStore {
         let mut tx = self.pool.begin().await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              WHERE id = $1
              FOR UPDATE",
@@ -975,6 +979,7 @@ impl PostgresStore {
             name: updated_name,
             creator_id,
             share_history_with_new_members: updated_share,
+            current_e2ee_epoch: row.get("current_e2ee_epoch"),
             members,
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
@@ -983,7 +988,7 @@ impl PostgresStore {
 
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              WHERE id = $1",
         )
@@ -1007,6 +1012,7 @@ impl PostgresStore {
             name: row.get("name"),
             creator_id: row.get("creator_id"),
             share_history_with_new_members: row.get("share_history_with_new_members"),
+            current_e2ee_epoch: row.get("current_e2ee_epoch"),
             members,
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
@@ -1015,7 +1021,7 @@ impl PostgresStore {
 
     pub async fn list_all_conversations(&self) -> StorageResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              ORDER BY created_at ASC, id ASC",
         )
@@ -1332,7 +1338,7 @@ impl PostgresStore {
 
         let rows = sqlx::query(
             "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id, c.share_history_with_new_members,
-                    c.last_seq, c.created_at, cm.last_read_seq, cm.visible_from_seq
+                    c.current_e2ee_epoch, c.last_seq, c.created_at, cm.last_read_seq, cm.visible_from_seq
              FROM conversations c
              INNER JOIN conversation_members cm ON cm.conversation_id = c.id
              WHERE cm.user_id = $1
@@ -1385,6 +1391,7 @@ impl PostgresStore {
                 name: row.get("name"),
                 creator_id: row.get("creator_id"),
                 share_history_with_new_members: row.get("share_history_with_new_members"),
+                current_e2ee_epoch: row.get("current_e2ee_epoch"),
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),
@@ -1685,6 +1692,7 @@ impl PostgresStore {
                 name: row.get("name"),
                 creator_id: row.get("creator_id"),
                 share_history_with_new_members: row.get("share_history_with_new_members"),
+                current_e2ee_epoch: row.get("current_e2ee_epoch"),
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),
@@ -1735,7 +1743,7 @@ impl PostgresStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> StorageResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              ORDER BY created_at ASC, id ASC",
         )

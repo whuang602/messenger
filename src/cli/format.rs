@@ -677,13 +677,17 @@ pub fn format_audit_report(report: &AuditReport) -> String {
     let mut out = format!(
         "Audit status:  {status}\n\
          Checked at:    {}\n\
-         Counts:        users={} sessions={} conversations={} messages={} attachments={}",
+         Counts:        users={} sessions={} conversations={} messages={} attachments={} e2ee_identities={} e2ee_devices={} e2ee_envelopes={} e2ee_backups={}",
         format_rfc3339(report.checked_at),
         report.users_checked,
         report.sessions_checked,
         report.conversations_checked,
         report.messages_checked,
         report.attachments_checked,
+        report.e2ee_identities_checked,
+        report.e2ee_devices_checked,
+        report.e2ee_envelopes_checked,
+        report.e2ee_backups_checked,
     );
     if !report.discrepancies.is_empty() {
         out.push_str(&format!(
@@ -798,6 +802,7 @@ mod tests {
                 name: None,
                 creator_id: None,
                 share_history_with_new_members: false,
+                current_e2ee_epoch: 0,
                 members: vec![me, peer],
                 last_seq: 3,
                 created_at: utc_now_micros(),
@@ -900,6 +905,7 @@ mod tests {
             name: Some("Design \x1b[31mTeam\x1b[0m".into()),
             creator_id: Some(alice),
             share_history_with_new_members: false,
+            current_e2ee_epoch: 0,
             members: vec![alice, bob, carol],
             last_seq: 4,
             created_at: utc_now_micros(),
