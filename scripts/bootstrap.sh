@@ -51,8 +51,6 @@ OS_RELEASE_FILE="${BOOTSTRAP_OS_RELEASE_FILE:-/etc/os-release}"
 PROC_MOUNTS_FILE="${BOOTSTRAP_PROC_MOUNTS_FILE:-/proc/mounts}"
 DT_MODEL_FILE="${BOOTSTRAP_DT_MODEL_FILE:-/proc/device-tree/model}"
 SYS_DT_MODEL_FILE="${BOOTSTRAP_SYS_DT_MODEL_FILE:-/sys/firmware/devicetree/base/model}"
-DOCKERENV_FILE="${BOOTSTRAP_DOCKERENV_FILE:-/.dockerenv}"
-CONTAINERENV_FILE="${BOOTSTRAP_CONTAINERENV_FILE:-/run/.containerenv}"
 
 # Default local dev database settings (matches docker-compose.yml).
 PG_USER="${PG_USER:-messenger}"
@@ -66,25 +64,33 @@ PG_IMAGE="${PG_IMAGE:-docker.io/library/postgres:16-alpine@sha256:e7642ac3e515e2
 DISTROBOX_NAME="${DISTROBOX_NAME:-messenger}"
 DISTROBOX_IMAGE="${DISTROBOX_IMAGE:-docker.io/library/debian:13}"
 DATABASE_URL="${DATABASE_URL:-postgres://${PG_USER}:${PG_PASSWORD}@${PG_HOST}:${PG_PORT}/${PG_DB}}"
-MESSENGER_BIND_ADDR="${MESSENGER_BIND_ADDR:-127.0.0.1:8080}"
 CUSTOM_DB_PATH="${CUSTOM_DB_PATH:-${REPO_ROOT}/messenger_custom.db}"
 
-# Colors when writing to a terminal.
-if [[ -t 1 ]]; then
-  C_BLUE='\033[1;34m'
-  C_GREEN='\033[1;32m'
-  C_YELLOW='\033[1;33m'
-  C_RED='\033[1;31m'
-  C_RESET='\033[0m'
-else
-  C_BLUE='' C_GREEN='' C_YELLOW='' C_RED='' C_RESET=''
-fi
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 
-info()  { printf "%b[info]%b  %s\n" "$C_BLUE" "$C_RESET" "$*"; }
-ok()    { printf "%b[ok]%b    %s\n" "$C_GREEN" "$C_RESET" "$*"; }
-warn()  { printf "%b[warn]%b  %s\n" "$C_YELLOW" "$C_RESET" "$*" >&2; }
-err()   { printf "%b[error]%b %s\n" "$C_RED" "$C_RESET" "$*" >&2; }
-die()   { err "$*"; exit 1; }
+resolve_default_bind_addr() {
+  local raw_bind="${MESSENGER_BIND_ADDR:-}"
+  raw_bind="${raw_bind#"${raw_bind%%[![:space:]]*}"}"
+  raw_bind="${raw_bind%"${raw_bind##*[![:space:]]}"}"
+  if [[ -n "$raw_bind" ]]; then
+    MESSENGER_BIND_ADDR="$raw_bind"
+    return 0
+  fi
+
+  local raw_port="${PORT:-}"
+  raw_port="${raw_port#"${raw_port%%[![:space:]]*}"}"
+  raw_port="${raw_port%"${raw_port##*[![:space:]]}"}"
+  if [[ -n "$raw_port" ]]; then
+    validate_port "$raw_port" "PORT"
+    PORT="$raw_port"
+    MESSENGER_BIND_ADDR="127.0.0.1:${raw_port}"
+    return 0
+  fi
+
+  MESSENGER_BIND_ADDR="127.0.0.1:8080"
+}
+resolve_default_bind_addr
 
 usage() {
   cat <<EOF
@@ -121,11 +127,12 @@ Environment overrides:
   DISTROBOX_NAME         Distrobox container name for --target=steamos (default: messenger)
   DISTROBOX_IMAGE        Distrobox container image (default: docker.io/library/debian:13)
   CLI_INSTALL_DIR        Directory for the \`messenger\` CLI wrapper (default: ~/.local/bin)
-  MESSENGER_BIND_ADDR    Bind address when using --start (default: 127.0.0.1:8080)
+  MESSENGER_BIND_ADDR    Bind address when using --start (default: 127.0.0.1:<PORT or 8080>)
+  PORT                   Fallback port (1-65535) when MESSENGER_BIND_ADDR is unset (default: 8080)
   CUSTOM_DB_PATH         Path to mirrored db-engine file (default: ./messenger_custom.db)
   TLS_CERT_PATH          Optional TLS certificate path (enables https:// log output in --start)
   TLS_KEY_PATH           Optional TLS private key path
-  ADMIN_TOKEN            Optional admin bearer token for /api/v1/storage/* endpoints
+  ADMIN_TOKEN            Optional admin bearer token for /api/v1/storage/* and /api/v1/admin/* endpoints
   ALLOWED_ORIGINS        Optional comma-separated CORS origin allowlist
 
 Examples:
@@ -138,45 +145,31 @@ Examples:
 EOF
 }
 
+set_target_mode() {
+  TARGET_MODE="$1"
+  TARGET_EXPLICIT=1
+  case "$TARGET_MODE" in
+    auto|linux|pi|steamos|macos) ;;
+    *) die "Invalid --target mode '$TARGET_MODE' (expected auto, linux, pi, steamos, or macos)" ;;
+  esac
+}
+
+set_pg_mode() {
+  PG_MODE="$1"
+  PG_EXPLICIT=1
+  case "$PG_MODE" in
+    auto|docker|podman|native|skip) ;;
+    *) die "Invalid --pg mode '$PG_MODE' (expected auto, docker, podman, native, or skip)" ;;
+  esac
+}
+
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --target=*)
-        TARGET_MODE="${1#--target=}"
-        TARGET_EXPLICIT=1
-        case "$TARGET_MODE" in
-          auto|linux|pi|steamos|macos) ;;
-          *) die "Invalid --target mode '$TARGET_MODE' (expected auto, linux, pi, steamos, or macos)" ;;
-        esac
-        ;;
-      --target)
-        [[ $# -ge 2 ]] || die "Missing value for --target"
-        shift
-        TARGET_MODE="$1"
-        TARGET_EXPLICIT=1
-        case "$TARGET_MODE" in
-          auto|linux|pi|steamos|macos) ;;
-          *) die "Invalid --target mode '$TARGET_MODE' (expected auto, linux, pi, steamos, or macos)" ;;
-        esac
-        ;;
-      --pg=*)
-        PG_MODE="${1#--pg=}"
-        PG_EXPLICIT=1
-        case "$PG_MODE" in
-          auto|docker|podman|native|skip) ;;
-          *) die "Invalid --pg mode '$PG_MODE' (expected auto, docker, podman, native, or skip)" ;;
-        esac
-        ;;
-      --pg)
-        [[ $# -ge 2 ]] || die "Missing value for --pg"
-        shift
-        PG_MODE="$1"
-        PG_EXPLICIT=1
-        case "$PG_MODE" in
-          auto|docker|podman|native|skip) ;;
-          *) die "Invalid --pg mode '$PG_MODE' (expected auto, docker, podman, native, or skip)" ;;
-        esac
-        ;;
+      --target=*)    set_target_mode "${1#--target=}" ;;
+      --target)      [[ $# -ge 2 ]] || die "Missing value for --target"; shift; set_target_mode "$1" ;;
+      --pg=*)        set_pg_mode "${1#--pg=}" ;;
+      --pg)          [[ $# -ge 2 ]] || die "Missing value for --pg"; shift; set_pg_mode "$1" ;;
       --no-web)      BUILD_WEB=0 ;;
       --release)     RELEASE_MODE=1; RELEASE_EXPLICIT=1 ;;
       --install-cli) INSTALL_CLI=1 ;;
@@ -189,14 +182,6 @@ parse_args() {
     esac
     shift
   done
-}
-
-have() { command -v "$1" >/dev/null 2>&1; }
-
-prepend_local_bin() {
-  if [[ -d "${HOME}/.local/bin" && ":$PATH:" != *":${HOME}/.local/bin:"* ]]; then
-    export PATH="${HOME}/.local/bin:${PATH}"
-  fi
 }
 
 detect_os() {
@@ -228,10 +213,6 @@ detect_os() {
 
 to_lower() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
-}
-
-in_container() {
-  [[ -f "$DOCKERENV_FILE" || -f "$CONTAINERENV_FILE" || -n "${CONTAINER_ID:-}" || "$BOOTSTRAP_IN_DISTROBOX" == "1" ]]
 }
 
 is_raspberry_pi() {
@@ -509,20 +490,6 @@ node_version_ok() {
   min="${raw#*.}"
   min="${min%%.*}"
   version_ge "$maj" "$min" "$MIN_NODE_MAJOR" "$MIN_NODE_MINOR"
-}
-
-docker_compose_cmd() {
-  if have docker && docker compose version >/dev/null 2>&1; then
-    printf 'docker compose'
-  elif have docker-compose; then
-    printf 'docker-compose'
-  else
-    return 1
-  fi
-}
-
-docker_ready() {
-  have docker && docker info >/dev/null 2>&1 && docker_compose_cmd >/dev/null 2>&1
 }
 
 ensure_base_tools() {
@@ -858,7 +825,7 @@ wait_for_docker_postgres() {
   local tries=30
   info "Waiting for Docker PostgreSQL at ${PG_HOST}:${PG_PORT}..."
   for _ in $(seq 1 "$tries"); do
-    if (cd "$REPO_ROOT" && $compose exec -T postgres pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1); then
+    if (cd "$REPO_ROOT" && run_docker_compose "$compose" exec -T postgres pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1); then
       ok "PostgreSQL accepting connections at ${PG_HOST}:${PG_PORT}/${PG_DB}"
       return 0
     fi
@@ -872,8 +839,8 @@ provision_postgres_docker() {
   local compose
   compose="$(docker_compose_cmd)"
   info "Starting PostgreSQL 16 via '${compose} up -d postgres'..."
-  if ! (cd "$REPO_ROOT" && $compose up -d --wait postgres 2>/dev/null); then
-    (cd "$REPO_ROOT" && $compose up -d postgres)
+  if ! (cd "$REPO_ROOT" && run_docker_compose "$compose" up -d --wait postgres 2>/dev/null); then
+    (cd "$REPO_ROOT" && run_docker_compose "$compose" up -d postgres)
   fi
   wait_for_docker_postgres "$compose"
 }
@@ -995,20 +962,6 @@ SQL
     die "Failed to authenticate as PostgreSQL role '${PG_USER}' on ${PG_HOST}:${PG_PORT}/${PG_DB} (if the role already existed with a different password, it was not overwritten; export PG_PASSWORD or DATABASE_URL, or check pg_hba.conf)."
   fi
   ok "Native PostgreSQL ready at ${PG_HOST}:${PG_PORT}/${PG_DB}"
-}
-
-podman_ready() {
-  have podman && podman info >/dev/null 2>&1
-}
-
-validate_container_name() {
-  local label="$1" value="$2"
-  [[ "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "Unsafe ${label} value: '${value}'"
-}
-
-validate_port() {
-  local port="$1"
-  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die "Invalid PG_PORT value: '${port}' (expected 1-65535)"
 }
 
 validate_pg_host() {
@@ -1178,24 +1131,6 @@ ensure_postgres() {
   esac
 }
 
-distrobox_container_exists() {
-  local target_name="$1"
-  local list_out=""
-  list_out="$(distrobox list --no-color 2>/dev/null || true)"
-  awk -F'|' -v target="$target_name" '
-    NR == 1 { next }
-    {
-      name = $2
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
-      if (name == target) {
-        found = 1
-        exit 0
-      }
-    }
-    END { exit(found ? 0 : 1) }
-  ' <<< "$list_out"
-}
-
 steamos_check_host() {
   local check_failed=0
   prepend_local_bin
@@ -1275,6 +1210,7 @@ export_runtime_env_vars() {
 
   local var
   for var in \
+    PORT \
     STATIC_DIR \
     TLS_CERT_PATH \
     TLS_KEY_PATH \
@@ -1284,7 +1220,14 @@ export_runtime_env_vars() {
     REGISTRATION_INVITE_CODE \
     ADMIN_TOKEN \
     SESSION_IDLE_TTL_DAYS \
-    SECURE_COOKIES
+    SECURE_COOKIES \
+    MAX_MESSAGES_PER_MINUTE \
+    MAX_ATTACHMENTS_PER_MINUTE \
+    MAX_TOTAL_ATTACHMENT_BYTES \
+    MIRROR_MODE \
+    MIRROR_BACKFILL_ON_START \
+    PG_MAX_CONNECTIONS \
+    MAX_DISCREPANCY_LOG
   do
     if [[ -n "${!var:-}" ]]; then
       export "${var?}"
@@ -1389,37 +1332,18 @@ shell_single_quote() {
   printf "'%s'" "${s//$q/$q\\$q$q}"
 }
 
-validate_cli_install_dir() {
-  local dir="$1"
-  [[ -n "$dir" ]] || die "CLI_INSTALL_DIR cannot be empty."
-  case "$dir" in
-    *$'\n'*|*$'\r'*|*:*)
-      die "Unsafe CLI_INSTALL_DIR (cannot contain newlines or colons): '${dir}'"
-      ;;
-  esac
-  local trimmed="${dir%/}"
-  [[ -z "$trimmed" ]] && trimmed="/"
-  case "$trimmed" in
-    /|/bin|/sbin|/usr|/usr/bin|/usr/sbin|/etc|/lib|/lib64)
-      die "Refusing to use system directory as CLI_INSTALL_DIR: '${dir}'"
-      ;;
-  esac
-}
-
-file_has_managed_cli_marker() {
-  local path="$1" marker="$2"
-  [[ -f "$path" && ! -L "$path" ]] || return 1
-  awk -v marker="$marker" '
-    NR <= 5 && $0 == marker { found = 1; exit 0 }
-    NR > 5 { exit 1 }
-    END { exit(found ? 0 : 1) }
-  ' "$path" 2>/dev/null
+write_managed_path_block() {
+  local sq_colon_dir="$1" desired_export="$2"
+  printf '\n%s\n' "$PATH_BLOCK_START"
+  printf 'case ":$PATH:" in\n'
+  printf '  *%s*) ;;\n' "$sq_colon_dir"
+  printf '%s\n' "$desired_export"
+  printf 'esac\n'
+  printf '%s\n' "$PATH_BLOCK_END"
 }
 
 ensure_cli_dir_in_shell_rc() {
   local cli_dir="$1"
-  local path_start="# >>> messenger cli path >>>"
-  local path_end="# <<< messenger cli path <<<"
   local sq_dir sq_colon_dir desired_export
   sq_dir="$(shell_single_quote "$cli_dir")"
   sq_colon_dir="$(shell_single_quote ":${cli_dir}:")"
@@ -1451,32 +1375,20 @@ ensure_cli_dir_in_shell_rc() {
       warn "Skipping symlinked shell rc ${rc_file} (add ${cli_dir} to PATH manually)."
       continue
     fi
-    if [[ -f "$rc_file" ]] && grep -qF -- "$path_start" "$rc_file" 2>/dev/null; then
+    if [[ -f "$rc_file" ]] && grep -qF -- "$PATH_BLOCK_START" "$rc_file" 2>/dev/null; then
       if grep -qF -- "$desired_export" "$rc_file" 2>/dev/null; then
         continue
       fi
       # Managed block exists for an older CLI_INSTALL_DIR; replace it safely if balanced.
       local mode="" tmp_rc=""
-      mode="$(stat -c '%a' "$rc_file" 2>/dev/null || stat -f '%Lp' "$rc_file" 2>/dev/null || true)"
+      mode="$(file_mode_octal "$rc_file")"
       tmp_rc="$(mktemp "${rc_file}.messenger-bootstrap.XXXXXX")"
-      if ! awk -v start="$path_start" -v end="$path_end" '
-        $0 == start { skipping = 1; next }
-        skipping && $0 == end { skipping = 0; next }
-        !skipping { print }
-        END { if (skipping) exit 2 }
-      ' "$rc_file" > "$tmp_rc"; then
+      if ! strip_managed_path_block_to_file "$rc_file" "$tmp_rc"; then
         rm -f -- "$tmp_rc"
-        warn "Skipping ${rc_file}: unclosed managed PATH block (missing '${path_end}'); left untouched."
+        warn "Skipping ${rc_file}: unclosed managed PATH block (missing '${PATH_BLOCK_END}'); left untouched."
         continue
       fi
-      {
-        printf '\n%s\n' "$path_start"
-        printf 'case ":$PATH:" in\n'
-        printf '  *%s*) ;;\n' "$sq_colon_dir"
-        printf '%s\n' "$desired_export"
-        printf 'esac\n'
-        printf '%s\n' "$path_end"
-      } >> "$tmp_rc"
+      write_managed_path_block "$sq_colon_dir" "$desired_export" >> "$tmp_rc"
       if [[ -n "$mode" ]]; then
         chmod "$mode" "$tmp_rc" 2>/dev/null || true
       fi
@@ -1488,14 +1400,7 @@ ensure_cli_dir_in_shell_rc() {
       ok "Updated ${cli_dir} PATH entry in ${rc_file}"
       continue
     fi
-    {
-      printf '\n%s\n' "$path_start"
-      printf 'case ":$PATH:" in\n'
-      printf '  *%s*) ;;\n' "$sq_colon_dir"
-      printf '%s\n' "$desired_export"
-      printf 'esac\n'
-      printf '%s\n' "$path_end"
-    } >> "$rc_file"
+    write_managed_path_block "$sq_colon_dir" "$desired_export" >> "$rc_file"
     updated=1
     ok "Added ${cli_dir} to PATH in ${rc_file}"
   done
@@ -1518,20 +1423,8 @@ install_cli_to_path() {
   CLI_INSTALL_DIR="$abs_cli_dir"
 
   local wrapper_path="${CLI_INSTALL_DIR}/messenger"
-  local managed_marker="# messenger-bootstrap-managed"
-
   if [[ -e "$wrapper_path" || -L "$wrapper_path" ]]; then
-    local is_managed=0
-    if [[ -L "$wrapper_path" ]]; then
-      local link_target=""
-      link_target="$(readlink "$wrapper_path" 2>/dev/null || true)"
-      if [[ "$link_target" == "${REPO_ROOT}/"* ]]; then
-        is_managed=1
-      fi
-    elif file_has_managed_cli_marker "$wrapper_path" "$managed_marker"; then
-      is_managed=1
-    fi
-    if [[ "$is_managed" -eq 0 ]]; then
+    if ! is_managed_cli_path "$wrapper_path"; then
       warn "Skipping CLI PATH install: ${wrapper_path} already exists and is not managed by messenger bootstrap."
       return 0
     fi
@@ -1549,7 +1442,7 @@ install_cli_to_path() {
   if [[ "$BOOTSTRAP_IN_DISTROBOX" == "1" ]]; then
     {
       printf '#!/usr/bin/env bash\n'
-      printf '%s\n' "$managed_marker"
+      printf '%s\n' "$CLI_MANAGED_MARKER"
       printf 'set -euo pipefail\n'
       printf 'if [[ -n "${CONTAINER_ID:-}" || -f "${BOOTSTRAP_CONTAINERENV_FILE:-/run/.containerenv}" || -f "${BOOTSTRAP_DOCKERENV_FILE:-/.dockerenv}" ]]; then\n'
       printf '  exec -- %s "$@"\n' "$quoted_bin"
@@ -1562,7 +1455,7 @@ install_cli_to_path() {
   else
     {
       printf '#!/usr/bin/env bash\n'
-      printf '%s\n' "$managed_marker"
+      printf '%s\n' "$CLI_MANAGED_MARKER"
       printf 'set -euo pipefail\n'
       printf 'exec -- %s "$@"\n' "$quoted_bin"
     } > "$tmp_wrapper"

@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 default-run = "messenger-server"
 publish = false
-description = "Core Rust chat server with 1-1 messaging, CLI client, and Postgres/custom-DB mirrored storage validation"
+description = "Self-hostable Rust chat server and CLI with 1-1 & group messaging, lossless images, session security, TLS/AES-256-GCM, and Postgres/custom-DB mirrored storage"
 
 [[bin]]
 name = "messenger-server"

@@ -4,13 +4,15 @@ The native Rust CLI binary (`messenger`) provides both scriptable one-shot comma
 
 ## Install
 
+Running `./scripts/bootstrap.sh` installs a managed `messenger` wrapper at `~/.local/bin/messenger` (and adds `~/.local/bin` to your shell `PATH`) automatically — container-aware on SteamOS/Distrobox. To install manually via Cargo instead:
+
 ```bash
 cargo install --path . --bin messenger --locked
 ```
 
-## Authentication & Profiles
+## Authentication, Profiles & Global Options
 
-Sessions are stored per named profile in owner-only `0600` files under `~/.config/messenger/sessions/` (atomic writes, symlink/permission checks on load).
+Sessions are stored per named profile in owner-only `0600` files under `~/.config/messenger/sessions/` (override directory with `--config-dir` / `MESSENGER_CONFIG_DIR`, server URL with `--server` / `MESSENGER_SERVER_URL`, profile with `--profile` / `MESSENGER_PROFILE`; atomic writes with symlink/permission checks on load).
 
 Passwords and registration invite codes are **never** accepted as CLI arguments (rejected to prevent exposure via `ps`/shell history). Supply passwords via:
 - Interactive hidden terminal prompt (default; disables echo via `stty` and restores it cleanly on exit or Ctrl-C/`SIGTERM`)
@@ -28,6 +30,7 @@ messenger --server https://127.0.0.1:8080 --ca-cert ./ca.pem --profile alice reg
 MESSENGER_INVITE_CODE="..." messenger --server https://127.0.0.1:8080 --profile alice register alice
 messenger --server https://127.0.0.1:8080 --profile bob register bob --invite-code-file ~/.config/messenger/invite.txt
 messenger --server https://127.0.0.1:8080 --ca-cert ./ca.pem --profile alice login alice
+messenger --profile alice whoami
 messenger --profile alice logout
 messenger --profile alice logout --all --keep-current
 messenger --profile alice logout --all
@@ -58,10 +61,11 @@ messenger --profile alice send @bob --image ./photo.png "Optional caption"
 # Download an image attachment with automatic SHA-256 verification
 messenger --profile bob download <attachment-id> -o ./saved.png
 
-# Inspect directory, conversations (1-1 DMs and [group] entries), and paginated history
+# Inspect directory, conversations (`chats` or alias `conversations`), paginated history, and read cursors
 messenger --profile alice users
-messenger --profile alice conversations
-messenger --profile alice history @bob --limit 50
+messenger --profile alice chats
+messenger --profile alice history @bob --limit 50 --before-seq 100
+messenger --profile alice read @bob
 
 # Interactive 1-1 chat and live event stream (supports multi-surface sync & read cursors)
 messenger --profile alice chat @bob
