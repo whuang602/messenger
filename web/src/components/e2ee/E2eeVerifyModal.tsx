@@ -237,20 +237,20 @@ export function E2eeVerifyModal({
     }
   }
 
-  async function handleAcceptKeyChangeClick(markVerified: boolean) {
-    if (!effectivePeerId || !peerState?.serverIdentityPub || busy) return
+  async function handleAcceptKeyChangeClick(targetPub: string, markVerified: boolean) {
+    if (!effectivePeerId || !targetPub || busy) return
     setBusy(true)
     setError(null)
     try {
-      await onAcceptKeyChange(effectivePeerId, peerState.serverIdentityPub, markVerified)
+      await onAcceptKeyChange(effectivePeerId, targetPub, markVerified)
       setQrFeedback({
         kind: 'ok',
         text: markVerified
-          ? `Accepted and verified @${peerName}’s new identity key.`
-          : `Accepted @${peerName}’s new identity key (unverified).`,
+          ? `Switched pin to @${peerName}’s scanned QR identity key (Verified ✓).`
+          : `Accepted @${peerName}’s new identity key (unverified). Compare Safety Numbers or scan their QR code to mark Verified ✓.`,
       })
     } catch (err) {
-      setError(formatUserError(err, 'Could not accept new identity key.'))
+      setError(formatUserError(err, 'Could not update identity key.'))
     } finally {
       setBusy(false)
     }
@@ -448,41 +448,91 @@ export function E2eeVerifyModal({
                     </span>
                   </div>
 
-                  {peerState.status === 'key_changed' && peerState.serverIdentityPub && (
+                  {peerState.status === 'key_changed' && peerState.qrMismatchIdentityPub ? (
                     <div className="e2ee-callout danger">
                       <ShieldAlertIcon size={16} />
                       <div className="e2ee-alarm-actions">
                         <span>
-                          @{peerName}’s identity key changed (for example after an identity reset).
-                          Confirm their new Safety Number or QR code out-of-band before continuing.
+                          QR key mismatch! The in-person QR code you scanned for @{peerName} does
+                          NOT match the identity key returned by the server. Switch your pin to the
+                          scanned QR key to protect against server substitution.
                         </span>
+                        {peerState.qrMismatchSafetyNumber && (
+                          <div className="e2ee-safety-card">
+                            <span className="e2ee-safety-label">Scanned QR Safety Number</span>
+                            <div className="e2ee-safety-grid">
+                              {peerState.qrMismatchSafetyNumber.split(' ').map((chunk, i) => (
+                                <span key={i} className="e2ee-safety-chunk">
+                                  {chunk}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                         <div className="e2ee-inline-btns">
                           <button
-                            id="accept-key-change-verified-btn"
+                            id="accept-qr-key-btn"
                             type="button"
                             className="btn btn-primary btn-sm"
                             disabled={busy}
-                            onClick={() => void handleAcceptKeyChangeClick(true)}
+                            onClick={() =>
+                              void handleAcceptKeyChangeClick(peerState.qrMismatchIdentityPub!, true)
+                            }
                           >
-                            Accept & Mark Verified
+                            Switch Pin to Scanned QR Key (Verified ✓)
                           </button>
-                          <button
-                            id="accept-key-change-btn"
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            disabled={busy}
-                            onClick={() => void handleAcceptKeyChangeClick(false)}
-                          >
-                            Accept Unverified
-                          </button>
+                          {peerState.serverIdentityPub && (
+                            <button
+                              id="accept-key-change-btn"
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleAcceptKeyChangeClick(peerState.serverIdentityPub!, false)
+                              }
+                            >
+                              Keep Server Key (Unverified)
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
+                  ) : (
+                    peerState.status === 'key_changed' &&
+                    peerState.serverIdentityPub && (
+                      <div className="e2ee-callout danger">
+                        <ShieldAlertIcon size={16} />
+                        <div className="e2ee-alarm-actions">
+                          <span>
+                            @{peerName}’s server identity key changed (for example after an identity
+                            reset). Compare the new Safety Number below or scan their new QR code
+                            out-of-band before trusting it.
+                          </span>
+                          <div className="e2ee-inline-btns">
+                            <button
+                              id="accept-key-change-btn"
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleAcceptKeyChangeClick(peerState.serverIdentityPub!, false)
+                              }
+                            >
+                              Accept New Key (Unverified)
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )
                   )}
 
                   {peerState.safetyNumber && (
                     <div className="e2ee-safety-card">
-                      <span className="e2ee-safety-label">Safety Number (compare out-of-band)</span>
+                      <span className="e2ee-safety-label">
+                        {peerState.status === 'key_changed'
+                          ? 'New Server Key Safety Number (compare out-of-band)'
+                          : 'Safety Number (compare out-of-band)'}
+                      </span>
                       <div id="e2ee-safety-number" className="e2ee-safety-grid">
                         {peerState.safetyNumber.split(' ').map((chunk, i) => (
                           <span key={i} className="e2ee-safety-chunk">

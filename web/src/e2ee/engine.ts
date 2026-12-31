@@ -32,6 +32,7 @@ import {
 } from './crypto.ts'
 import {
   makeVaultAccountKey,
+  withVaultAccountLock,
   type E2eeVaultRecord,
   type E2eeVaultStore,
 } from './store.ts'
@@ -39,6 +40,7 @@ import {
   E2EE_MESSAGE_CONTENT_TYPE,
   E2EE_ROTATION_MAX_AGE_MS,
   E2EE_ROTATION_MAX_MESSAGES,
+  MAX_IMAGE_BYTES,
   type ConversationSecurityState,
   type DecryptedMessageInfo,
   type E2eeAttachmentDescriptor,
@@ -159,6 +161,10 @@ function hasRemovedItem(prev: readonly string[] | undefined, next: readonly stri
   return prev.some((item) => !nextSet.has(item))
 }
 
+function deviceCacheKey(userId: string, deviceId: string): string {
+  return `${userId}:${deviceId}`
+}
+
 function verifiedContactEquals(
   a: VerifiedContactState | undefined,
   b: VerifiedContactState,
@@ -169,6 +175,8 @@ function verifiedContactEquals(
     a.status !== b.status ||
     a.pinnedIdentityPub !== b.pinnedIdentityPub ||
     a.serverIdentityPub !== b.serverIdentityPub ||
+    (a.qrMismatchIdentityPub ?? null) !== (b.qrMismatchIdentityPub ?? null) ||
+    (a.qrMismatchSafetyNumber ?? null) !== (b.qrMismatchSafetyNumber ?? null) ||
     a.rejectedDeviceCount !== b.rejectedDeviceCount ||
     a.safetyNumber !== b.safetyNumber ||
     a.verifiedDevices.length !== b.verifiedDevices.length
@@ -212,25 +220,144 @@ function mergeEpochMaps(
   return changed
 }
 
+function mergeEpochMetaMaps(
+  target: Record<string, Record<string, EpochLocalMeta>>,
+  incoming: Record<string, Record<string, EpochLocalMeta>>,
+): boolean {
+  let changed = false
+  for (const [convId, epMap] of Object.entries(incoming)) {
+    if (!target[convId]) target[convId] = {}
+    for (const [epStr, meta] of Object.entries(epMap)) {
+      const existing = target[convId][epStr]
+      if (!existing) {
+        target[convId][epStr] = { ...meta }
+        changed = true
+      } else if (meta.messages_sent > existing.messages_sent) {
+        existing.messages_sent = meta.messages_sent
+        changed = true
+      }
+    }
+  }
+  return changed
+}
+
 function mergePinnedIdentities(
   local: Record<string, PinnedIdentity>,
   remote: Record<string, PinnedIdentity>,
+  skipUserIds?: ReadonlySet<string>,
 ): boolean {
   let changed = false
   for (const [uid, rem] of Object.entries(remote)) {
+    if (skipUserIds?.has(uid)) continue
     const existing = local[uid]
     if (!existing) {
-      local[uid] = { ...rem }
+      local[uid] = structuredClone(rem)
       changed = true
     } else if (existing.identity_pub === rem.identity_pub) {
+      const next: PinnedIdentity = { ...existing }
+      let entryChanged = false
       if (existing.trust !== 'verified' && rem.trust === 'verified') {
-        local[uid] = {
-          ...existing,
-          trust: 'verified',
-          verified_at: rem.verified_at ?? existing.verified_at ?? new Date().toISOString(),
+        next.trust = 'verified'
+        next.verified_at = rem.verified_at ?? existing.verified_at ?? new Date().toISOString()
+        entryChanged = true
+      }
+      if (
+        !existing.mismatch_alarm &&
+        rem.mismatch_alarm &&
+        isNewerTimestamp(rem.mismatch_alarm.detected_at, existing.pinned_at) &&
+        (!existing.verified_at ||
+          isNewerTimestamp(rem.mismatch_alarm.detected_at, existing.verified_at))
+      ) {
+        next.mismatch_alarm = { ...rem.mismatch_alarm }
+        entryChanged = true
+      } else if (
+        existing.mismatch_alarm &&
+        !rem.mismatch_alarm &&
+        (isNewerTimestamp(rem.pinned_at, existing.mismatch_alarm.detected_at) ||
+          isNewerTimestamp(rem.verified_at ?? undefined, existing.mismatch_alarm.detected_at))
+      ) {
+        next.mismatch_alarm = null
+        if (isNewerTimestamp(rem.pinned_at, existing.pinned_at)) {
+          next.pinned_at = rem.pinned_at
         }
+        entryChanged = true
+      }
+      if (entryChanged) {
+        local[uid] = next
         changed = true
       }
+    } else if (Date.parse(rem.pinned_at) > Date.parse(existing.pinned_at)) {
+      // Newer explicit key-change acceptance on another tab/device supersedes an older pin.
+      local[uid] = structuredClone(rem)
+      changed = true
+    }
+  }
+  return changed
+}
+
+function isNewerTimestamp(candidate?: string, current?: string): boolean {
+  if (!candidate) return false
+  if (!current) return true
+  const candMs = Date.parse(candidate)
+  const currMs = Date.parse(current)
+  if (Number.isNaN(candMs)) return false
+  if (Number.isNaN(currMs)) return true
+  return candMs > currMs
+}
+
+function mergeStrictSettings(
+  local: {
+    strictVerifiedOnly: boolean
+    strictUpdatedAt?: string
+    strictConversations: Record<string, boolean>
+    strictConversationsUpdatedAt?: Record<string, string>
+  },
+  remote: {
+    strict_verified_only: boolean
+    strict_updated_at?: string
+    strict_conversations: Record<string, boolean>
+    strict_conversations_updated_at?: Record<string, string>
+  },
+): boolean {
+  let changed = false
+  if (remote.strict_updated_at || local.strictUpdatedAt) {
+    if (isNewerTimestamp(remote.strict_updated_at, local.strictUpdatedAt)) {
+      if (local.strictVerifiedOnly !== remote.strict_verified_only) {
+        local.strictVerifiedOnly = remote.strict_verified_only
+        changed = true
+      }
+      local.strictUpdatedAt = remote.strict_updated_at
+    }
+  } else if (remote.strict_verified_only && !local.strictVerifiedOnly) {
+    local.strictVerifiedOnly = true
+    changed = true
+  }
+
+  const allConvIds = new Set<string>([
+    ...Object.keys(local.strictConversations),
+    ...Object.keys(remote.strict_conversations),
+    ...Object.keys(local.strictConversationsUpdatedAt ?? {}),
+    ...Object.keys(remote.strict_conversations_updated_at ?? {}),
+  ])
+  for (const cid of allConvIds) {
+    const localTs = local.strictConversationsUpdatedAt?.[cid]
+    const remoteTs = remote.strict_conversations_updated_at?.[cid]
+    const remoteVal = Boolean(remote.strict_conversations[cid])
+    const localVal = Boolean(local.strictConversations[cid])
+    if (remoteTs || localTs) {
+      if (isNewerTimestamp(remoteTs, localTs)) {
+        if (remoteVal) {
+          local.strictConversations[cid] = true
+        } else {
+          delete local.strictConversations[cid]
+        }
+        if (!local.strictConversationsUpdatedAt) local.strictConversationsUpdatedAt = {}
+        if (remoteTs) local.strictConversationsUpdatedAt[cid] = remoteTs
+        if (localVal !== remoteVal) changed = true
+      }
+    } else if (remoteVal && !localVal) {
+      local.strictConversations[cid] = true
+      changed = true
     }
   }
   return changed
@@ -356,6 +483,44 @@ export class E2eeEngine {
     this.onChange?.()
   }
 
+  /**
+   * Serializes vault writes across tabs using `withVaultAccountLock`, merging any
+   * concurrent epochs, pins, or strict-mode updates written by sibling tabs for the
+   * same `(rootIdentityPub, deviceId)` before persisting to IndexedDB.
+   */
+  private async persistVault(
+    opts: { replace?: boolean; overwritePinUserIds?: readonly string[] } = {},
+  ): Promise<void> {
+    if (!this.vault) return
+    const skipPins = opts.overwritePinUserIds ? new Set(opts.overwritePinUserIds) : undefined
+    await withVaultAccountLock(this.accountKey, async () => {
+      const current = this.vault
+      if (!current) return
+      if (!opts.replace) {
+        const onDisk = await this.store.get(this.accountKey).catch(() => null)
+        if (
+          onDisk &&
+          onDisk.rootIdentityPub === current.rootIdentityPub &&
+          onDisk.deviceId === current.deviceId
+        ) {
+          mergeEpochMetaMaps(current.epochs, onDisk.epochs)
+          mergePinnedIdentities(current.pinnedIdentities, onDisk.pinnedIdentities, skipPins)
+          mergeStrictSettings(current, {
+            strict_verified_only: onDisk.strictVerifiedOnly,
+            strict_updated_at: onDisk.strictUpdatedAt,
+            strict_conversations: onDisk.strictConversations,
+            strict_conversations_updated_at: onDisk.strictConversationsUpdatedAt,
+          })
+          if (onDisk.backupVersion > current.backupVersion) {
+            current.backupVersion = onDisk.backupVersion
+          }
+        }
+      }
+      current.updatedAt = new Date(this.now()).toISOString()
+      await this.store.put(current)
+    })
+  }
+
   // ---- Lifecycle: Bootstrap, Setup, Restore, Reset, Device Revocation ----
 
   async bootstrap(signal?: AbortSignal): Promise<E2eeBootstrapStatus> {
@@ -419,13 +584,9 @@ export class E2eeEngine {
           if (remote.root_id_pub === local.rootIdentityPub) {
             mergeEpochMaps(local.epochs, remote.epochs, this.now())
             mergePinnedIdentities(local.pinnedIdentities, remote.pinned_identities)
-            local.strictVerifiedOnly = local.strictVerifiedOnly || remote.strict_verified_only
-            for (const [cid, strict] of Object.entries(remote.strict_conversations)) {
-              if (strict) local.strictConversations[cid] = true
-            }
+            mergeStrictSettings(local, remote)
             local.backupVersion = backupCheck.version
-            local.updatedAt = new Date(this.now()).toISOString()
-            await this.store.put(local)
+            await this.persistVault()
           }
         } catch {
           // Non-fatal: backup may have been re-keyed; local keys still work.
@@ -524,11 +685,11 @@ export class E2eeEngine {
       updatedAt: new Date(this.now()).toISOString(),
     }
 
-    await this.store.put(record)
     this.vault = record
+    await this.persistVault({ replace: true })
     this.hasServerBackup = true
     this.myDevices = [registeredDev]
-    this.verifiedDevicesById.set(registeredDev.device_id, registeredDev)
+    this.verifiedDevicesById.set(deviceCacheKey(registeredDev.user_id, registeredDev.device_id), registeredDev)
     this.status = 'ready'
     await this.refreshMyDevices(signal).catch(() => {})
     this.emit()
@@ -632,8 +793,14 @@ export class E2eeEngine {
     const pinnedIdentities: Record<string, PinnedIdentity> = structuredClone(
       payload.pinned_identities,
     )
-    let strictVerifiedOnly = payload.strict_verified_only
-    const strictConversations: Record<string, boolean> = { ...payload.strict_conversations }
+    const strictHolder = {
+      strictVerifiedOnly: payload.strict_verified_only,
+      strictUpdatedAt: payload.strict_updated_at,
+      strictConversations: { ...payload.strict_conversations },
+      strictConversationsUpdatedAt: payload.strict_conversations_updated_at
+        ? { ...payload.strict_conversations_updated_at }
+        : undefined,
+    }
     let mergedLocalExtras = false
 
     // Preserve any local QR pins, strict settings, or unbacked-up epochs from the same Root Identity.
@@ -641,24 +808,18 @@ export class E2eeEngine {
       if (mergePinnedIdentities(pinnedIdentities, preservedLocal.pinnedIdentities)) {
         mergedLocalExtras = true
       }
-      if (preservedLocal.strictVerifiedOnly && !strictVerifiedOnly) {
-        strictVerifiedOnly = true
+      if (
+        mergeStrictSettings(strictHolder, {
+          strict_verified_only: preservedLocal.strictVerifiedOnly,
+          strict_updated_at: preservedLocal.strictUpdatedAt,
+          strict_conversations: preservedLocal.strictConversations,
+          strict_conversations_updated_at: preservedLocal.strictConversationsUpdatedAt,
+        })
+      ) {
         mergedLocalExtras = true
       }
-      for (const [cid, strict] of Object.entries(preservedLocal.strictConversations)) {
-        if (strict && !strictConversations[cid]) {
-          strictConversations[cid] = true
-          mergedLocalExtras = true
-        }
-      }
-      for (const [cid, epMap] of Object.entries(preservedLocal.epochs)) {
-        if (!epochs[cid]) epochs[cid] = {}
-        for (const [epStr, meta] of Object.entries(epMap)) {
-          if (!epochs[cid][epStr]) {
-            epochs[cid][epStr] = { ...meta }
-            mergedLocalExtras = true
-          }
-        }
+      if (mergeEpochMetaMaps(epochs, preservedLocal.epochs)) {
+        mergedLocalExtras = true
       }
     }
 
@@ -679,13 +840,15 @@ export class E2eeEngine {
       backupVersion: backupResp.version,
       epochs,
       pinnedIdentities,
-      strictVerifiedOnly,
-      strictConversations,
+      strictVerifiedOnly: strictHolder.strictVerifiedOnly,
+      strictUpdatedAt: strictHolder.strictUpdatedAt,
+      strictConversations: strictHolder.strictConversations,
+      strictConversationsUpdatedAt: strictHolder.strictConversationsUpdatedAt,
       updatedAt: new Date(nowMs).toISOString(),
     }
 
-    await this.store.put(record)
     this.vault = record
+    await this.persistVault({ replace: true })
     this.hasServerBackup = true
     this.status = 'ready'
     if (mergedLocalExtras) {
@@ -697,9 +860,16 @@ export class E2eeEngine {
     return { deviceId, restoredEpochsCount }
   }
 
-  async resetIdentity(label?: string, signal?: AbortSignal): Promise<E2eeSetupResult> {
+  async resetIdentity(
+    currentPassword: string,
+    label?: string,
+    signal?: AbortSignal,
+  ): Promise<E2eeSetupResult> {
     if (!isWebCryptoAvailable()) {
       throw new Error('Web Crypto API is unavailable in this context')
+    }
+    if (!currentPassword) {
+      throw new Error('Current password is required to reset your E2EE identity.')
     }
     const token = this.getToken()
     const deviceLabel = (label?.trim() || defaultDeviceLabel()).slice(0, 64)
@@ -718,8 +888,12 @@ export class E2eeEngine {
       devMat.dhPubB64,
     )
 
-    // Atomic server-side reset: replaces identity_pub, revokes all old devices, clears stale backup.
-    await this.api.putE2eeIdentity(token, { identity_pub: rootKp.publicKeyB64, reset: true }, signal)
+    // Atomic server-side reset: verifies current_password, replaces identity_pub, revokes all old devices, clears stale backup.
+    await this.api.putE2eeIdentity(
+      token,
+      { identity_pub: rootKp.publicKeyB64, reset: true, current_password: currentPassword },
+      signal,
+    )
     const registeredDev = await this.api.registerE2eeDevice(
       token,
       {
@@ -775,13 +949,16 @@ export class E2eeEngine {
       updatedAt: new Date(this.now()).toISOString(),
     }
 
-    await this.store.put(record)
     this.vault = record
+    await this.persistVault({ replace: true })
     this.hasServerBackup = true
     this.myDevices = [registeredDev]
     this.verifiedContacts.clear()
     this.verifiedDevicesById.clear()
-    this.verifiedDevicesById.set(registeredDev.device_id, registeredDev)
+    this.verifiedDevicesById.set(
+      deviceCacheKey(registeredDev.user_id, registeredDev.device_id),
+      registeredDev,
+    )
     this.status = 'ready'
     this.emit()
 
@@ -803,12 +980,15 @@ export class E2eeEngine {
     await this.api.revokeE2eeDevice(this.getToken(), deviceId, signal)
     const revokedSelf = this.vault?.deviceId === deviceId
     if (revokedSelf) {
-      await this.store.delete(this.accountKey).catch(() => {})
+      await withVaultAccountLock(this.accountKey, () => this.store.delete(this.accountKey)).catch(
+        () => {},
+      )
       this.vault = null
       this.verifiedContacts.clear()
       this.verifiedDevicesById.clear()
       this.status = this.hasServerBackup ? 'device_revoked' : 'uninitialized'
     } else {
+      this.verifiedDevicesById.delete(deviceCacheKey(this.userId, deviceId))
       await this.refreshMyDevices(signal).catch(() => {})
     }
     this.emit()
@@ -816,7 +996,9 @@ export class E2eeEngine {
   }
 
   async clearLocalVault(): Promise<void> {
-    await this.store.delete(this.accountKey).catch(() => {})
+    await withVaultAccountLock(this.accountKey, () => this.store.delete(this.accountKey)).catch(
+      () => {},
+    )
     this.vault = null
     this.verifiedContacts.clear()
     this.verifiedDevicesById.clear()
@@ -853,9 +1035,10 @@ export class E2eeEngine {
   }
 
   private evictCachedDevicesForUser(userId: string): void {
-    for (const [deviceId, dev] of this.verifiedDevicesById.entries()) {
-      if (dev.user_id === userId) {
-        this.verifiedDevicesById.delete(deviceId)
+    const prefix = `${userId}:`
+    for (const key of this.verifiedDevicesById.keys()) {
+      if (key.startsWith(prefix)) {
+        this.verifiedDevicesById.delete(key)
       }
     }
   }
@@ -885,8 +1068,10 @@ export class E2eeEngine {
           : undefined
         : this.vault?.pinnedIdentities[uid]
 
+      const activeQrAlarm = !isSelf ? (pinned?.mismatch_alarm ?? null) : null
+
       const candidatePub = pinned
-        ? serverPub && serverPub === pinned.identity_pub
+        ? !activeQrAlarm && serverPub && serverPub === pinned.identity_pub
           ? pinned.identity_pub
           : null
         : serverPub
@@ -925,8 +1110,9 @@ export class E2eeEngine {
           status = 'downgrade_blocked'
           trustedPub = null
           this.evictCachedDevicesForUser(uid)
-        } else if (serverPub !== pinned.identity_pub) {
-          // HARD KEY-CHANGE MITM ALARM: server returned a different Root Identity key!
+        } else if (activeQrAlarm || serverPub !== pinned.identity_pub) {
+          // HARD KEY-CHANGE MITM ALARM: server returned a different Root Identity key,
+          // OR an unresolved persisted QR-mismatch alarm is active!
           status = 'key_changed'
           trustedPub = null
           this.evictCachedDevicesForUser(uid)
@@ -953,19 +1139,32 @@ export class E2eeEngine {
             trust: 'tofu',
             pinned_at: nowIso,
             verified_at: null,
+            mismatch_alarm: null,
           }
           vaultDirty = true
         }
       }
 
       if (trustedPub) {
+        // Evict any previously cached devices for this user that were revoked or removed from the active bundle.
+        const activeDeviceIds = new Set(verifiedDevices.map((d) => d.device_id))
+        const prefix = `${uid}:`
+        for (const [key, cachedDev] of this.verifiedDevicesById.entries()) {
+          if (key.startsWith(prefix) && !activeDeviceIds.has(cachedDev.device_id)) {
+            this.verifiedDevicesById.delete(key)
+          }
+        }
         for (const dev of verifiedDevices) {
-          this.verifiedDevicesById.set(dev.device_id, dev)
+          this.verifiedDevicesById.set(deviceCacheKey(dev.user_id, dev.device_id), dev)
         }
       }
 
       let safetyNumber: string | null = null
-      const safetyTargetPub = pinned?.identity_pub ?? trustedPub
+      // On key_changed, display the Safety Number for the NEW server key so users can verify it out-of-band!
+      const safetyTargetPub =
+        status === 'key_changed'
+          ? (serverPub ?? pinned?.identity_pub ?? null)
+          : (pinned?.identity_pub ?? trustedPub)
       if (this.vault && safetyTargetPub && !isSelf) {
         try {
           safetyNumber = await computeSafetyNumber(this.vault.rootIdentityPub, safetyTargetPub)
@@ -974,11 +1173,25 @@ export class E2eeEngine {
         }
       }
 
+      let qrMismatchSafetyNumber: string | null = null
+      if (this.vault && activeQrAlarm && !isSelf) {
+        try {
+          qrMismatchSafetyNumber = await computeSafetyNumber(
+            this.vault.rootIdentityPub,
+            activeQrAlarm.qr_identity_pub,
+          )
+        } catch {
+          qrMismatchSafetyNumber = null
+        }
+      }
+
       const state: VerifiedContactState = {
         userId: uid,
         status,
         pinnedIdentityPub: pinned?.identity_pub ?? trustedPub,
         serverIdentityPub: serverPub,
+        qrMismatchIdentityPub: activeQrAlarm?.qr_identity_pub ?? null,
+        qrMismatchSafetyNumber,
         verifiedDevices: trustedPub ? verifiedDevices : [],
         rejectedDeviceCount,
         safetyNumber,
@@ -992,8 +1205,7 @@ export class E2eeEngine {
     }
 
     if (vaultDirty && this.vault) {
-      this.vault.updatedAt = nowIso
-      await this.store.put(this.vault)
+      await this.persistVault()
       this.scheduleBackupSync()
     }
     if (vaultDirty || stateChanged) {
@@ -1004,7 +1216,7 @@ export class E2eeEngine {
 
   /**
    * Direct Public-Key QR Verification (supports both Day-0 Direct Pinning before contacting
-   * the server AND Post-Chat byte-for-byte verification with MitM mismatch alarm).
+   * the server AND Post-Chat byte-for-byte verification with persisted MitM mismatch alarm).
    */
   async verifyContactByQr(
     qrPayload: string,
@@ -1023,20 +1235,34 @@ export class E2eeEngine {
 
     const nowIso = new Date(this.now()).toISOString()
     const existingPin = this.vault.pinnedIdentities[parsed.userId]
-    const safetyNumber = await computeSafetyNumber(this.vault.rootIdentityPub, parsed.identityPub)
+    const qrSafetyNumber = await computeSafetyNumber(this.vault.rootIdentityPub, parsed.identityPub)
 
     if (existingPin && existingPin.identity_pub !== parsed.identityPub) {
-      // Mismatch between server-supplied TOFU key (or old pin) and in-person QR key -> hard alarm!
+      // Mismatch between server-supplied TOFU key (or old pin) and in-person QR key ->
+      // persist hard alarm in IndexedDB + backup so it survives bundle refreshes & reloads!
+      existingPin.mismatch_alarm = {
+        qr_identity_pub: parsed.identityPub,
+        detected_at: nowIso,
+      }
+      await this.persistVault()
+      this.scheduleBackupSync()
+
       this.evictCachedDevicesForUser(parsed.userId)
       const existingContact = this.verifiedContacts.get(parsed.userId)
+      const serverPub = existingContact?.serverIdentityPub ?? existingPin.identity_pub
+      const serverSafetyNumber = serverPub
+        ? await computeSafetyNumber(this.vault.rootIdentityPub, serverPub).catch(() => null)
+        : null
       this.verifiedContacts.set(parsed.userId, {
         userId: parsed.userId,
         status: 'key_changed',
         pinnedIdentityPub: existingPin.identity_pub,
-        serverIdentityPub: existingContact?.serverIdentityPub ?? existingPin.identity_pub,
+        serverIdentityPub: serverPub,
+        qrMismatchIdentityPub: parsed.identityPub,
+        qrMismatchSafetyNumber: qrSafetyNumber,
         verifiedDevices: [],
         rejectedDeviceCount: existingContact?.rejectedDeviceCount ?? 0,
-        safetyNumber,
+        safetyNumber: serverSafetyNumber,
       })
       this.emit()
       return {
@@ -1044,19 +1270,25 @@ export class E2eeEngine {
         identityPub: parsed.identityPub,
         outcome: 'mismatch_alarm',
         previousIdentityPub: existingPin.identity_pub,
-        safetyNumber,
+        safetyNumber: qrSafetyNumber,
       }
     }
 
     const outcome: QrVerifyResult['outcome'] = existingPin ? 'verified_match' : 'pinned_day0'
+    const prevAlarmMs = existingPin?.mismatch_alarm
+      ? Date.parse(existingPin.mismatch_alarm.detected_at)
+      : 0
+    const effectiveVerifiedIso = new Date(
+      Math.max(this.now(), Number.isNaN(prevAlarmMs) ? 0 : prevAlarmMs + 1),
+    ).toISOString()
     this.vault.pinnedIdentities[parsed.userId] = {
       identity_pub: parsed.identityPub,
       trust: 'verified',
-      pinned_at: existingPin?.pinned_at ?? nowIso,
-      verified_at: nowIso,
+      pinned_at: existingPin?.pinned_at ?? effectiveVerifiedIso,
+      verified_at: effectiveVerifiedIso,
+      mismatch_alarm: null,
     }
-    this.vault.updatedAt = nowIso
-    await this.store.put(this.vault)
+    await this.persistVault({ overwritePinUserIds: [parsed.userId] })
     this.scheduleBackupSync()
 
     const prevContact = this.verifiedContacts.get(parsed.userId)
@@ -1065,11 +1297,13 @@ export class E2eeEngine {
         ...prevContact,
         status: 'verified',
         pinnedIdentityPub: parsed.identityPub,
-        safetyNumber,
+        qrMismatchIdentityPub: null,
+        qrMismatchSafetyNumber: null,
+        safetyNumber: qrSafetyNumber,
       })
     }
     this.emit()
-    return { userId: parsed.userId, identityPub: parsed.identityPub, outcome, safetyNumber }
+    return { userId: parsed.userId, identityPub: parsed.identityPub, outcome, safetyNumber: qrSafetyNumber }
   }
 
   /** Marks a TOFU-pinned contact as Verified ✓ after comparing Safety Numbers out-of-band. */
@@ -1079,14 +1313,19 @@ export class E2eeEngine {
     if (!pin) {
       throw new Error('No pinned identity key found for this contact yet.')
     }
+    if (pin.mismatch_alarm) {
+      throw new Error('Resolve the active QR key mismatch alarm before marking this contact verified.')
+    }
+    const contact = this.verifiedContacts.get(userId)
+    if (contact && (contact.status === 'key_changed' || contact.status === 'downgrade_blocked')) {
+      throw new Error('Resolve the active key-change alarm before marking this contact verified.')
+    }
     const nowIso = new Date(this.now()).toISOString()
     pin.trust = 'verified'
     pin.verified_at = nowIso
-    this.vault.updatedAt = nowIso
-    await this.store.put(this.vault)
+    await this.persistVault({ overwritePinUserIds: [userId] })
     this.scheduleBackupSync()
 
-    const contact = this.verifiedContacts.get(userId)
     if (contact && contact.status === 'tofu') {
       this.verifiedContacts.set(userId, { ...contact, status: 'verified' })
     }
@@ -1094,38 +1333,51 @@ export class E2eeEngine {
   }
 
   /**
-   * Explicitly accepts a contact's new `identity_pub` after out-of-band confirmation
-   * (e.g. after the contact intentionally reset their E2EE identity).
+   * Explicitly accepts a contact's new `identity_pub` (e.g., after an intentional
+   * identity reset, or switching to a scanned in-person QR key during a mismatch alarm).
    */
   async acceptKeyChange(userId: string, newIdentityPub: string, markVerified = false): Promise<void> {
     if (!this.vault) throw new Error('E2EE is not initialized')
     this.evictCachedDevicesForUser(userId)
-    const nowIso = new Date(this.now()).toISOString()
+    const prevPin = this.vault.pinnedIdentities[userId]
+    const prevAlarmMs = prevPin?.mismatch_alarm ? Date.parse(prevPin.mismatch_alarm.detected_at) : 0
+    const prevPinnedMs = prevPin?.pinned_at ? Date.parse(prevPin.pinned_at) : 0
+    const minMs = Math.max(
+      this.now(),
+      Number.isNaN(prevAlarmMs) ? 0 : prevAlarmMs + 1,
+      Number.isNaN(prevPinnedMs) ? 0 : prevPinnedMs + 1,
+    )
+    const nowIso = new Date(minMs).toISOString()
     this.vault.pinnedIdentities[userId] = {
       identity_pub: newIdentityPub,
       trust: markVerified ? 'verified' : 'tofu',
       pinned_at: nowIso,
       verified_at: markVerified ? nowIso : null,
+      mismatch_alarm: null,
     }
-    this.vault.updatedAt = nowIso
-    await this.store.put(this.vault)
+    await this.persistVault({ overwritePinUserIds: [userId] })
     this.scheduleBackupSync()
     await this.fetchAndVerifyBundles([userId])
   }
 
   async setStrictVerifiedOnly(enabled: boolean, conversationId?: string): Promise<void> {
     if (!this.vault) throw new Error('E2EE is not initialized')
+    const nowIso = new Date(this.now()).toISOString()
     if (conversationId) {
       if (enabled) {
         this.vault.strictConversations[conversationId] = true
       } else {
         delete this.vault.strictConversations[conversationId]
       }
+      if (!this.vault.strictConversationsUpdatedAt) {
+        this.vault.strictConversationsUpdatedAt = {}
+      }
+      this.vault.strictConversationsUpdatedAt[conversationId] = nowIso
     } else {
       this.vault.strictVerifiedOnly = enabled
+      this.vault.strictUpdatedAt = nowIso
     }
-    this.vault.updatedAt = new Date(this.now()).toISOString()
-    await this.store.put(this.vault)
+    await this.persistVault()
     this.scheduleBackupSync()
     this.emit()
   }
@@ -1224,18 +1476,6 @@ export class E2eeEngine {
 
       const allowedUserIds = new Set<string>([...memberIds, this.userId])
       const requireVerified = this.isStrictForConversation(conversationId)
-      const currentCoveredDeviceIds: string[] = []
-      const seenDeviceIds = new Set<string>()
-      for (const uid of memberIds) {
-        const contact = this.verifiedContacts.get(uid)
-        if (!contact) continue
-        for (const dev of contact.verifiedDevices) {
-          if (!seenDeviceIds.has(dev.device_id)) {
-            seenDeviceIds.add(dev.device_id)
-            currentCoveredDeviceIds.push(dev.device_id)
-          }
-        }
-      }
 
       const token = this.getToken()
       let afterEpoch = 0
@@ -1289,13 +1529,14 @@ export class E2eeEngine {
             if (!this.vault.epochs[conversationId]) {
               this.vault.epochs[conversationId] = {}
             }
+            // Leave `covered_member_ids` and `covered_device_ids` undefined on unwrapped
+            // epochs because we cannot verify who else received this epoch key on the
+            // server. The first send by this client rotates once to its own verified
+            // recipient list, ensuring removed members can never read future messages.
             this.vault.epochs[conversationId][String(env.epoch)] = {
               key_b64: encodeBase64(rawEpochKey),
               created_at_ms: Date.parse(env.created_at) || this.now(),
               messages_sent: 0,
-              covered_member_ids: memberIds.length > 0 ? [...memberIds] : undefined,
-              covered_device_ids:
-                currentCoveredDeviceIds.length > 0 ? [...currentCoveredDeviceIds] : undefined,
             }
             newlyUnwrapped += 1
           } catch {
@@ -1306,8 +1547,7 @@ export class E2eeEngine {
       }
 
       if (newlyUnwrapped > 0 && this.vault) {
-        this.vault.updatedAt = new Date(this.now()).toISOString()
-        await this.store.put(this.vault)
+        await this.persistVault()
         this.scheduleBackupSync()
         this.emit()
       }
@@ -1324,6 +1564,23 @@ export class E2eeEngine {
     }
   }
 
+  private findCachedVerifiedDevice(
+    deviceId: string,
+    allowedUserIds?: ReadonlySet<string>,
+  ): UserDevice | undefined {
+    if (allowedUserIds) {
+      for (const uid of allowedUserIds) {
+        const hit = this.verifiedDevicesById.get(deviceCacheKey(uid, deviceId))
+        if (hit) return hit
+      }
+      return undefined
+    }
+    for (const dev of this.verifiedDevicesById.values()) {
+      if (dev.device_id === deviceId) return dev
+    }
+    return undefined
+  }
+
   private async resolveVerifiedDevice(
     deviceId: string,
     opts: {
@@ -1333,8 +1590,9 @@ export class E2eeEngine {
     } = {},
   ): Promise<UserDevice | null> {
     const { allowedUserIds, requireVerified = false, signal } = opts
-    const cached = this.verifiedDevicesById.get(deviceId)
+    const cached = this.findCachedVerifiedDevice(deviceId, allowedUserIds)
     if (cached) {
+      const cacheKey = deviceCacheKey(cached.user_id, cached.device_id)
       if (allowedUserIds && !allowedUserIds.has(cached.user_id)) return null
       const contact = this.verifiedContacts.get(cached.user_id)
       const isSelf = cached.user_id === this.userId
@@ -1348,14 +1606,14 @@ export class E2eeEngine {
           cached.root_signature,
         )
         if (!validSelf) {
-          this.verifiedDevicesById.delete(deviceId)
+          this.verifiedDevicesById.delete(cacheKey)
           return null
         }
         return cached
       }
       if (!contact || !contact.pinnedIdentityPub) return null
       if (contact.status !== 'verified' && contact.status !== 'tofu') {
-        this.verifiedDevicesById.delete(deviceId)
+        this.verifiedDevicesById.delete(cacheKey)
         return null
       }
       if (requireVerified && contact.status !== 'verified') return null
@@ -1385,7 +1643,7 @@ export class E2eeEngine {
         dev.root_signature,
       )
       if (!validSelf) return null
-      this.verifiedDevicesById.set(dev.device_id, dev)
+      this.verifiedDevicesById.set(deviceCacheKey(dev.user_id, dev.device_id), dev)
       return dev
     }
 
@@ -1419,7 +1677,7 @@ export class E2eeEngine {
       dev.root_signature,
     )
     if (!valid) return null
-    this.verifiedDevicesById.set(dev.device_id, dev)
+    this.verifiedDevicesById.set(deviceCacheKey(dev.user_id, dev.device_id), dev)
     return dev
   }
 
@@ -1493,7 +1751,7 @@ export class E2eeEngine {
    */
   async ensureWritableEpoch(
     conv: Conversation,
-    opts: { forceRotate?: boolean; signal?: AbortSignal } = {},
+    opts: { forceRotate?: boolean; allowHistoricalBackfill?: boolean; signal?: AbortSignal } = {},
   ): Promise<{ epoch: number; epochKey: Uint8Array<ArrayBuffer>; rotated: boolean }> {
     if (this.status !== 'ready' || !this.vault) {
       throw new Error('End-to-end encryption is not initialized on this device.')
@@ -1620,13 +1878,14 @@ export class E2eeEngine {
           covered_device_ids: targetDeviceIds,
           covered_member_ids: [...conv.members],
         }
-        this.vault.updatedAt = new Date(this.now()).toISOString()
-        await this.store.put(this.vault)
+        await this.persistVault()
         this.scheduleBackupSync()
         this.emit()
 
-        // Best-effort historical backfill for groups with shared history (never blocks rotation).
-        if (previousEpoch > 0) {
+        // Only backfill historical epoch keys when explicitly initiated by this user adding
+        // a member (never on passive sends, preventing a malicious server from silently
+        // injecting a ghost member into `conv.members` to harvest past epoch keys).
+        if (opts.allowHistoricalBackfill && previousEpoch > 0) {
           await this.backfillHistoricalEpochs(conv, previousEpoch, targetDevices, opts.signal)
         }
 
@@ -1659,21 +1918,30 @@ export class E2eeEngine {
 
   /**
    * Triggers immediate mandatory epoch rotation after adding/removing a group member
-   * when E2EE is already active on the conversation.
+   * when E2EE is already active on the conversation. Returns `{ epoch, error }` so
+   * callers can surface a clear warning if rotation failed.
    */
   async rotateAfterMembershipChange(
     conv: Conversation,
-    signal?: AbortSignal,
-  ): Promise<number | null> {
-    if (this.status !== 'ready' || !this.vault) return null
-    if ((conv.current_e2ee_epoch ?? 0) <= 0) return null
+    opts: { allowHistoricalBackfill?: boolean; signal?: AbortSignal } = {},
+  ): Promise<{ epoch: number | null; error?: string }> {
+    if (this.status !== 'ready' || !this.vault) return { epoch: null }
+    if ((conv.current_e2ee_epoch ?? 0) <= 0) return { epoch: null }
     try {
-      const res = await this.ensureWritableEpoch(conv, { forceRotate: true, signal })
-      return res.epoch
-    } catch {
-      // If a newly added member lacks E2EE yet, rotation will occur once they enable E2EE
-      // (or on member removal, if all remaining members have E2EE, it succeeded above).
-      return null
+      const res = await this.ensureWritableEpoch(conv, {
+        forceRotate: true,
+        allowHistoricalBackfill: opts.allowHistoricalBackfill,
+        signal: opts.signal,
+      })
+      return { epoch: res.epoch }
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message === 'NOT_ALL_MEMBERS_E2EE'
+          ? 'Group key rotation deferred: a member has not enabled E2EE yet.'
+          : err instanceof Error
+            ? `Group E2EE key rotation failed: ${err.message}`
+            : 'Group E2EE key rotation failed; keys will rotate on the next message.'
+      return { epoch: null, error: msg }
     }
   }
 
@@ -1696,7 +1964,7 @@ export class E2eeEngine {
     const meta = this.vault.epochs[conv.id]?.[String(epoch)]
     if (meta) {
       meta.messages_sent += 1
-      await this.store.put(this.vault)
+      await this.persistVault()
     }
     return { wireBody, epoch, senderDeviceId }
   }
@@ -1706,6 +1974,12 @@ export class E2eeEngine {
     file: File,
     signal?: AbortSignal,
   ): Promise<{ uploaded: AttachmentMeta; descriptor: E2eeAttachmentDescriptor }> {
+    if (file.size <= 0) {
+      throw new Error('Image payload cannot be empty.')
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      throw new Error(`Image exceeds maximum size of ${MAX_IMAGE_BYTES} bytes.`)
+    }
     const rawBytes = new Uint8Array(await file.arrayBuffer())
     const enc = await encryptAttachmentBlob({
       conversationId: conv.id,
@@ -1726,7 +2000,8 @@ export class E2eeEngine {
       filename: file.name || 'image',
       byte_size: rawBytes.length,
       plaintext_sha256: enc.plaintextSha256,
-      ciphertext_sha256: uploaded.sha256 || enc.ciphertextSha256,
+      // Always authenticate against the locally computed ciphertext digest, never the untrusted server response.
+      ciphertext_sha256: enc.ciphertextSha256,
     }
     return { uploaded, descriptor }
   }
@@ -1867,7 +2142,11 @@ export class E2eeEngine {
         epochs: flattenEpochsForBackup(vault.epochs),
         pinned_identities: structuredClone(vault.pinnedIdentities),
         strict_verified_only: vault.strictVerifiedOnly,
+        strict_updated_at: vault.strictUpdatedAt,
         strict_conversations: { ...vault.strictConversations },
+        strict_conversations_updated_at: vault.strictConversationsUpdatedAt
+          ? { ...vault.strictConversationsUpdatedAt }
+          : undefined,
       }
       const enc = await encryptKeyBackup({
         backupKey: vault.backupKey,
@@ -1885,8 +2164,7 @@ export class E2eeEngine {
           signal,
         )
         vault.backupVersion = meta.version
-        vault.updatedAt = new Date(this.now()).toISOString()
-        await this.store.put(vault)
+        await this.persistVault()
         return
       } catch (err) {
         if (err instanceof ApiClientError && err.status === 409) {
@@ -1903,12 +2181,9 @@ export class E2eeEngine {
           }
           mergeEpochMaps(vault.epochs, remotePayload.epochs, this.now())
           mergePinnedIdentities(vault.pinnedIdentities, remotePayload.pinned_identities)
-          vault.strictVerifiedOnly = vault.strictVerifiedOnly || remotePayload.strict_verified_only
-          for (const [cid, strict] of Object.entries(remotePayload.strict_conversations)) {
-            if (strict) vault.strictConversations[cid] = true
-          }
+          mergeStrictSettings(vault, remotePayload)
           vault.backupVersion = remoteResp.version
-          await this.store.put(vault)
+          await this.persistVault()
           continue
         }
         throw err

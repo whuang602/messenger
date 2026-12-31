@@ -25,7 +25,9 @@ export interface UseConversationsOptions {
   nav: MobileNavigationController
   socketRef: RefObject<MessengerSocket | null>
   messagesBridgeRef: RefObject<ConversationsMessagesBridge>
-  onAfterMembershipChangeRef?: RefObject<((updated: Conversation) => void) | null>
+  onAfterMembershipChangeRef?: RefObject<
+    ((updated: Conversation, action: 'added' | 'removed') => void) | null
+  >
 }
 
 export interface ConversationsController {

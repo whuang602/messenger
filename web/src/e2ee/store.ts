@@ -32,7 +32,9 @@ export interface E2eeVaultRecord {
   /** `peerUserId -> PinnedIdentity` */
   pinnedIdentities: Record<string, PinnedIdentity>
   strictVerifiedOnly: boolean
+  strictUpdatedAt?: string
   strictConversations: Record<string, boolean>
+  strictConversationsUpdatedAt?: Record<string, string>
   updatedAt: string
 }
 
@@ -47,6 +49,46 @@ export function makeVaultAccountKey(serverUrl: string, userId: string): string {
   return `${origin}::${userId.toLowerCase()}`
 }
 
+const inProcessVaultLocks = new Map<string, Promise<void>>()
+
+/**
+ * Serializes read-modify-write operations on an account's IndexedDB vault across
+ * browser tabs via the Web Locks API (`navigator.locks`), falling back to an
+ * in-process per-account promise queue in Node / environments without `navigator.locks`.
+ */
+export async function withVaultAccountLock<T>(
+  accountKey: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const navLocks =
+    typeof navigator !== 'undefined' &&
+    'locks' in navigator &&
+    typeof navigator.locks?.request === 'function'
+      ? navigator.locks
+      : null
+
+  if (navLocks) {
+    return navLocks.request(`messenger-e2ee-vault:${accountKey}`, { mode: 'exclusive' }, () => fn())
+  }
+
+  const prev = inProcessVaultLocks.get(accountKey) ?? Promise.resolve()
+  let release!: () => void
+  const next = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const queued = prev.then(() => next)
+  inProcessVaultLocks.set(accountKey, queued)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (inProcessVaultLocks.get(accountKey) === queued) {
+      inProcessVaultLocks.delete(accountKey)
+    }
+  }
+}
+
 export class MemoryE2eeVaultStore implements E2eeVaultStore {
   private readonly records = new Map<string, E2eeVaultRecord>()
 
@@ -58,6 +100,9 @@ export class MemoryE2eeVaultStore implements E2eeVaultStore {
       epochs: structuredClone(rec.epochs),
       pinnedIdentities: structuredClone(rec.pinnedIdentities),
       strictConversations: { ...rec.strictConversations },
+      strictConversationsUpdatedAt: rec.strictConversationsUpdatedAt
+        ? { ...rec.strictConversationsUpdatedAt }
+        : undefined,
       sealedRootPrivD: rec.sealedRootPrivD ? { ...rec.sealedRootPrivD } : null,
     }
   }
@@ -68,6 +113,9 @@ export class MemoryE2eeVaultStore implements E2eeVaultStore {
       epochs: structuredClone(record.epochs),
       pinnedIdentities: structuredClone(record.pinnedIdentities),
       strictConversations: { ...record.strictConversations },
+      strictConversationsUpdatedAt: record.strictConversationsUpdatedAt
+        ? { ...record.strictConversationsUpdatedAt }
+        : undefined,
       sealedRootPrivD: record.sealedRootPrivD ? { ...record.sealedRootPrivD } : null,
     })
   }

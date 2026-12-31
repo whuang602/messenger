@@ -578,7 +578,12 @@ export function useMessages({
         )
       }
       if (sec.kind === 'unencrypted_peers') {
-        if (opts.allowPlaintext || e2ee.isPlaintextApprovedFor(conv.id, sec.missingE2eeUserIds)) {
+        if ((fullConv.current_e2ee_epoch ?? 0) > 0) {
+          throw new Error(
+            'This conversation is already end-to-end encrypted. Plaintext sending is blocked until every participant enables E2EE.',
+          )
+        }
+        if (opts.allowPlaintext) {
           return 'plaintext'
         }
         return { promptPlaintext: sec.missingE2eeUserIds }

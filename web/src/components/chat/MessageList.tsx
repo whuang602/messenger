@@ -247,6 +247,12 @@ export function MessageList({
                           onImageLoad={onImageLoad}
                         />
                       )}
+                      {!isE2ee && conversationEpoch > 0 && (
+                        <div className="msg-unencrypted-pill" role="note">
+                          <LockOpenIcon size={11} />
+                          <span>Unencrypted message</span>
+                        </div>
+                      )}
                       {e2eeStatusText ? (
                         <div className="msg-e2ee-placeholder">
                           <LockIcon size={13} />

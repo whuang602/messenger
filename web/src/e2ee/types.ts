@@ -158,11 +158,18 @@ export interface E2eeMessagePlaintext {
 
 export type IdentityTrustLevel = 'tofu' | 'verified'
 
+export interface PinnedIdentityMismatchAlarm {
+  qr_identity_pub: string
+  detected_at: string
+}
+
 export interface PinnedIdentity {
   identity_pub: string
   trust: IdentityTrustLevel
   pinned_at: string
   verified_at?: string | null
+  /** Persisted when an in-person QR scan disagrees with the pinned/server identity key. */
+  mismatch_alarm?: PinnedIdentityMismatchAlarm | null
 }
 
 export interface KeyBackupPayloadV1 {
@@ -173,16 +180,18 @@ export interface KeyBackupPayloadV1 {
   epochs: Record<string, Record<string, string>>
   pinned_identities: Record<string, PinnedIdentity>
   strict_verified_only: boolean
+  strict_updated_at?: string
   strict_conversations: Record<string, boolean>
+  strict_conversations_updated_at?: Record<string, string>
 }
 
 export interface EpochLocalMeta {
   key_b64: string
   created_at_ms: number
   messages_sent: number
-  /** Device IDs known to be covered when this client created or synced this epoch. */
+  /** Device IDs known to be covered when this client created this epoch. */
   covered_device_ids?: string[]
-  /** Member IDs known when this client created or synced this epoch. */
+  /** Member IDs known when this client created this epoch. */
   covered_member_ids?: string[]
 }
 
@@ -207,6 +216,10 @@ export interface VerifiedContactState {
   status: ContactVerificationStatus
   pinnedIdentityPub: string | null
   serverIdentityPub: string | null
+  /** Present when a scanned QR code disagreed with the pinned/server identity key. */
+  qrMismatchIdentityPub?: string | null
+  /** Safety Number computed against `qrMismatchIdentityPub` when a QR mismatch alarm is active. */
+  qrMismatchSafetyNumber?: string | null
   verifiedDevices: UserDevice[]
   rejectedDeviceCount: number
   safetyNumber: string | null

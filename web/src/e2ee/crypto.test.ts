@@ -135,6 +135,68 @@ describe('shared E2EE golden vectors (WebCrypto TS <-> Rust)', () => {
       ciphertextB64: v.recovery_backup.ciphertext,
     })
     assert.deepEqual(decBackup, v.recovery_backup.plaintext)
+
+    // 8. Negative tamper checks directly against golden vectors
+    const flipByteB64 = (b64: string): string => {
+      const bytes = decodeBase64(b64)
+      bytes[bytes.length - 1] ^= 0xff
+      return encodeBase64(bytes)
+    }
+    const wrongConvId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+
+    assert.equal(
+      await verifyDeviceRootSignature(
+        v.identities.alice.root_pub,
+        v.ids.alice_user_id,
+        v.devices.alice.device_id,
+        v.devices.alice.sign_pub,
+        v.devices.alice.dh_pub,
+        flipByteB64(v.devices.alice.root_signature),
+      ),
+      false,
+    )
+    await assert.rejects(() =>
+      unwrapEpochKey({
+        conversationId: v.ids.conversation_id,
+        epoch: v.epoch_wrap.epoch,
+        senderDeviceId: v.ids.alice_device_id,
+        senderSignPubB64: v.devices.alice.sign_pub,
+        targetDeviceId: v.ids.bob_device_id,
+        targetDhPrivateKey: bobDhPriv,
+        ephemeralPubB64: v.epoch_wrap.ephemeral_pub,
+        wrappedKeyB64: flipByteB64(v.epoch_wrap.wrapped_key),
+        signatureB64: v.epoch_wrap.signature,
+      }),
+    )
+    await assert.rejects(() =>
+      decryptMessageBody({
+        epochKey: unwrapped,
+        conversationId: wrongConvId,
+        envelope: env,
+      }),
+    )
+    await assert.rejects(() =>
+      decryptMessageBody({
+        epochKey: unwrapped,
+        conversationId: v.ids.conversation_id,
+        envelope: { ...env, ct: flipByteB64(env.ct) },
+      }),
+    )
+    await assert.rejects(() =>
+      decryptAttachmentBlob({
+        conversationId: wrongConvId,
+        ciphertext: decodeBase64(v.attachment_blob.ciphertext_b64),
+        descriptor: v.attachment_blob.descriptor,
+      }),
+    )
+    await assert.rejects(() =>
+      decryptKeyBackup({
+        backupKey: bakKey,
+        userId: v.ids.alice_user_id,
+        nonceB64: v.recovery_backup.nonce,
+        ciphertextB64: flipByteB64(v.recovery_backup.ciphertext),
+      }),
+    )
   })
 })
 

@@ -27,7 +27,9 @@ export function App() {
   const [e2eeSetupMode, setE2eeSetupMode] = useState<'auto' | 'reset'>('auto')
   const socketRef = useRef<MessengerSocket | null>(null)
   const sessionTeardownRef = useRef<() => void>(() => {})
-  const membershipChangeRef = useRef<((updated: Conversation) => void) | null>(null)
+  const membershipChangeRef = useRef<
+    ((updated: Conversation, action: 'added' | 'removed') => void) | null
+  >(null)
   const navCallbacksRef = useRef<MobileNavigationCallbacks>({
     getSelectedConvId: () => null,
     canOpenGroupInfo: () => false,
@@ -63,6 +65,7 @@ export function App() {
     e2ee,
   })
 
+  const { showNotice } = session
   const {
     conversationsRef,
     selectedConvRef,
@@ -86,12 +89,18 @@ export function App() {
   } = e2ee
 
   useEffect(() => {
-    membershipChangeRef.current = (updated: Conversation) => {
-      void rotateAfterMembershipChange(updated).then((newEpoch) => {
-        if (newEpoch) applyEpochRotated(updated.id, newEpoch)
+    membershipChangeRef.current = (updated: Conversation, action: 'added' | 'removed') => {
+      void rotateAfterMembershipChange(updated, {
+        allowHistoricalBackfill: action === 'added',
+      }).then((res) => {
+        if (res.epoch) {
+          applyEpochRotated(updated.id, res.epoch)
+        } else if (res.error) {
+          showNotice(res.error)
+        }
       })
     }
-  }, [applyEpochRotated, rotateAfterMembershipChange])
+  }, [applyEpochRotated, rotateAfterMembershipChange, showNotice])
 
   useEffect(() => {
     navCallbacksRef.current = {
@@ -124,6 +133,7 @@ export function App() {
     msgs,
     socketRef,
     onEpochRotated: e2ee.onEpochRotated,
+    onPeerE2eeChanged: e2ee.onPeerE2eeChanged,
   })
 
   const { resetWebSocket } = ws

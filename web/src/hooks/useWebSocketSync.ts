@@ -113,6 +113,7 @@ export interface UseWebSocketSyncOptions {
   msgs: MessagesController
   socketRef: RefObject<MessengerSocket | null>
   onEpochRotated?: (convId: string, epoch: number, memberIds: readonly string[]) => void
+  onPeerE2eeChanged?: (userId: string) => void
 }
 
 export interface WebSocketSyncController {
@@ -126,6 +127,7 @@ export function useWebSocketSync({
   msgs,
   socketRef,
   onEpochRotated,
+  onPeerE2eeChanged,
 }: UseWebSocketSyncOptions): WebSocketSyncController {
   const {
     api,
@@ -293,6 +295,11 @@ export function useWebSocketSync({
           onEpochRotated?.(frame.conversation_id, frame.epoch, conv?.members ?? [])
           break
         }
+        case 'e2ee_identity_changed':
+        case 'e2ee_device_changed': {
+          onPeerE2eeChanged?.(frame.user_id)
+          break
+        }
         case 'error': {
           const friendly = formatWsError(frame.code, frame.message)
           if (frame.client_msg_id) {
@@ -325,6 +332,7 @@ export function useWebSocketSync({
       mergeIntoConversation,
       messagesByConvRef,
       onEpochRotated,
+      onPeerE2eeChanged,
       recordPersistedMessage,
       refreshDirectoryAndConversations,
       resync,

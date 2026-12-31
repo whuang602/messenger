@@ -1,4 +1,4 @@
-import { MessengerApi, buildWsUrl } from './api.ts'
+import { MessengerApi, buildWsUrl, stripClientOnlyMessageFields } from './api.ts'
 import type { ServerWsMessage, SocketStatus } from './types.ts'
 
 export interface SocketCallbacks {
@@ -246,6 +246,19 @@ export class MessengerSocket {
         frame = JSON.parse(event.data) as ServerWsMessage
       } catch {
         return // Ignore malformed frames
+      }
+      // Strip any untrusted server-injected client-only fields (`e2ee`, `local_status`, `local_error`).
+      if (frame && typeof frame === 'object') {
+        if ((frame.type === 'message' || frame.type === 'message_ack') && frame.message) {
+          stripClientOnlyMessageFields(frame.message as unknown as Record<string, unknown>)
+        } else if (
+          frame.type === 'conversation_updated' &&
+          frame.conversation?.last_message
+        ) {
+          stripClientOnlyMessageFields(
+            frame.conversation.last_message as unknown as Record<string, unknown>,
+          )
+        }
       }
       this.callbacks.onFrame(frame)
     }

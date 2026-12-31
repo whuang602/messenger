@@ -15,7 +15,7 @@ export interface E2eeSetupModalProps {
     recoveryKey: string,
     deviceLabel?: string,
   ) => Promise<{ deviceId: string; restoredEpochsCount: number }>
-  onResetIdentity: (deviceLabel?: string) => Promise<E2eeSetupResult>
+  onResetIdentity: (currentPassword: string, deviceLabel?: string) => Promise<E2eeSetupResult>
   onClose: () => void
 }
 
@@ -41,6 +41,7 @@ export function E2eeSetupModal({
   const [mode, setMode] = useState<'setup' | 'restore' | 'reset'>(defaultMode)
   const [deviceLabel, setDeviceLabel] = useState('')
   const [recoveryInput, setRecoveryInput] = useState('')
+  const [currentPassword, setCurrentPassword] = useState('')
   const [confirmReset, setConfirmReset] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -93,11 +94,12 @@ export function E2eeSetupModal({
 
   async function handleResetSubmit(e: FormEvent) {
     e.preventDefault()
-    if (busy || !confirmReset) return
+    if (busy || !confirmReset || !currentPassword) return
     setBusy(true)
     setError(null)
     try {
-      const res = await onResetIdentity(deviceLabel.trim() || undefined)
+      const res = await onResetIdentity(currentPassword, deviceLabel.trim() || undefined)
+      setCurrentPassword('')
       setCreatedResult(res)
     } catch (err) {
       setError(formatUserError(err, 'Could not reset E2EE identity.'))
@@ -328,6 +330,20 @@ export function E2eeSetupModal({
               </div>
 
               <label className="field">
+                <span>Current account password</span>
+                <input
+                  id="e2ee-reset-current-password"
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Enter your password to confirm reset"
+                  value={currentPassword}
+                  disabled={busy}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  required
+                />
+              </label>
+
+              <label className="field">
                 <span>New device name (optional)</span>
                 <input
                   id="e2ee-reset-device-label"
@@ -359,6 +375,7 @@ export function E2eeSetupModal({
                     disabled={busy}
                     onClick={() => {
                       setError(null)
+                      setCurrentPassword('')
                       setMode('restore')
                     }}
                   >
@@ -371,7 +388,7 @@ export function E2eeSetupModal({
                   id="submit-e2ee-reset-btn"
                   type="submit"
                   className="btn btn-danger"
-                  disabled={busy || !confirmReset}
+                  disabled={busy || !confirmReset || !currentPassword}
                 >
                   {busy ? 'Resetting…' : 'Reset E2EE identity'}
                 </button>

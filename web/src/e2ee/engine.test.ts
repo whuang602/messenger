@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import { ApiClientError, type MessengerApi } from '../api.ts'
 import type { AttachmentMeta, Conversation, Message } from '../types.ts'
 import {
+  computeSafetyNumber,
   encodeBase64,
   generateDeviceKeyMaterial,
   generateEpochKey,
@@ -44,13 +45,22 @@ class MockE2eeBackend {
   envelopes: ConversationKeyEnvelope[] = []
   blobs = new Map<string, { bytes: Uint8Array; meta: AttachmentMeta }>()
   restrictedBackfillDeviceIds = new Set<string>()
+  backfillCalls = 0
+  lastResetPassword: string | undefined
+  tamperUploadSha256 = false
 
   apiFor(userId: string): MessengerApi {
     const partial: Partial<MessengerApi> = {
-      putE2eeIdentity: async (_t, { identity_pub, reset }) => {
+      putE2eeIdentity: async (_t, { identity_pub, reset, current_password }) => {
         const existing = this.identities.get(userId)
         if (existing && existing.identity_pub !== identity_pub && !reset) {
           throw new ApiClientError(409, 'conflict', 'identity already exists')
+        }
+        if (reset) {
+          if (!current_password) {
+            throw new ApiClientError(400, 'bad_request', 'current_password is required for reset')
+          }
+          this.lastResetPassword = current_password
         }
         const now = new Date().toISOString()
         let revokedCount = 0
@@ -179,6 +189,7 @@ class MockE2eeBackend {
       },
 
       backfillConversationEnvelopes: async (_t, convId, req: BackfillEnvelopesRequest) => {
+        this.backfillCalls += 1
         let count = 0
         const now = new Date().toISOString()
         for (const h of req.envelopes) {
@@ -260,7 +271,7 @@ class MockE2eeBackend {
 
       uploadEncryptedBlob: async (_t, convId, ciphertext) => {
         const id = randomUuid()
-        const sha = await sha256Hex(ciphertext)
+        const sha = this.tamperUploadSha256 ? 'f'.repeat(64) : await sha256Hex(ciphertext)
         const meta: AttachmentMeta = {
           id,
           conversation_id: convId,
@@ -425,9 +436,21 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
     assert.equal(alice.inspectConversationSecurity(conv).kind, 'verified')
 
     // 3. Key-change MitM: Bob resets identity (or server swaps key) -> hard key_changed alarm!
-    await bob.resetIdentity('Bob Reset')
+    const bobOldPub = bob.getIdentityPub()!
+    await bob.resetIdentity('bob-secret-password', 'Bob Reset')
+    assert.equal(backend.lastResetPassword, 'bob-secret-password')
+    const bobNewPub = bob.getIdentityPub()!
     await alice.fetchAndVerifyBundles([bobId])
     assert.equal(alice.inspectConversationSecurity(conv).kind, 'key_changed')
+    const bobChanged = alice.getVerifiedContact(bobId)
+    assert.equal(
+      bobChanged?.safetyNumber,
+      await computeSafetyNumber(alice.getIdentityPub()!, bobNewPub),
+    )
+    assert.notEqual(
+      bobChanged?.safetyNumber,
+      await computeSafetyNumber(alice.getIdentityPub()!, bobOldPub),
+    )
     await assert.rejects(() => alice.ensureWritableEpoch(conv), /identity key changed/i)
 
     // 4. Anti-downgrade MitM: Server removes Bob's identity completely -> hard downgrade_blocked alarm!
@@ -569,8 +592,11 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
 
     // Add Carol with share_history_with_new_members = false -> rotates to epoch 2, Carol does NOT get epoch 1!
     group.members = [aliceId, bobId, carolId]
-    const rotatedTo2 = await alice.rotateAfterMembershipChange(group)
-    assert.equal(rotatedTo2, 2)
+    const rotatedTo2 = await alice.rotateAfterMembershipChange(group, {
+      allowHistoricalBackfill: true,
+    })
+    assert.equal(rotatedTo2.epoch, 2)
+    assert.equal(rotatedTo2.error, undefined)
     group.current_e2ee_epoch = 2
 
     await carol.syncConversationEnvelopes(groupId, group.members)
@@ -580,7 +606,8 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
     // Remove Bob -> rotates to epoch 3, Bob gets ZERO envelope for epoch 3!
     group.members = [aliceId, carolId]
     const rotatedTo3 = await alice.rotateAfterMembershipChange(group)
-    assert.equal(rotatedTo3, 3)
+    assert.equal(rotatedTo3.epoch, 3)
+    assert.equal(rotatedTo3.error, undefined)
     assert.equal(
       backend.envelopes.some(
         (e) =>
@@ -831,8 +858,13 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
     assert.equal(carol.hasEpochKey(groupId, 1), false)
 
     // H5: Carol verifies Alice via QR, then compromised server rewrites Bob's message sender_id to Alice!
+    // Because Bob unwrapped epoch 2 from Alice (unknown covered_member_ids), Bob rotates to epoch 3 on
+    // his first send so he never trusts unauthenticated membership metadata.
     await carol.verifyContactByQr(alice.getMyQrPayload()!, aliceId)
     const bobEnc = await bob.encryptOutgoingMessage(group, 'Actually from Bob')
+    assert.equal(bobEnc.epoch, 3)
+    group.current_e2ee_epoch = 3
+    await carol.syncConversationEnvelopes(groupId, group.members)
     const spoofedMsg: Message = {
       id: randomUuid(),
       conversation_id: groupId,
@@ -863,7 +895,7 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
       content_type: E2EE_MESSAGE_CONTENT_TYPE,
       body: JSON.stringify({
         v: 1,
-        epoch: 2,
+        epoch: 3,
         sender_device_id: dave.getDeviceId(),
         nonce: encodeBase64(new Uint8Array(12).fill(9)),
         ct: encodeBase64(new Uint8Array(32).fill(5)),
@@ -874,5 +906,178 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
     const decGarbage = await carol.decryptMessage(forgedGarbage)
     assert.equal(decGarbage?.status, 'failed')
     assert.equal(carol.getPinnedIdentities()[daveId], undefined)
+  })
+
+  it('persists QR mismatch alarms, gates historical backfill, preserves strict OFF across 409 merges, evicts revoked devices, and hardens attachment uploads', async () => {
+    const backend = new MockE2eeBackend()
+    const aliceId = randomUuid()
+    const bobId = randomUuid()
+    const carolId = randomUuid()
+    const groupId = randomUuid()
+
+    const aliceStore = new MemoryE2eeVaultStore()
+    const alice = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: aliceStore,
+    })
+    const bob = new E2eeEngine({
+      api: backend.apiFor(bobId),
+      serverUrl: '',
+      userId: bobId,
+      getToken: () => 'tok-bob',
+      store: new MemoryE2eeVaultStore(),
+    })
+    const carol = new E2eeEngine({
+      api: backend.apiFor(carolId),
+      serverUrl: '',
+      userId: carolId,
+      getToken: () => 'tok-carol',
+      store: new MemoryE2eeVaultStore(),
+    })
+
+    const { recoveryKey } = await alice.setupNewIdentity('Alice 1')
+    const { recoveryKey: bobRecoveryKey } = await bob.setupNewIdentity('Bob 1')
+    await carol.setupNewIdentity('Carol 1')
+
+    // 1. Persisted QR mismatch alarm survives bundle refreshes and blocks sends until explicitly resolved.
+    const dmBob: Conversation = {
+      id: randomUuid(),
+      kind: 'direct',
+      direct_key: `${aliceId}:${bobId}`,
+      members: [aliceId, bobId],
+      last_seq: 0,
+      current_e2ee_epoch: 0,
+      created_at: new Date().toISOString(),
+    }
+    await alice.fetchAndVerifyBundles([aliceId, bobId])
+    const fakeBobPub = carol.getIdentityPub()!
+    const fakeBobQr = `messenger:id:v1:${bobId}:${fakeBobPub}`
+    const mismatchRes = await alice.verifyContactByQr(fakeBobQr, bobId)
+    assert.equal(mismatchRes.outcome, 'mismatch_alarm')
+
+    // Refreshing bundles while server still returns old Bob key MUST keep key_changed active!
+    await alice.fetchAndVerifyBundles([bobId])
+    assert.equal(alice.inspectConversationSecurity(dmBob).kind, 'key_changed')
+    const bobState = alice.getVerifiedContact(bobId)
+    assert.equal(bobState?.qrMismatchIdentityPub, fakeBobPub)
+    assert.equal(
+      bobState?.qrMismatchSafetyNumber,
+      await computeSafetyNumber(alice.getIdentityPub()!, fakeBobPub),
+    )
+    await assert.rejects(() => alice.ensureWritableEpoch(dmBob), /identity key changed/i)
+
+    // Resolving mismatch by keeping the current server key clears the alarm.
+    await alice.acceptKeyChange(bobId, bob.getIdentityPub()!, false)
+    await alice.fetchAndVerifyBundles([bobId])
+    assert.equal(alice.inspectConversationSecurity(dmBob).kind, 'encrypted')
+    assert.equal(alice.getVerifiedContact(bobId)?.qrMismatchIdentityPub ?? null, null)
+
+    // 2. Passive sends never trigger historical backfill; explicit member-add rotation does.
+    const group: Conversation = {
+      id: groupId,
+      kind: 'group',
+      name: 'History Test',
+      direct_key: null,
+      members: [aliceId, bobId],
+      share_history_with_new_members: true,
+      last_seq: 0,
+      current_e2ee_epoch: 0,
+      created_at: new Date().toISOString(),
+    }
+    await alice.encryptOutgoingMessage(group, 'Epoch 1 secret')
+    group.current_e2ee_epoch = 1
+    assert.equal(backend.backfillCalls, 0)
+
+    // Passive send after Carol joins rotates to epoch 2 WITHOUT calling backfillConversationEnvelopes.
+    group.members = [aliceId, bobId, carolId]
+    const ep2 = await alice.encryptOutgoingMessage(group, 'Passive send on epoch 2')
+    assert.equal(ep2.epoch, 2)
+    group.current_e2ee_epoch = 2
+    assert.equal(backend.backfillCalls, 0)
+    await carol.syncConversationEnvelopes(groupId, group.members)
+    assert.equal(carol.hasEpochKey(groupId, 1), false)
+    assert.equal(carol.hasEpochKey(groupId, 2), true)
+
+    // Explicit member-add rotation with allowHistoricalBackfill: true DOES backfill epoch 1 to Carol.
+    const rot = await alice.rotateAfterMembershipChange(group, { allowHistoricalBackfill: true })
+    assert.equal(rot.epoch, 3)
+    assert.equal(backend.backfillCalls, 1)
+    await carol.syncConversationEnvelopes(groupId, group.members)
+    assert.equal(carol.hasEpochKey(groupId, 1), true)
+
+    // 3. Turning Strict Mode OFF survives a 409 backup merge from another device that still had strict=true.
+    await alice.setStrictVerifiedOnly(true)
+    await alice.flushBackupSync()
+    const alice2 = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await alice2.restoreFromRecoveryKey(recoveryKey, 'Alice 2')
+    assert.equal(alice2.getStrictVerifiedOnly(), true)
+    // Advance server backup version from alice2 while strict is still true
+    await alice2.setStrictVerifiedOnly(true, groupId)
+    await alice2.flushBackupSync()
+    // Now alice (stale backupVersion) turns global strict OFF -> 409 merge MUST keep strict=false!
+    await new Promise((r) => setTimeout(r, 10))
+    await alice.setStrictVerifiedOnly(false)
+    await alice.flushBackupSync()
+    assert.equal(alice.getStrictVerifiedOnly(), false)
+
+    // 4. Revoked devices are evicted from verifiedDevicesById on bundle refresh.
+    const bobDevId = bob.getDeviceId()!
+    const bobMsg = await bob.encryptOutgoingMessage(group, 'From Bob before revoke')
+    group.current_e2ee_epoch = bobMsg.epoch
+    await alice.syncConversationEnvelopes(groupId, group.members)
+    const bob2 = new E2eeEngine({
+      api: backend.apiFor(bobId),
+      serverUrl: '',
+      userId: bobId,
+      getToken: () => 'tok-bob',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await bob2.restoreFromRecoveryKey(bobRecoveryKey, 'Bob 2')
+    const bobDevRecord = backend.devices.get(bobDevId)!
+    bobDevRecord.revoked_at = new Date().toISOString()
+    // Refresh Alice's bundle cache for Bob -> revoked bobDevId must be evicted from active verifiedDevicesById
+    await alice.fetchAndVerifyBundles([bobId])
+    const aliceContactForBob = alice.getVerifiedContact(bobId)
+    assert.equal(
+      aliceContactForBob?.verifiedDevices.some((d) => d.device_id === bobDevId),
+      false,
+    )
+    assert.equal(
+      aliceContactForBob?.verifiedDevices.some((d) => d.device_id === bob2.getDeviceId()),
+      true,
+    )
+
+    // 5. Attachment upload checks file.size BEFORE arrayBuffer() and trusts local ciphertextSha256 over server response.
+    let arrayBufferCalled = false
+    const fakeHugeFile = {
+      name: 'huge.png',
+      size: 20 * 1024 * 1024,
+      arrayBuffer: async () => {
+        arrayBufferCalled = true
+        return new ArrayBuffer(0)
+      },
+    } as unknown as File
+    await assert.rejects(
+      () => alice.encryptAndUploadAttachment(group, fakeHugeFile),
+      /exceeds maximum/i,
+    )
+    assert.equal(arrayBufferCalled, false)
+
+    backend.tamperUploadSha256 = true
+    const pngFile = new File([SAMPLE_PNG], 'local-hash.png', { type: 'image/png' })
+    const { uploaded, descriptor } = await alice.encryptAndUploadAttachment(group, pngFile)
+    assert.equal(uploaded.sha256, 'f'.repeat(64))
+    assert.notEqual(descriptor.ciphertext_sha256, 'f'.repeat(64))
+    const storedBytes = backend.blobs.get(uploaded.id)!.bytes
+    assert.equal(descriptor.ciphertext_sha256, await sha256Hex(storedBytes))
   })
 })

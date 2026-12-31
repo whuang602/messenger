@@ -742,12 +742,25 @@ export function parseE2eeMessageEnvelope(body: string): E2eeMessageEnvelope {
   }
 }
 
+function isDisallowedFilenameCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x0000 && cp <= 0x001f) ||
+    (cp >= 0x007f && cp <= 0x009f) ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2066 && cp <= 0x2069) ||
+    cp === 0x002f || // '/'
+    cp === 0x005c // '\\'
+  )
+}
+
 function sanitizeAttachmentFilename(raw: string): string {
   // Strip control characters, BiDi overrides/isolates, and path separators to prevent filename spoofing.
-  const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069/\\]/g, '_')
-    .trim()
-    .slice(0, 128)
+  let out = ''
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0)
+    out += cp !== undefined && isDisallowedFilenameCodePoint(cp) ? '_' : ch
+  }
+  const cleaned = out.trim().slice(0, 128)
   return cleaned || 'image'
 }
 

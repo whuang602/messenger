@@ -56,7 +56,7 @@ export interface E2eeController {
     recoveryKey: string,
     label?: string,
   ) => Promise<{ deviceId: string; restoredEpochsCount: number }>
-  resetIdentity: (label?: string) => Promise<E2eeSetupResult>
+  resetIdentity: (currentPassword: string, label?: string) => Promise<E2eeSetupResult>
   refreshMyDevices: () => Promise<UserDevice[]>
   revokeDevice: (deviceId: string) => Promise<{ revokedSelf: boolean }>
   clearLocalVault: () => Promise<void>
@@ -82,18 +82,30 @@ export interface E2eeController {
     encryptedBlob: Blob,
     serverSha256: string | null,
   ) => Promise<{ blob: Blob; sha256: string; contentType: string }>
-  rotateAfterMembershipChange: (conv: Conversation) => Promise<number | null>
+  rotateAfterMembershipChange: (
+    conv: Conversation,
+    opts?: { allowHistoricalBackfill?: boolean },
+  ) => Promise<{ epoch: number | null; error?: string }>
   ensureMessagesDecrypted: (
     messages: readonly Message[],
     convContext?: { id: string; members: readonly string[] },
   ) => Promise<void>
   applyDecryptedView: (msg: UiMessage) => UiMessage
   onEpochRotated: (convId: string, epoch: number, memberIds: readonly string[]) => void
+  onPeerE2eeChanged: (userId: string) => void
   resetE2ee: () => void
 }
 
 function approvalKey(missingUserIds: readonly string[]): string {
   return [...missingUserIds].sort().join(',')
+}
+
+/**
+ * Composite decryption cache key binding `(conversation_id, id, sender_id, body)` so
+ * a compromised server cannot poison the cache by reusing a message ID across contexts.
+ */
+function decryptCacheKey(msg: Pick<Message, 'conversation_id' | 'id' | 'sender_id' | 'body'>): string {
+  return `${msg.conversation_id}:${msg.id}:${msg.sender_id}:${msg.body}`
 }
 
 function decryptedInfoEquals(
@@ -299,8 +311,12 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
   )
 
   const resetIdentity = useCallback(
-    async (label?: string) => {
-      const res = await getEngine().resetIdentity(label, sessionAbortRef.current.signal)
+    async (currentPassword: string, label?: string) => {
+      const res = await getEngine().resetIdentity(
+        currentPassword,
+        label,
+        sessionAbortRef.current.signal,
+      )
       syncedEpochAttemptRef.current.clear()
       failedDecryptRevisionRef.current.clear()
       decryptedRef.current = {}
@@ -361,11 +377,11 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
         setDecryptedByMsgId((prev) => {
           let changed = false
           const next: Record<string, DecryptedMessageInfo> = {}
-          for (const [mid, info] of Object.entries(prev)) {
+          for (const [key, info] of Object.entries(prev)) {
             if (info.status === 'failed') {
               changed = true
             } else {
-              next[mid] = info
+              next[key] = info
             }
           }
           return changed ? next : prev
@@ -444,10 +460,13 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
   )
 
   const rotateAfterMembershipChange = useCallback(
-    (conv: Conversation) =>
+    (conv: Conversation, opts?: { allowHistoricalBackfill?: boolean }) =>
       engineRef.current
-        ? engineRef.current.rotateAfterMembershipChange(conv, sessionAbortRef.current.signal)
-        : Promise.resolve(null),
+        ? engineRef.current.rotateAfterMembershipChange(conv, {
+            allowHistoricalBackfill: opts?.allowHistoricalBackfill,
+            signal: sessionAbortRef.current.signal,
+          })
+        : Promise.resolve({ epoch: null }),
     [sessionAbortRef],
   )
 
@@ -463,26 +482,29 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
 
       const candidates = messages.filter((m) => {
         if (m.content_type !== E2EE_MESSAGE_CONTENT_TYPE) return false
-        const cached = decryptedRef.current[m.id]
+        const key = decryptCacheKey(m)
+        const cached = decryptedRef.current[key]
         if (cached && cached.status === 'decrypted') return false
         if (
           cached &&
           cached.status === 'failed' &&
-          failedDecryptRevisionRef.current.get(m.id) === currentRevision
+          failedDecryptRevisionRef.current.get(key) === currentRevision
         ) {
           return false
         }
-        if (decryptInFlightRef.current.has(m.id)) return false
+        if (decryptInFlightRef.current.has(key)) return false
         return true
       })
       if (candidates.length === 0) return
 
-      for (const m of candidates) decryptInFlightRef.current.add(m.id)
+      const candidateKeys = candidates.map((m) => decryptCacheKey(m))
+      for (const key of candidateKeys) decryptInFlightRef.current.add(key)
       try {
         const updates: Record<string, DecryptedMessageInfo> = {}
         let needEnvelopeSyncForConv: string | null = null
 
         for (const msg of candidates) {
+          const key = decryptCacheKey(msg)
           const info = await engine.decryptMessage(msg)
           if (sessionEpoch !== sessionEpochRef.current) return
           if (!info) continue
@@ -499,7 +521,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
               needEnvelopeSyncForConv = msg.conversation_id
             }
           }
-          updates[msg.id] = info
+          updates[key] = info
         }
 
         if (needEnvelopeSyncForConv && convContext) {
@@ -513,27 +535,28 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
           if (sessionEpoch !== sessionEpochRef.current) return
           if (newlyUnwrapped > 0) {
             for (const msg of candidates) {
-              if (updates[msg.id]?.status === 'failed') {
+              const key = decryptCacheKey(msg)
+              if (updates[key]?.status === 'failed') {
                 const retryInfo = await engine.decryptMessage(msg)
-                if (retryInfo) updates[msg.id] = retryInfo
+                if (retryInfo) updates[key] = retryInfo
               }
             }
           }
         }
 
-        for (const [mid, info] of Object.entries(updates)) {
+        for (const [key, info] of Object.entries(updates)) {
           if (info.status === 'failed') {
-            failedDecryptRevisionRef.current.set(mid, revisionRef.current)
+            failedDecryptRevisionRef.current.set(key, revisionRef.current)
           } else {
-            failedDecryptRevisionRef.current.delete(mid)
+            failedDecryptRevisionRef.current.delete(key)
           }
         }
 
         if (Object.keys(updates).length > 0 && sessionEpoch === sessionEpochRef.current) {
           setDecryptedByMsgId((prev) => {
             let changed = false
-            for (const [mid, info] of Object.entries(updates)) {
-              if (!decryptedInfoEquals(prev[mid], info)) {
+            for (const [key, info] of Object.entries(updates)) {
+              if (!decryptedInfoEquals(prev[key], info)) {
                 changed = true
                 break
               }
@@ -542,7 +565,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
           })
         }
       } finally {
-        for (const m of candidates) decryptInFlightRef.current.delete(m.id)
+        for (const key of candidateKeys) decryptInFlightRef.current.delete(key)
       }
     },
     [sessionAbortRef, sessionEpochRef],
@@ -551,8 +574,14 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
   const applyDecryptedView = useCallback(
     (msg: UiMessage): UiMessage => {
       if (msg.content_type !== E2EE_MESSAGE_CONTENT_TYPE) return msg
-      const info = decryptedByMsgId[msg.id] ?? msg.e2ee
-      if (!info || info === msg.e2ee) return msg
+      // Only trust `msg.e2ee` on local optimistic rows (`seq <= 0`); persisted rows
+      // must come strictly from local client decryption keyed by `(conv, id, sender, body)`.
+      const cacheKey = decryptCacheKey(msg)
+      const info = decryptedByMsgId[cacheKey] ?? (msg.seq <= 0 ? msg.e2ee : undefined)
+      if (!info) {
+        return msg.e2ee !== undefined && msg.seq > 0 ? { ...msg, e2ee: undefined } : msg
+      }
+      if (info === msg.e2ee) return msg
       return { ...msg, e2ee: info }
     },
     [decryptedByMsgId],
@@ -564,6 +593,18 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       void syncConversationEnvelopes(convId, memberIds).catch(() => {})
     },
     [syncConversationEnvelopes],
+  )
+
+  const onPeerE2eeChanged = useCallback(
+    (userId: string) => {
+      const engine = engineRef.current
+      if (!engine) return
+      void engine.fetchAndVerifyBundles([userId], sessionAbortRef.current.signal).catch(() => {})
+      if (userId === sessionUserId) {
+        void engine.refreshMyDevices(sessionAbortRef.current.signal).catch(() => {})
+      }
+    },
+    [sessionAbortRef, sessionUserId],
   )
 
   const resetE2ee = useCallback(() => {
@@ -628,6 +669,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       ensureMessagesDecrypted,
       applyDecryptedView,
       onEpochRotated,
+      onPeerE2eeChanged,
       resetE2ee,
     }),
     [
@@ -650,6 +692,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       isPlaintextApprovedFor,
       markContactVerified,
       onEpochRotated,
+      onPeerE2eeChanged,
       openSetupModal,
       openVerifyModal,
       pendingPlaintext,

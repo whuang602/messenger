@@ -60,6 +60,19 @@
   font-size: 13px;
 }
 
+.msg-unencrypted-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--status-warn);
+  background: color-mix(in srgb, var(--status-warn) 14%, transparent);
+}
+
 /* ---------- Chat Stage Inline Banners & Non-E2EE Confirmation Bar ---------- */
 
 .e2ee-chat-banner {

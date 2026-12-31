@@ -188,6 +188,17 @@ export type ServerWsMessage =
       epoch: number
       sender_device_id: string
     }
+  | {
+      type: 'e2ee_identity_changed'
+      user_id: string
+      identity_pub: string
+    }
+  | {
+      type: 'e2ee_device_changed'
+      user_id: string
+      device_id: string
+      action: string
+    }
   | { type: 'pong' }
   | {
       type: 'error'

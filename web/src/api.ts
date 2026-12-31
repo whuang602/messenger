@@ -149,6 +149,13 @@ interface RawResponse {
   parsed: unknown
 }
 
+function sanitizeConversation(conv: Conversation): Conversation {
+  if (conv && conv.last_message && typeof conv.last_message === 'object') {
+    stripClientOnlyMessageFields(conv.last_message as unknown as Record<string, unknown>)
+  }
+  return conv
+}
+
 export class MessengerApi {
   private readonly baseUrl: string
 
@@ -365,6 +372,9 @@ export class MessengerApi {
       '/api/v1/conversations',
       { token, signal },
     )
+    for (const conv of res.conversations) {
+      sanitizeConversation(conv)
+    }
     return res.conversations
   }
 
@@ -373,12 +383,13 @@ export class MessengerApi {
     peer: { peer_user_id?: string; peer_username?: string },
     signal?: AbortSignal,
   ): Promise<Conversation> {
-    return this.request<Conversation>('/api/v1/conversations/direct', {
+    const conv = await this.request<Conversation>('/api/v1/conversations/direct', {
       method: 'POST',
       token,
       body: peer,
       signal,
     })
+    return sanitizeConversation(conv)
   }
 
   async createGroupConversation(
@@ -391,12 +402,13 @@ export class MessengerApi {
     },
     signal?: AbortSignal,
   ): Promise<Conversation> {
-    return this.request<Conversation>('/api/v1/conversations/group', {
+    const conv = await this.request<Conversation>('/api/v1/conversations/group', {
       method: 'POST',
       token,
       body: payload,
       signal,
     })
+    return sanitizeConversation(conv)
   }
 
   async updateGroup(
@@ -405,12 +417,16 @@ export class MessengerApi {
     patch: { name?: string; share_history_with_new_members?: boolean },
     signal?: AbortSignal,
   ): Promise<Conversation> {
-    return this.request<Conversation>(`/api/v1/conversations/${encodeURIComponent(conversationId)}`, {
-      method: 'PATCH',
-      token,
-      body: patch,
-      signal,
-    })
+    const conv = await this.request<Conversation>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+      {
+        method: 'PATCH',
+        token,
+        body: patch,
+        signal,
+      },
+    )
+    return sanitizeConversation(conv)
   }
 
   async addGroupMember(
@@ -419,7 +435,7 @@ export class MessengerApi {
     member: { user_id?: string; username?: string },
     signal?: AbortSignal,
   ): Promise<Conversation> {
-    return this.request<Conversation>(
+    const conv = await this.request<Conversation>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/members`,
       {
         method: 'POST',
@@ -428,6 +444,7 @@ export class MessengerApi {
         signal,
       },
     )
+    return sanitizeConversation(conv)
   }
 
   async removeGroupMember(
@@ -436,7 +453,7 @@ export class MessengerApi {
     userId: string,
     signal?: AbortSignal,
   ): Promise<Conversation> {
-    return this.request<Conversation>(
+    const conv = await this.request<Conversation>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/members/${encodeURIComponent(userId)}`,
       {
         method: 'DELETE',
@@ -444,6 +461,7 @@ export class MessengerApi {
         signal,
       },
     )
+    return sanitizeConversation(conv)
   }
 
   /**
@@ -470,10 +488,14 @@ export class MessengerApi {
       params.set('limit', String(opts.limit))
     }
     const qs = params.toString()
-    return this.request<MessagesListResponse>(
+    const res = await this.request<MessagesListResponse>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages${qs ? `?${qs}` : ''}`,
       { token, signal },
     )
+    for (const msg of res.messages) {
+      stripClientOnlyMessageFields(msg as unknown as Record<string, unknown>)
+    }
+    return res
   }
 
   async sendMessageHttp(
@@ -488,12 +510,14 @@ export class MessengerApi {
     },
     signal?: AbortSignal,
   ): Promise<Message> {
-    return this.request<Message>('/api/v1/messages', {
+    const msg = await this.request<Message>('/api/v1/messages', {
       method: 'POST',
       token,
       body: payload,
       signal,
     })
+    stripClientOnlyMessageFields(msg as unknown as Record<string, unknown>)
+    return msg
   }
 
   private async fetchRaw(
@@ -674,13 +698,20 @@ export class MessengerApi {
 
   async putE2eeIdentity(
     token: string | null | undefined,
-    payload: { identity_pub: string; reset?: boolean },
+    payload: { identity_pub: string; reset?: boolean; current_password?: string },
     signal?: AbortSignal,
   ): Promise<E2eeIdentityResponse> {
+    const body: Record<string, unknown> = {
+      identity_pub: payload.identity_pub,
+      reset: Boolean(payload.reset),
+    }
+    if (payload.current_password !== undefined) {
+      body.current_password = payload.current_password
+    }
     return this.request<E2eeIdentityResponse>('/api/v1/e2ee/identity', {
       method: 'PUT',
       token,
-      body: { identity_pub: payload.identity_pub, reset: Boolean(payload.reset) },
+      body,
       signal,
     })
   }
@@ -836,12 +867,25 @@ export class MessengerApi {
 
   async deleteE2eeBackup(
     token: string | null | undefined,
+    currentPassword: string,
     signal?: AbortSignal,
   ): Promise<E2eeBackupDeleteResponse> {
     return this.request<E2eeBackupDeleteResponse>('/api/v1/e2ee/backup', {
       method: 'DELETE',
       token,
+      body: { current_password: currentPassword },
       signal,
     })
   }
+}
+
+/**
+ * Strips client-only UI fields (`e2ee`, `local_status`, `local_error`) from server-supplied
+ * message objects so a compromised server cannot inject forged decrypted plaintext payloads.
+ */
+export function stripClientOnlyMessageFields(obj: Record<string, unknown>): void {
+  if (!obj || typeof obj !== 'object') return
+  delete obj.e2ee
+  delete obj.local_status
+  delete obj.local_error
 }
