@@ -14,6 +14,7 @@ export interface UseConversationActionsOptions {
   removeConversationLocally: (convId: string, noticeMessage?: string | null) => void
   closeGroupModalForCreatedGroup: () => void
   selectConversation: (convId: string) => void
+  onAfterMembershipChangeRef?: RefObject<((updated: Conversation) => void) | null>
 }
 
 export interface ConversationActions {
@@ -42,6 +43,7 @@ export function useConversationActions({
   removeConversationLocally,
   closeGroupModalForCreatedGroup,
   selectConversation,
+  onAfterMembershipChangeRef,
 }: UseConversationActionsOptions): ConversationActions {
   const { api, sessionRef, sessionEpochRef, sessionAbortRef, handleAuthError } = session
 
@@ -190,6 +192,7 @@ export function useConversationActions({
         conversationsRef.current = upsertConversation(conversationsRef.current, updated)
         setConversations((prev) => upsertConversation(prev, updated))
         refreshUsersIfMissing(updated.members)
+        onAfterMembershipChangeRef?.current?.(updated)
       } catch (err) {
         if (handleAuthError(err, epoch)) return
         throw err
@@ -200,6 +203,7 @@ export function useConversationActions({
       conversationsRef,
       handleAuthError,
       markConversationMutated,
+      onAfterMembershipChangeRef,
       refreshUsersIfMissing,
       sessionAbortRef,
       sessionEpochRef,
@@ -233,6 +237,7 @@ export function useConversationActions({
           markConversationMutated(updated.id)
           conversationsRef.current = upsertConversation(conversationsRef.current, updated)
           setConversations((prev) => upsertConversation(prev, updated))
+          onAfterMembershipChangeRef?.current?.(updated)
         }
       } catch (err) {
         if (isLeaving) {
@@ -247,6 +252,7 @@ export function useConversationActions({
       conversationsRef,
       handleAuthError,
       markConversationMutated,
+      onAfterMembershipChangeRef,
       removeConversationLocally,
       selfLeftConvIdsRef,
       sessionAbortRef,

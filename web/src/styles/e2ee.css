@@ -1,0 +1,595 @@
+/* ==========================================================================
+   End-to-End Encryption — Badges, Banners, QR & Verification UI
+   ========================================================================== */
+
+/* ---------- Chat Header Lock Button ---------- */
+
+.float-glass-btn.e2ee-verified {
+  color: var(--status-ok);
+}
+
+.float-glass-btn.e2ee-encrypted {
+  color: var(--ink-primary);
+}
+
+.float-glass-btn.e2ee-warn {
+  color: var(--status-warn);
+}
+
+.float-glass-btn.e2ee-danger {
+  color: var(--status-err);
+  background: var(--status-err-bg);
+  border-color: color-mix(in srgb, var(--status-err) 30%, transparent);
+}
+
+/* ---------- Sidebar Conversation Lock ---------- */
+
+.conv-e2ee-icon {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 5px;
+  color: var(--ink-muted);
+  vertical-align: -1px;
+}
+
+/* ---------- Per-Message E2EE Indicators & Locked Placeholders ---------- */
+
+.msg-e2ee-mark {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink-muted);
+}
+
+.msg-e2ee-mark.verified {
+  color: var(--status-ok);
+}
+
+.msg-e2ee-mark.unencrypted {
+  color: var(--status-warn);
+}
+
+.msg-bubble.e2ee-locked {
+  opacity: 0.85;
+  font-style: italic;
+}
+
+.msg-e2ee-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+/* ---------- Chat Stage Inline Banners & Non-E2EE Confirmation Bar ---------- */
+
+.e2ee-chat-banner {
+  position: relative;
+  z-index: 6;
+  margin: 0 auto 8px;
+  width: min(680px, calc(100% - 24px));
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.e2ee-chat-banner.warn {
+  background: var(--status-warn-bg);
+  border-color: color-mix(in srgb, var(--status-warn) 28%, transparent);
+  color: var(--ink-primary);
+}
+
+.e2ee-chat-banner.danger {
+  background: var(--status-err-bg);
+  border-color: color-mix(in srgb, var(--status-err) 32%, transparent);
+  color: var(--status-err);
+}
+
+.e2ee-chat-banner-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.e2ee-chat-banner-text svg {
+  flex-shrink: 0;
+}
+
+.e2ee-confirm-bar {
+  margin: 0 auto 10px;
+  width: min(680px, calc(100% - 24px));
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--status-warn-bg);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 34%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.e2ee-confirm-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  color: var(--ink-primary);
+}
+
+.e2ee-confirm-text svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--status-warn);
+}
+
+.e2ee-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* ---------- E2EE Modals (Setup, Restore, Verify & Security Section) ---------- */
+
+.modal-e2ee {
+  width: min(490px, calc(100% - 24px));
+}
+
+.e2ee-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.e2ee-form,
+.e2ee-recovery-stage,
+.e2ee-security-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.e2ee-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-hairline);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.e2ee-callout svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.e2ee-callout.success {
+  background: var(--status-ok-bg);
+  border-color: color-mix(in srgb, var(--status-ok) 28%, transparent);
+  color: var(--ink-primary);
+}
+
+.e2ee-callout.success svg {
+  color: var(--status-ok);
+}
+
+.e2ee-callout.warn {
+  background: var(--status-warn-bg);
+  border-color: color-mix(in srgb, var(--status-warn) 28%, transparent);
+  color: var(--ink-primary);
+}
+
+.e2ee-callout.warn svg {
+  color: var(--status-warn);
+}
+
+.e2ee-callout.danger {
+  background: var(--status-err-bg);
+  border-color: color-mix(in srgb, var(--status-err) 30%, transparent);
+  color: var(--status-err);
+}
+
+.e2ee-recovery-box {
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.e2ee-recovery-code {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  line-height: 1.65;
+  letter-spacing: 0.04em;
+  word-break: break-all;
+  color: var(--ink-primary);
+  user-select: all;
+}
+
+.e2ee-recovery-actions,
+.e2ee-inline-btns {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.e2ee-mono-input {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.e2ee-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  font-size: 13px;
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.e2ee-checkbox-row input {
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+
+.modal-footer-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.modal-footer-actions.split {
+  justify-content: space-between;
+}
+
+/* ---------- Verification Status, Safety Numbers & QR ---------- */
+
+.e2ee-status-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-subtle);
+}
+
+.e2ee-status-card p {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.e2ee-status-card.verified {
+  background: var(--status-ok-bg);
+  border-color: color-mix(in srgb, var(--status-ok) 28%, transparent);
+}
+
+.e2ee-status-card.verified .e2ee-status-head {
+  color: var(--status-ok);
+}
+
+.e2ee-status-card.danger {
+  background: var(--status-err-bg);
+  border-color: color-mix(in srgb, var(--status-err) 32%, transparent);
+}
+
+.e2ee-status-card.danger .e2ee-status-head {
+  color: var(--status-err);
+}
+
+.e2ee-status-card.warn {
+  background: var(--status-warn-bg);
+  border-color: color-mix(in srgb, var(--status-warn) 30%, transparent);
+}
+
+.e2ee-status-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+}
+
+.e2ee-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.e2ee-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.e2ee-section-head h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.e2ee-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-surface-subtle);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border-hairline);
+}
+
+.e2ee-badge.verified {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+  border-color: color-mix(in srgb, var(--status-ok) 25%, transparent);
+}
+
+.e2ee-badge.key_changed,
+.e2ee-badge.downgrade_blocked {
+  background: var(--status-err-bg);
+  color: var(--status-err);
+  border-color: color-mix(in srgb, var(--status-err) 28%, transparent);
+}
+
+.e2ee-peer-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.e2ee-peer-pill {
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.e2ee-peer-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.e2ee-peer-pill.danger {
+  border-color: var(--status-err);
+  color: var(--status-err);
+}
+
+.e2ee-safety-card {
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.e2ee-safety-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.e2ee-safety-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px 10px;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: var(--ink-primary);
+}
+
+.e2ee-safety-chunk {
+  text-align: center;
+  padding: 4px 2px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.e2ee-my-qr-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.e2ee-qr-frame {
+  flex-shrink: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #ffffff;
+  box-shadow: var(--shadow-sm);
+  border: 1px solid var(--border-hairline);
+}
+
+.e2ee-my-qr-info {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.e2ee-my-qr-info p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.e2ee-qr-code-snippet {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  word-break: break-all;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  user-select: all;
+}
+
+.e2ee-qr-verify-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.e2ee-camera-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.e2ee-camera-video {
+  width: 100%;
+  max-height: 240px;
+  border-radius: 12px;
+  background: #000;
+  object-fit: cover;
+}
+
+.e2ee-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-hairline);
+  cursor: pointer;
+}
+
+.e2ee-toggle-row strong {
+  display: block;
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+
+.e2ee-toggle-row span {
+  display: block;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  margin-top: 2px;
+}
+
+.e2ee-toggle-row input {
+  flex-shrink: 0;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+}
+
+.e2ee-day0-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.e2ee-day0-row input {
+  flex: 1;
+}
+
+.e2ee-device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.e2ee-subhead {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.e2ee-device-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.e2ee-device-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.e2ee-device-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.e2ee-device-sub {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+}
+
+.e2ee-alarm-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.e2ee-not-ready-cta {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.btn.danger-text {
+  color: var(--status-err);
+}
+
+@media (max-width: 560px) {
+  .e2ee-my-qr-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .e2ee-safety-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}

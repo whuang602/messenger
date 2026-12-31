@@ -7,11 +7,16 @@ import { formatUserError } from '../utils'
 import { CloseIcon } from './Icons'
 import { ActiveSessionsSection } from './security/ActiveSessionsSection'
 import { ChangePasswordSection } from './security/ChangePasswordSection'
+import { E2eeSecuritySection } from './security/E2eeSecuritySection'
+import type { E2eeController } from '../hooks/useE2ee'
 
 export interface SecurityModalProps {
   me: User
+  usersById: Record<string, User>
   api: MessengerApi
   sessionToken: string | null
+  e2ee: E2eeController
+  onOpenE2eeSetup: (mode?: 'auto' | 'reset') => void
   onChangePassword: (
     currentPassword: string,
     newPassword: string,
@@ -23,8 +28,11 @@ export interface SecurityModalProps {
 
 export function SecurityModal({
   me,
+  usersById,
   api,
   sessionToken,
+  e2ee,
+  onOpenE2eeSetup,
   onChangePassword,
   onSessionRevoked,
   onClose,
@@ -213,7 +221,7 @@ export function SecurityModal({
           <div>
             <h2 id="security-modal-title">Security</h2>
             <p className="modal-subtitle">
-              Manage active sessions and password for @{me.username}.
+              Manage end-to-end encryption, active sessions, and password for @{me.username}.
             </p>
           </div>
           <button
@@ -230,6 +238,19 @@ export function SecurityModal({
         </div>
 
         <div className="modal-body security-modal-body">
+          <E2eeSecuritySection
+            me={me}
+            usersById={usersById}
+            e2ee={e2ee}
+            busy={busy}
+            onOpenSetup={(mode) => {
+              onClose()
+              onOpenE2eeSetup(mode)
+            }}
+          />
+
+          <div className="security-divider" />
+
           <ActiveSessionsSection
             sessions={sessions}
             loadingSessions={loadingSessions}

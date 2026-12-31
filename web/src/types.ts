@@ -1,3 +1,5 @@
+import type { DecryptedMessageInfo } from './e2ee/types.ts'
+
 export interface User {
   id: string
   username: string
@@ -48,6 +50,7 @@ export interface Conversation {
   last_seq: number
   created_at: string
   share_history_with_new_members?: boolean
+  current_e2ee_epoch?: number
   last_read_seq?: number
   unread_count?: number
   last_message?: Message | null
@@ -88,6 +91,8 @@ export interface UiMessage extends Message {
   client_msg_id?: string
   local_status?: 'sending' | 'failed'
   local_error?: string
+  /** Decrypted plaintext / attachment view when `content_type === 'application/x-e2ee-v1'`. */
+  e2ee?: DecryptedMessageInfo
 }
 
 export type RegistrationMode = 'open' | 'invite_only' | 'disabled'
@@ -177,6 +182,12 @@ export type ServerWsMessage =
     }
   | { type: 'conversation_updated'; conversation: Conversation }
   | { type: 'conversation_removed'; conversation_id: string }
+  | {
+      type: 'epoch_rotated'
+      conversation_id: string
+      epoch: number
+      sender_device_id: string
+    }
   | { type: 'pong' }
   | {
       type: 'error'

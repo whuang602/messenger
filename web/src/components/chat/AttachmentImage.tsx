@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { isAbortError } from '../../api'
+import type { EncryptedAttachmentContext } from '../../hooks/useMessages'
 import type { AttachmentMeta } from '../../types'
 import { formatBytes, formatUserError } from '../../utils'
 
@@ -13,28 +14,34 @@ export const ACCEPTED_IMAGE_TYPES = new Set([
 export type FetchAttachmentFn = (
   attachmentId: string,
   signal?: AbortSignal,
+  e2eeContext?: EncryptedAttachmentContext,
 ) => Promise<{ blob: Blob; sha256: string | null; contentType: string }>
 
 interface AttachmentImageProps {
   attachment: AttachmentMeta
+  e2eeContext?: EncryptedAttachmentContext
   fetchAttachment: FetchAttachmentFn
   onImageLoad?: () => void
 }
 
 export function AttachmentImage({
   attachment,
+  e2eeContext,
   fetchAttachment,
   onImageLoad,
 }: AttachmentImageProps) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  const e2eeFileKey = e2eeContext?.descriptor.file_key ?? ''
+  const e2eeFileNonce = e2eeContext?.descriptor.file_nonce ?? ''
+
   useEffect(() => {
     const controller = new AbortController()
     let objectUrl: string | null = null
     let cancelled = false
 
-    void fetchAttachment(attachment.id, controller.signal)
+    void fetchAttachment(attachment.id, controller.signal, e2eeContext)
       .then(({ blob, contentType }) => {
         if (cancelled) return
         const validatedMime = contentType.split(';', 1)[0].trim().toLowerCase()
@@ -57,7 +64,8 @@ export function AttachmentImage({
       controller.abort()
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [attachment.id, fetchAttachment])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attachment.id, e2eeFileKey, e2eeFileNonce, fetchAttachment])
 
   return (
     <div className="msg-attachment">

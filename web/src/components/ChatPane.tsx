@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
+import type { ConversationSecurityState, E2eeBootstrapStatus } from '../e2ee/types'
+import type { PendingPlaintextAction } from '../hooks/useE2ee'
 import type { Conversation, UiMessage, User } from '../types'
-import { formatUserError, groupNameFor, isGroupConversation, peerNameFor } from '../utils'
-import { BrandGlyph } from './Icons'
+import { formatUserError, groupNameFor, isGroupConversation, peerNameFor, usernameFor } from '../utils'
+import { BrandGlyph, KeyIcon, ShieldAlertIcon } from './Icons'
 import type { FetchAttachmentFn } from './chat/AttachmentImage'
 import { ChatHeader, ExpandSidebarButton } from './chat/ChatHeader'
 import { MessageComposer } from './chat/MessageComposer'
@@ -22,10 +24,17 @@ interface ChatPaneProps {
   historyError: string | null
   groupInfoOpen: boolean
   sidebarCollapsed: boolean
+  e2eeStatus: E2eeBootstrapStatus
+  conversationSecurity: ConversationSecurityState | null
+  pendingPlaintext: PendingPlaintextAction | null
   onToggleSidebar: () => void
   onDraftChange: (value: string) => void
   onBackMobile: () => void
   onOpenGroupInfo: () => void
+  onOpenVerify: () => void
+  onOpenE2eeSetup: () => void
+  onConfirmPlaintextSend: () => Promise<void>
+  onCancelPlaintextSend: () => void
   onLoadOlder: () => Promise<void>
   onRefresh: () => Promise<void>
   onSendMessage: (body: string) => Promise<void>
@@ -48,10 +57,17 @@ export function ChatPane({
   historyError,
   groupInfoOpen,
   sidebarCollapsed,
+  e2eeStatus,
+  conversationSecurity,
+  pendingPlaintext,
   onToggleSidebar,
   onDraftChange,
   onBackMobile,
   onOpenGroupInfo,
+  onOpenVerify,
+  onOpenE2eeSetup,
+  onConfirmPlaintextSend,
+  onCancelPlaintextSend,
   onLoadOlder,
   onRefresh,
   onSendMessage,
@@ -63,6 +79,7 @@ export function ChatPane({
   const [sendError, setSendError] = useState<string | null>(null)
   const [olderError, setOlderError] = useState<string | null>(null)
   const [retryingId, setRetryingId] = useState<string | null>(null)
+  const [confirmingPlaintext, setConfirmingPlaintext] = useState(false)
   const [showJump, setShowJump] = useState(false)
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -89,8 +106,6 @@ export function ChatPane({
     if (near) setShowJump(false)
   }
 
-  // Smart auto-scroll: follow new messages only when the reader is already at
-  // the bottom or just sent the message themselves; otherwise offer a jump button.
   useEffect(() => {
     const el = scrollRef.current
     if (!el) return
@@ -149,6 +164,19 @@ export function ChatPane({
     }
   }
 
+  async function handleConfirmPlaintext() {
+    if (confirmingPlaintext) return
+    setConfirmingPlaintext(true)
+    setSendError(null)
+    try {
+      await onConfirmPlaintextSend()
+    } catch (err) {
+      setSendError(formatUserError(err, 'Failed to send message.'))
+    } finally {
+      setConfirmingPlaintext(false)
+    }
+  }
+
   if (!conversation) {
     return (
       <main className="chat-stage" aria-label="Message panel">
@@ -166,6 +194,17 @@ export function ChatPane({
           </div>
           <h1>Select a conversation</h1>
           <p>Choose a thread from the sidebar or start a new direct or group message.</p>
+          {(e2eeStatus === 'needs_recovery' || e2eeStatus === 'device_revoked') && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              style={{ marginTop: 12 }}
+              onClick={onOpenE2eeSetup}
+            >
+              <KeyIcon size={14} />
+              <span>Unlock E2EE history</span>
+            </button>
+          )}
         </div>
       </main>
     )
@@ -174,6 +213,16 @@ export function ChatPane({
   const isGroup = isGroupConversation(conversation)
   const peerName = isGroup ? groupNameFor(conversation) : peerNameFor(conversation, me.id, usersById)
   const displayTitle = peerName
+  const secKind = conversationSecurity?.kind ?? 'e2ee_not_ready'
+  const showPendingPlaintext =
+    pendingPlaintext && pendingPlaintext.convId === conversation.id ? pendingPlaintext : null
+
+  const missingPeersLabel = (() => {
+    if (!showPendingPlaintext) return ''
+    const ids = showPendingPlaintext.missingUserIds
+    if (ids.length === 1) return `@${usernameFor(ids[0], usersById)}`
+    return `${ids.length} group members`
+  })()
 
   return (
     <main
@@ -189,17 +238,85 @@ export function ChatPane({
         groupInfoOpen={groupInfoOpen}
         sidebarCollapsed={sidebarCollapsed}
         loadingHistory={loadingHistory}
+        securityKind={secKind}
         onBackMobile={onBackMobile}
         onToggleSidebar={onToggleSidebar}
         onOpenGroupInfo={onOpenGroupInfo}
+        onOpenVerify={onOpenVerify}
         onRefresh={onRefresh}
       />
+
+      {(e2eeStatus === 'needs_recovery' || e2eeStatus === 'device_revoked') && (
+        <div className="e2ee-chat-banner warn" role="status">
+          <div className="e2ee-chat-banner-text">
+            <KeyIcon size={15} />
+            <span>
+              {e2eeStatus === 'device_revoked'
+                ? 'This browser’s E2EE key was revoked. Unlock with your Recovery Key to resume.'
+                : 'Unlock your Recovery Key to decrypt end-to-end encrypted history.'}
+            </span>
+          </div>
+          <button
+            id="banner-unlock-e2ee-btn"
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={onOpenE2eeSetup}
+          >
+            Unlock
+          </button>
+        </div>
+      )}
+
+      {e2eeStatus === 'error' && (
+        <div className="e2ee-chat-banner danger" role="alert">
+          <div className="e2ee-chat-banner-text">
+            <ShieldAlertIcon size={15} />
+            <span>
+              Could not initialize end-to-end encryption. Sending is paused to prevent unencrypted
+              leaks — reload to retry.
+            </span>
+          </div>
+        </div>
+      )}
+
+      {(secKind === 'key_changed' || secKind === 'downgrade_blocked') && (
+        <div id="e2ee-mitm-banner" className="e2ee-chat-banner danger" role="alert">
+          <div className="e2ee-chat-banner-text">
+            <ShieldAlertIcon size={15} />
+            <span>
+              {secKind === 'downgrade_blocked'
+                ? 'Security alarm: a previously verified contact lost their E2EE key. Sending is blocked.'
+                : 'Security key changed: verify out-of-band before sending new messages.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={onOpenVerify}
+          >
+            Inspect
+          </button>
+        </div>
+      )}
+
+      {secKind === 'unverified_strict_blocked' && (
+        <div className="e2ee-chat-banner warn" role="status">
+          <div className="e2ee-chat-banner-text">
+            <ShieldAlertIcon size={15} />
+            <span>Strict Verified-Only mode: verify every participant before sending.</span>
+          </div>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenVerify}>
+            Verify
+          </button>
+        </div>
+      )}
 
       <MessageList
         meId={me.id}
         isGroup={isGroup}
         peerName={peerName}
         displayTitle={displayTitle}
+        conversationEpoch={conversation.current_e2ee_epoch ?? 0}
         usersById={usersById}
         messages={messages}
         liveAnnouncement={liveAnnouncement}
@@ -222,6 +339,40 @@ export function ChatPane({
         onRetry={handleRetry}
         onDiscardMessage={onDiscardMessage}
       />
+
+      {showPendingPlaintext && (
+        <div id="e2ee-plaintext-confirm" className="e2ee-confirm-bar" role="alertdialog" aria-label="Unencrypted send confirmation">
+          <div className="e2ee-confirm-text">
+            <ShieldAlertIcon size={16} />
+            <span>
+              Are you sure you want to continue? <strong>{missingPeersLabel}</strong>{' '}
+              {showPendingPlaintext.missingUserIds.length === 1 ? "hasn't" : "haven't"} enabled
+              end-to-end encryption yet, so messages in this conversation won&apos;t be end-to-end
+              encrypted.
+            </span>
+          </div>
+          <div className="e2ee-confirm-actions">
+            <button
+              id="cancel-plaintext-send-btn"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={confirmingPlaintext}
+              onClick={onCancelPlaintextSend}
+            >
+              Cancel
+            </button>
+            <button
+              id="confirm-plaintext-send-btn"
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={confirmingPlaintext}
+              onClick={() => void handleConfirmPlaintext()}
+            >
+              {confirmingPlaintext ? 'Sending…' : 'Send unencrypted'}
+            </button>
+          </div>
+        </div>
+      )}
 
       <MessageComposer
         convId={conversation.id}

@@ -1,6 +1,15 @@
+import type { ConversationSecurityKind } from '../../e2ee/types'
 import type { Conversation, User } from '../../types'
 import { ConversationAvatar } from '../ConversationAvatar'
-import { ChevronRightIcon, RefreshIcon, SidebarPanelIcon } from '../Icons'
+import {
+  ChevronRightIcon,
+  LockIcon,
+  LockOpenIcon,
+  RefreshIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  SidebarPanelIcon,
+} from '../Icons'
 
 const EXPAND_SHORTCUT =
   typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent)
@@ -41,9 +50,11 @@ interface ChatHeaderProps {
   groupInfoOpen: boolean
   sidebarCollapsed: boolean
   loadingHistory: boolean
+  securityKind: ConversationSecurityKind
   onBackMobile: () => void
   onToggleSidebar: () => void
   onOpenGroupInfo: () => void
+  onOpenVerify: () => void
   onRefresh: () => Promise<void>
 }
 
@@ -56,11 +67,49 @@ export function ChatHeader({
   groupInfoOpen,
   sidebarCollapsed,
   loadingHistory,
+  securityKind,
   onBackMobile,
   onToggleSidebar,
   onOpenGroupInfo,
+  onOpenVerify,
   onRefresh,
 }: ChatHeaderProps) {
+  const e2eeBtnMeta = (() => {
+    switch (securityKind) {
+      case 'verified':
+        return {
+          cls: 'e2ee-verified',
+          title: 'Verified end-to-end encrypted — click to inspect keys',
+          icon: <ShieldCheckIcon size={15} />,
+        }
+      case 'encrypted':
+        return {
+          cls: 'e2ee-encrypted',
+          title: 'End-to-end encrypted (unverified) — click to verify Safety Number or QR',
+          icon: <LockIcon size={14} />,
+        }
+      case 'key_changed':
+      case 'downgrade_blocked':
+        return {
+          cls: 'e2ee-danger',
+          title: 'Security alarm: identity key changed or downgraded — click to inspect',
+          icon: <ShieldAlertIcon size={15} />,
+        }
+      case 'unverified_strict_blocked':
+        return {
+          cls: 'e2ee-warn',
+          title: 'Strict mode: verify contact before sending',
+          icon: <ShieldAlertIcon size={15} />,
+        }
+      default:
+        return {
+          cls: 'subtle',
+          title: 'Encryption info & verification',
+          icon: <LockOpenIcon size={14} />,
+        }
+    }
+  })()
+
   return (
     <header className="chat-floating-chrome">
       <div className="float-corner float-corner-left">
@@ -131,6 +180,16 @@ export function ChatHeader({
       )}
 
       <div className="float-corner float-corner-right">
+        <button
+          id="chat-e2ee-btn"
+          type="button"
+          className={`float-glass-btn ${e2eeBtnMeta.cls}`}
+          title={e2eeBtnMeta.title}
+          aria-label={e2eeBtnMeta.title}
+          onClick={onOpenVerify}
+        >
+          {e2eeBtnMeta.icon}
+        </button>
         <button
           id="refresh-messages-btn"
           type="button"

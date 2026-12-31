@@ -16,7 +16,7 @@ import {
   peerNameFor,
 } from '../utils'
 import { ConversationAvatar, UserAvatar } from './ConversationAvatar'
-import { RefreshIcon, SidebarPanelIcon } from './Icons'
+import { LockIcon, RefreshIcon, SidebarPanelIcon } from './Icons'
 import { SettingsPopover } from './SettingsPopover'
 
 const IS_APPLE =
@@ -39,6 +39,7 @@ interface SidebarProps {
   resolvedTheme: ResolvedTheme
   accent: AccentId
   searchInputRef?: RefObject<HTMLInputElement | null>
+  applyDecryptedView?: (msg: UiMessage) => UiMessage
   onThemeModeChange: (mode: ThemeMode, origin?: ThemeTransitionOrigin) => void
   onAccentChange: (accent: AccentId) => void
   onToggleCollapse: () => void
@@ -65,6 +66,7 @@ export function Sidebar({
   resolvedTheme,
   accent,
   searchInputRef,
+  applyDecryptedView,
   onThemeModeChange,
   onAccentChange,
   onToggleCollapse,
@@ -104,10 +106,11 @@ export function Sidebar({
   const filteredConversations = useMemo(() => {
     if (!convQuery.trim()) return sortedConversations
     return sortedConversations.filter((conv) => {
-      const last = messagesByConv[conv.id]?.at(-1) ?? conv.last_message ?? null
+      const rawLast = messagesByConv[conv.id]?.at(-1) ?? conv.last_message ?? null
+      const last = rawLast && applyDecryptedView ? applyDecryptedView(rawLast) : rawLast
       return matchesConversationQuery(conv, convQuery, me.id, usersById, last, draftsByConv[conv.id])
     })
-  }, [sortedConversations, convQuery, me.id, usersById, messagesByConv, draftsByConv])
+  }, [sortedConversations, convQuery, me.id, usersById, messagesByConv, draftsByConv, applyDecryptedView])
 
   const statusLabel =
     socketStatus === 'connected'
@@ -402,9 +405,11 @@ export function Sidebar({
               const isGroup = isGroupConversation(conv)
               const title = isGroup ? groupNameFor(conv) : peerNameFor(conv, me.id, usersById)
               const msgs = messagesByConv[conv.id] ?? []
-              const last = msgs.length > 0 ? msgs[msgs.length - 1] : (conv.last_message ?? null)
+              const rawLast = msgs.length > 0 ? msgs[msgs.length - 1] : (conv.last_message ?? null)
+              const last = rawLast && applyDecryptedView ? applyDecryptedView(rawLast) : rawLast
               const unread = unreadByConv[conv.id] ?? 0
               const active = conv.id === selectedConvId
+              const isEncrypted = (conv.current_e2ee_epoch ?? 0) > 0
               const preview = formatConversationPreview(
                 draftsByConv[conv.id],
                 last,
@@ -431,7 +436,14 @@ export function Sidebar({
                   />
                   <span className="conv-body">
                     <span className="conv-top">
-                      <span className="conv-name">{title}</span>
+                      <span className="conv-name">
+                        {title}
+                        {isEncrypted && (
+                          <span className="conv-e2ee-icon" title="End-to-end encrypted">
+                            <LockIcon size={11} />
+                          </span>
+                        )}
+                      </span>
                       <span className="conv-time">
                         {formatRelativeDate(last?.created_at ?? conv.created_at)}
                       </span>

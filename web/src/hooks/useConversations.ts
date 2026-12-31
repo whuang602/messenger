@@ -25,6 +25,7 @@ export interface UseConversationsOptions {
   nav: MobileNavigationController
   socketRef: RefObject<MessengerSocket | null>
   messagesBridgeRef: RefObject<ConversationsMessagesBridge>
+  onAfterMembershipChangeRef?: RefObject<((updated: Conversation) => void) | null>
 }
 
 export interface ConversationsController {
@@ -56,6 +57,7 @@ export interface ConversationsController {
   ) => void
   applyConversationUpdated: (incoming: Conversation) => void
   applyConversationRemoved: (convId: string) => void
+  applyEpochRotated: (convId: string, epoch: number) => void
   refreshDirectoryAndConversations: (token: string | null, signal?: AbortSignal) => Promise<boolean>
   handleRefreshDirectory: () => Promise<void>
   handleRefreshDirectoryOnly: () => Promise<void>
@@ -82,6 +84,7 @@ export function useConversations({
   nav,
   socketRef,
   messagesBridgeRef,
+  onAfterMembershipChangeRef,
 }: UseConversationsOptions): ConversationsController {
   const {
     api,
@@ -388,8 +391,12 @@ export function useConversations({
         markRead(convId, msg.seq)
         const senderName = usersByIdRef.current[msg.sender_id]?.username ?? 'peer'
         announcementFlipRef.current = !announcementFlipRef.current
+        const spokenBody =
+          msg.content_type === 'application/x-e2ee-v1'
+            ? 'New encrypted message'
+            : msg.body
         setLiveAnnouncement(
-          `New message from @${senderName}: ${msg.body}${announcementFlipRef.current ? '' : '\u200B'}`,
+          `New message from @${senderName}: ${spokenBody}${announcementFlipRef.current ? '' : '\u200B'}`,
         )
       } else {
         setUnreadByConv((prev) => ({
@@ -508,6 +515,26 @@ export function useConversations({
     [removeConversationLocally],
   )
 
+  const applyEpochRotated = useCallback(
+    (cid: string, epoch: number) => {
+      if (!Number.isInteger(epoch) || epoch <= 0) return
+      markConversationMutated(cid)
+      conversationsRef.current = conversationsRef.current.map((c) =>
+        c.id === cid
+          ? { ...c, current_e2ee_epoch: Math.max(c.current_e2ee_epoch ?? 0, epoch) }
+          : c,
+      )
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === cid
+            ? { ...c, current_e2ee_epoch: Math.max(c.current_e2ee_epoch ?? 0, epoch) }
+            : c,
+        ),
+      )
+    },
+    [markConversationMutated],
+  )
+
   const handleRefreshDirectory = useCallback(async () => {
     const current = sessionRef.current
     if (!current) return
@@ -561,6 +588,7 @@ export function useConversations({
     removeConversationLocally,
     closeGroupModalForCreatedGroup,
     selectConversation,
+    onAfterMembershipChangeRef,
   })
 
   const handleDraftChange = useCallback((convId: string, value: string) => {
@@ -612,6 +640,7 @@ export function useConversations({
     applyReadUpdated,
     applyConversationUpdated,
     applyConversationRemoved,
+    applyEpochRotated,
     refreshDirectoryAndConversations,
     handleRefreshDirectory,
     handleRefreshDirectoryOnly,

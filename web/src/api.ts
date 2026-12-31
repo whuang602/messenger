@@ -1,4 +1,21 @@
 import type {
+  BackfillEnvelopesRequest,
+  CreateEpochRequest,
+  E2eeBackupDeleteResponse,
+  E2eeBackupResponse,
+  E2eeBundlesResponse,
+  E2eeDevicesResponse,
+  E2eeIdentityResponse,
+  EnvelopesBackfillResponse,
+  EnvelopesListResponse,
+  EpochRotationResponse,
+  PutBackupRequest,
+  RegisterDeviceRequest,
+  UserDevice,
+  UserE2eeBundle,
+  UserKeyBackupMeta,
+} from './e2ee/types.ts'
+import type {
   AttachmentMeta,
   AuditReport,
   AuthResponse,
@@ -14,7 +31,7 @@ import type {
   SessionsListResponse,
   User,
   ValidationStats,
-} from './types'
+} from './types.ts'
 
 export class ApiClientError extends Error {
   readonly status: number
@@ -604,6 +621,226 @@ export class MessengerApi {
     return this.request<AuditReport>('/api/v1/storage/audit', {
       method: 'POST',
       token: adminToken,
+      signal,
+    })
+  }
+
+  // ---- E2EE Endpoints ----
+
+  /** Uploads opaque client-encrypted attachment bytes (`POST /api/v1/conversations/{id}/blobs`). */
+  async uploadEncryptedBlob(
+    token: string | null | undefined,
+    conversationId: string,
+    ciphertext: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<AttachmentMeta> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/octet-stream',
+    }
+    if (token) {
+      headers.Authorization = `Bearer ${token}`
+    }
+    const body = new Uint8Array(ciphertext.byteLength)
+    body.set(ciphertext)
+
+    const resp = await this.fetchRaw(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/blobs`,
+      { method: 'POST', headers, body, signal },
+      'Encrypted attachment upload failed',
+    )
+
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => '')
+      let parsed: unknown = null
+      if (text) {
+        try {
+          parsed = JSON.parse(text)
+        } catch {
+          throw new ApiClientError(resp.status, 'request_failed', text.slice(0, 200))
+        }
+      }
+      if (parsed && typeof parsed === 'object' && 'error' in parsed) {
+        throw MessengerApi.toError({ status: resp.status, ok: false, parsed })
+      }
+      throw new ApiClientError(
+        resp.status,
+        'request_failed',
+        `Encrypted attachment upload failed (${resp.status})`,
+      )
+    }
+
+    return (await resp.json()) as AttachmentMeta
+  }
+
+  async putE2eeIdentity(
+    token: string | null | undefined,
+    payload: { identity_pub: string; reset?: boolean },
+    signal?: AbortSignal,
+  ): Promise<E2eeIdentityResponse> {
+    return this.request<E2eeIdentityResponse>('/api/v1/e2ee/identity', {
+      method: 'PUT',
+      token,
+      body: { identity_pub: payload.identity_pub, reset: Boolean(payload.reset) },
+      signal,
+    })
+  }
+
+  async getUserE2eeBundle(
+    token: string | null | undefined,
+    userId: string,
+    signal?: AbortSignal,
+  ): Promise<UserE2eeBundle> {
+    return this.request<UserE2eeBundle>(
+      `/api/v1/e2ee/users/${encodeURIComponent(userId)}/bundle`,
+      { token, signal },
+    )
+  }
+
+  async batchGetE2eeBundles(
+    token: string | null | undefined,
+    userIds: string[],
+    signal?: AbortSignal,
+  ): Promise<E2eeBundlesResponse> {
+    return this.request<E2eeBundlesResponse>('/api/v1/e2ee/bundles', {
+      method: 'POST',
+      token,
+      body: { user_ids: userIds },
+      signal,
+    })
+  }
+
+  async registerE2eeDevice(
+    token: string | null | undefined,
+    payload: RegisterDeviceRequest,
+    signal?: AbortSignal,
+  ): Promise<UserDevice> {
+    return this.request<UserDevice>('/api/v1/e2ee/devices', {
+      method: 'POST',
+      token,
+      body: payload,
+      signal,
+    })
+  }
+
+  async listMyE2eeDevices(
+    token: string | null | undefined,
+    includeRevoked = false,
+    signal?: AbortSignal,
+  ): Promise<E2eeDevicesResponse> {
+    const qs = includeRevoked ? '?include_revoked=true' : ''
+    return this.request<E2eeDevicesResponse>(`/api/v1/e2ee/devices${qs}`, {
+      token,
+      signal,
+    })
+  }
+
+  async getE2eeDevice(
+    token: string | null | undefined,
+    deviceId: string,
+    signal?: AbortSignal,
+  ): Promise<UserDevice> {
+    return this.request<UserDevice>(`/api/v1/e2ee/devices/${encodeURIComponent(deviceId)}`, {
+      token,
+      signal,
+    })
+  }
+
+  async revokeE2eeDevice(
+    token: string | null | undefined,
+    deviceId: string,
+    signal?: AbortSignal,
+  ): Promise<UserDevice> {
+    return this.request<UserDevice>(`/api/v1/e2ee/devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+      token,
+      signal,
+    })
+  }
+
+  async createConversationEpoch(
+    token: string | null | undefined,
+    conversationId: string,
+    payload: CreateEpochRequest,
+    signal?: AbortSignal,
+  ): Promise<EpochRotationResponse> {
+    return this.request<EpochRotationResponse>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/e2ee/epochs`,
+      {
+        method: 'POST',
+        token,
+        body: payload,
+        signal,
+      },
+    )
+  }
+
+  async backfillConversationEnvelopes(
+    token: string | null | undefined,
+    conversationId: string,
+    payload: BackfillEnvelopesRequest,
+    signal?: AbortSignal,
+  ): Promise<EnvelopesBackfillResponse> {
+    return this.request<EnvelopesBackfillResponse>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/e2ee/envelopes`,
+      {
+        method: 'POST',
+        token,
+        body: payload,
+        signal,
+      },
+    )
+  }
+
+  async listConversationEnvelopes(
+    token: string | null | undefined,
+    conversationId: string,
+    opts: { device_id: string; after_epoch?: number; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<EnvelopesListResponse> {
+    const params = new URLSearchParams()
+    params.set('device_id', opts.device_id)
+    if (opts.after_epoch !== undefined) {
+      params.set('after_epoch', String(opts.after_epoch))
+    }
+    if (opts.limit !== undefined) {
+      params.set('limit', String(opts.limit))
+    }
+    return this.request<EnvelopesListResponse>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/e2ee/envelopes?${params.toString()}`,
+      { token, signal },
+    )
+  }
+
+  async putE2eeBackup(
+    token: string | null | undefined,
+    payload: PutBackupRequest,
+    signal?: AbortSignal,
+  ): Promise<UserKeyBackupMeta> {
+    return this.request<UserKeyBackupMeta>('/api/v1/e2ee/backup', {
+      method: 'PUT',
+      token,
+      body: payload,
+      signal,
+    })
+  }
+
+  async getE2eeBackup(
+    token: string | null | undefined,
+    signal?: AbortSignal,
+  ): Promise<E2eeBackupResponse> {
+    return this.request<E2eeBackupResponse>('/api/v1/e2ee/backup', {
+      token,
+      signal,
+    })
+  }
+
+  async deleteE2eeBackup(
+    token: string | null | undefined,
+    signal?: AbortSignal,
+  ): Promise<E2eeBackupDeleteResponse> {
+    return this.request<E2eeBackupDeleteResponse>('/api/v1/e2ee/backup', {
+      method: 'DELETE',
+      token,
       signal,
     })
   }
