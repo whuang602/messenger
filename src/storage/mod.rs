@@ -230,7 +230,25 @@ pub struct IdentityUpsertResult {
     pub identity: crate::models::UserIdentity,
     pub created: bool,
     pub revoked_devices: Vec<crate::models::UserDevice>,
+    pub evicted_device_ids: Vec<Uuid>,
+    pub evicted_envelopes: Vec<(Uuid, i32, Uuid)>,
     pub deleted_backup: bool,
+}
+
+/// Result of registering a cross-signed E2EE device (including any pruned old revoked devices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRegisterResult {
+    pub device: crate::models::UserDevice,
+    pub evicted_device_ids: Vec<Uuid>,
+    pub evicted_envelopes: Vec<(Uuid, i32, Uuid)>,
+}
+
+/// Result of removing a member from a group conversation (including purged E2EE envelopes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRemovalResult {
+    pub conversation: crate::models::Conversation,
+    /// `(epoch, target_device_id)` envelopes purged from `conversation_key_envelopes`.
+    pub purged_envelopes: Vec<(i32, Uuid)>,
 }
 
 /// Result of atomically advancing a conversation's E2EE epoch and inserting envelopes.

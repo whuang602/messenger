@@ -238,11 +238,13 @@ pub enum MirrorWrite {
         conversation: Conversation,
         added_user_id: Uuid,
         visible_from_seq: i64,
+        min_e2ee_epoch: i32,
     },
     PutMemberVisibility(MemberVisibility),
     RemoveConversationMember {
         conversation: Conversation,
         removed_user_id: Uuid,
+        purged_envelopes: Vec<(i32, Uuid)>,
     },
     PutMessage(Message),
     MarkDelivered {
@@ -268,9 +270,15 @@ pub enum MirrorWrite {
     PutUserIdentity {
         identity: UserIdentity,
         revoked_devices: Vec<UserDevice>,
+        evicted_device_ids: Vec<Uuid>,
+        evicted_envelopes: Vec<(Uuid, i32, Uuid)>,
         delete_backup: bool,
     },
-    PutUserDevice(UserDevice),
+    PutUserDevice {
+        device: UserDevice,
+        evicted_device_ids: Vec<Uuid>,
+        evicted_envelopes: Vec<(Uuid, i32, Uuid)>,
+    },
     PutConversationE2eeEpoch {
         conversation: Conversation,
         envelopes: Vec<ConversationKeyEnvelope>,
@@ -322,11 +330,13 @@ impl std::fmt::Debug for MirrorWrite {
                 conversation,
                 added_user_id,
                 visible_from_seq,
+                min_e2ee_epoch,
             } => f
                 .debug_struct("AddConversationMember")
                 .field("conversation", conversation)
                 .field("added_user_id", added_user_id)
                 .field("visible_from_seq", visible_from_seq)
+                .field("min_e2ee_epoch", min_e2ee_epoch)
                 .finish(),
             MirrorWrite::PutMemberVisibility(vis) => {
                 f.debug_tuple("PutMemberVisibility").field(vis).finish()
@@ -334,10 +344,12 @@ impl std::fmt::Debug for MirrorWrite {
             MirrorWrite::RemoveConversationMember {
                 conversation,
                 removed_user_id,
+                purged_envelopes,
             } => f
                 .debug_struct("RemoveConversationMember")
                 .field("conversation", conversation)
                 .field("removed_user_id", removed_user_id)
+                .field("purged_envelopes_count", &purged_envelopes.len())
                 .finish(),
             MirrorWrite::PutMessage(msg) => f.debug_tuple("PutMessage").field(msg).finish(),
             MirrorWrite::MarkDelivered {
@@ -383,14 +395,27 @@ impl std::fmt::Debug for MirrorWrite {
             MirrorWrite::PutUserIdentity {
                 identity,
                 revoked_devices,
+                evicted_device_ids,
+                evicted_envelopes,
                 delete_backup,
             } => f
                 .debug_struct("PutUserIdentity")
                 .field("user_id", &identity.user_id)
                 .field("revoked_devices_count", &revoked_devices.len())
+                .field("evicted_devices_count", &evicted_device_ids.len())
+                .field("evicted_envelopes_count", &evicted_envelopes.len())
                 .field("delete_backup", delete_backup)
                 .finish(),
-            MirrorWrite::PutUserDevice(dev) => f.debug_tuple("PutUserDevice").field(dev).finish(),
+            MirrorWrite::PutUserDevice {
+                device,
+                evicted_device_ids,
+                evicted_envelopes,
+            } => f
+                .debug_struct("PutUserDevice")
+                .field("device", device)
+                .field("evicted_devices_count", &evicted_device_ids.len())
+                .field("evicted_envelopes_count", &evicted_envelopes.len())
+                .finish(),
             MirrorWrite::PutConversationE2eeEpoch {
                 conversation,
                 envelopes,
@@ -443,12 +468,25 @@ impl MirrorWrite {
                 conversation,
                 added_user_id,
                 visible_from_seq,
-            } => ops::add_conversation_member(engine, conversation, added_user_id, visible_from_seq),
+                min_e2ee_epoch,
+            } => ops::add_conversation_member(
+                engine,
+                conversation,
+                added_user_id,
+                visible_from_seq,
+                min_e2ee_epoch,
+            ),
             MirrorWrite::PutMemberVisibility(vis) => ops::put_member_visibility(engine, vis),
             MirrorWrite::RemoveConversationMember {
                 conversation,
                 removed_user_id,
-            } => ops::remove_conversation_member(engine, conversation, removed_user_id),
+                purged_envelopes,
+            } => ops::remove_conversation_member(
+                engine,
+                conversation,
+                removed_user_id,
+                &purged_envelopes,
+            ),
             MirrorWrite::PutMessage(msg) => ops::put_message(engine, msg),
             MirrorWrite::MarkDelivered {
                 message_id,
@@ -473,9 +511,22 @@ impl MirrorWrite {
             MirrorWrite::PutUserIdentity {
                 identity,
                 revoked_devices,
+                evicted_device_ids,
+                evicted_envelopes,
                 delete_backup,
-            } => ops::put_user_identity(engine, &identity, &revoked_devices, delete_backup),
-            MirrorWrite::PutUserDevice(device) => ops::put_user_device(engine, &device),
+            } => ops::put_user_identity(
+                engine,
+                &identity,
+                &revoked_devices,
+                &evicted_device_ids,
+                &evicted_envelopes,
+                delete_backup,
+            ),
+            MirrorWrite::PutUserDevice {
+                device,
+                evicted_device_ids,
+                evicted_envelopes,
+            } => ops::put_user_device(engine, &device, &evicted_device_ids, &evicted_envelopes),
             MirrorWrite::PutConversationE2eeEpoch {
                 conversation,
                 envelopes,
@@ -960,36 +1011,42 @@ impl CustomDbStore {
     }
 
     /// Updates a conversation after adding a member and initializes their pre-join
-    /// visibility cutoff (`conv_member_visible_from`), read cursor, and unread index.
+    /// visibility cutoffs (`conv_member_visible_from`, `conv_member_min_e2ee_epoch`),
+    /// read cursor, and unread index.
     pub async fn add_conversation_member(
         &self,
         conversation: Conversation,
         added_user_id: Uuid,
         visible_from_seq: i64,
+        min_e2ee_epoch: i32,
     ) -> StorageResult<()> {
         self.write(MirrorWrite::AddConversationMember {
             conversation,
             added_user_id,
             visible_from_seq,
+            min_e2ee_epoch,
         })
         .await
     }
 
-    /// Persists a member's `visible_from_seq` cutoff (used during startup backfill).
+    /// Persists a member's `visible_from_seq` and `min_e2ee_epoch` cutoffs (used during startup backfill).
     pub async fn put_member_visibility(&self, vis: MemberVisibility) -> StorageResult<()> {
         self.write(MirrorWrite::PutMemberVisibility(vis)).await
     }
 
     /// Updates a conversation after removing a member and cleans up their secondary
-    /// indexes (`user_convs`, `read_cursor`, `conv_member_visible_from`, and `conv_unread_seqs`).
+    /// indexes (`user_convs`, `read_cursor`, `conv_member_visible_from`,
+    /// `conv_member_min_e2ee_epoch`, `conv_unread_seqs`, and purged E2EE envelopes).
     pub async fn remove_conversation_member(
         &self,
         conversation: Conversation,
         removed_user_id: Uuid,
+        purged_envelopes: Vec<(i32, Uuid)>,
     ) -> StorageResult<()> {
         self.write(MirrorWrite::RemoveConversationMember {
             conversation,
             removed_user_id,
+            purged_envelopes,
         })
         .await
     }
@@ -1228,6 +1285,8 @@ impl CustomDbStore {
         self.write(MirrorWrite::PutUserIdentity {
             identity,
             revoked_devices,
+            evicted_device_ids: Vec::new(),
+            evicted_envelopes: Vec::new(),
             delete_backup,
         })
         .await
@@ -1243,7 +1302,12 @@ impl CustomDbStore {
     }
 
     pub async fn put_user_device(&self, device: UserDevice) -> StorageResult<()> {
-        self.write(MirrorWrite::PutUserDevice(device)).await
+        self.write(MirrorWrite::PutUserDevice {
+            device,
+            evicted_device_ids: Vec::new(),
+            evicted_envelopes: Vec::new(),
+        })
+        .await
     }
 
     pub async fn get_user_device(&self, device_id: Uuid) -> StorageResult<Option<UserDevice>> {
@@ -1313,6 +1377,7 @@ impl CustomDbStore {
     pub async fn list_conversation_e2ee_envelopes_for_device(
         &self,
         conversation_id: Uuid,
+        actor_id: Uuid,
         target_device_id: Uuid,
         after_epoch: i32,
         limit: usize,
@@ -1321,6 +1386,7 @@ impl CustomDbStore {
             ops::list_conversation_e2ee_envelopes_for_device(
                 engine,
                 conversation_id,
+                actor_id,
                 target_device_id,
                 after_epoch,
                 limit,
@@ -1354,6 +1420,10 @@ impl CustomDbStore {
 
     pub async fn list_all_e2ee_backup_data_keys(&self) -> StorageResult<Vec<Uuid>> {
         self.read(ops::list_all_e2ee_backup_data_keys).await
+    }
+
+    pub async fn purge_all_non_meta_keys(&self) -> StorageResult<usize> {
+        self.exec_write(ops::purge_all_non_meta_keys).await
     }
 
     pub async fn get_backfill_state(&self) -> StorageResult<Option<String>> {

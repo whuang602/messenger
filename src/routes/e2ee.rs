@@ -59,8 +59,7 @@ pub struct E2eeBundlesResponse {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RegisterDeviceRequest {
-    #[serde(default)]
-    device_id: Option<Uuid>,
+    device_id: Uuid,
     label: String,
     sign_pub: String,
     dh_pub: String,
@@ -265,13 +264,10 @@ pub(super) async fn register_device(
     Json(req): Json<RegisterDeviceRequest>,
 ) -> Result<(StatusCode, Json<UserDevice>), AppError> {
     state.check_e2ee_write_rate_limit(auth.user.id)?;
-    let device_id = match req.device_id {
-        Some(id) if id.is_nil() => {
-            return Err(AppError::BadRequest("device_id cannot be nil".into()));
-        }
-        Some(id) => id,
-        None => Uuid::new_v4(),
-    };
+    if req.device_id.is_nil() {
+        return Err(AppError::BadRequest("device_id cannot be nil".into()));
+    }
+    let device_id = req.device_id;
     let label = sanitize_device_label(&req.label).map_err(AppError::BadRequest)?;
     let sign_pub =
         validate_p256_public_key_b64(&req.sign_pub, "sign_pub").map_err(AppError::BadRequest)?;
@@ -311,6 +307,24 @@ pub(super) async fn list_my_devices(
         .list_user_devices(auth.user.id, query.include_revoked)
         .await?;
     Ok(Json(E2eeDevicesResponse { devices }))
+}
+
+/// `GET /api/v1/e2ee/devices/{device_id}`
+///
+/// Looks up a single public E2EE device record by ID (including soft-revoked devices)
+/// so peers can verify signatures on historical envelopes sent before a device was revoked.
+pub(super) async fn get_device(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(device_id): Path<Uuid>,
+) -> Result<Json<UserDevice>, AppError> {
+    state.acquire_e2ee_bundle_rate_limit_slot(auth.user.id)?;
+    let device = state
+        .store
+        .get_user_device(device_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("device not found".into()))?;
+    Ok(Json(device))
 }
 
 /// `DELETE /api/v1/e2ee/devices/{device_id}`
@@ -521,6 +535,8 @@ pub(super) async fn list_conversation_envelopes(
         None => DEFAULT_ENVELOPES_LIMIT,
     };
 
+    state.acquire_e2ee_bundle_rate_limit_slot(auth.user.id)?;
+
     let mut envelopes = state
         .store
         .list_conversation_e2ee_envelopes_for_device(
@@ -589,6 +605,7 @@ pub(super) async fn get_backup(
     State(state): State<AppState>,
     auth: AuthContext,
 ) -> Result<Json<E2eeBackupResponse>, AppError> {
+    state.acquire_e2ee_backup_rate_limit_slot(auth.user.id)?;
     let backup = state
         .store
         .get_user_key_backup(auth.user.id)

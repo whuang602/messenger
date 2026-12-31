@@ -56,7 +56,9 @@ const HTTP_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Body limit for `PUT /api/v1/e2ee/backup` (2 MiB raw ciphertext ≈ 2.67 MiB base64 + JSON framing).
 const E2EE_BACKUP_HTTP_BODY_LIMIT: usize = 3 * 1024 * 1024;
 /// Body limit for `POST .../e2ee/epochs` and `POST .../e2ee/envelopes` (up to 2,048 envelopes).
-const E2EE_ENVELOPES_HTTP_BODY_LIMIT: usize = 1024 * 1024;
+const E2EE_ENVELOPES_HTTP_BODY_LIMIT: usize = 2 * 1024 * 1024;
+/// Body limit for `POST /api/v1/messages` (accommodates 32 KiB worst-case JSON-escaped E2EE bodies).
+const MESSAGE_HTTP_BODY_LIMIT: usize = 128 * 1024;
 
 const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 const TLS_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
@@ -112,7 +114,10 @@ pub fn build_router_with_options(
             "/api/v1/e2ee/devices",
             post(e2ee::register_device).get(e2ee::list_my_devices),
         )
-        .route("/api/v1/e2ee/devices/{device_id}", delete(e2ee::revoke_device))
+        .route(
+            "/api/v1/e2ee/devices/{device_id}",
+            get(e2ee::get_device).delete(e2ee::revoke_device),
+        )
         .route(
             "/api/v1/e2ee/backup",
             put(e2ee::put_backup)
@@ -177,7 +182,10 @@ pub fn build_router_with_options(
             "/api/v1/attachments/{id}",
             get(attachments::download_attachment),
         )
-        .route("/api/v1/messages", post(messages::send_message_http))
+        .route(
+            "/api/v1/messages",
+            post(messages::send_message_http).layer(DefaultBodyLimit::max(MESSAGE_HTTP_BODY_LIMIT)),
+        )
         .route(
             "/api/v1/storage/validation",
             get(admin::get_storage_validation),

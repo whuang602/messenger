@@ -5,6 +5,10 @@ ALTER TABLE conversations
     ADD COLUMN IF NOT EXISTS current_e2ee_epoch INT NOT NULL DEFAULT 0
     CHECK (current_e2ee_epoch >= 0);
 
+ALTER TABLE conversation_members
+    ADD COLUMN IF NOT EXISTS min_e2ee_epoch INT NOT NULL DEFAULT 1
+    CHECK (min_e2ee_epoch >= 1);
+
 CREATE TABLE IF NOT EXISTS user_identities (
     user_id      UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     identity_pub TEXT NOT NULL,
@@ -30,7 +34,7 @@ CREATE TABLE IF NOT EXISTS conversation_key_envelopes (
     conversation_id  UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     epoch            INT NOT NULL CHECK (epoch > 0),
     target_device_id UUID NOT NULL REFERENCES user_devices(device_id) ON DELETE CASCADE,
-    sender_device_id UUID NOT NULL REFERENCES user_devices(device_id) ON DELETE CASCADE,
+    sender_device_id UUID NOT NULL REFERENCES user_devices(device_id) ON DELETE RESTRICT,
     ephemeral_pub    TEXT NOT NULL,
     wrapped_key      TEXT NOT NULL,
     signature        TEXT NOT NULL,
@@ -40,6 +44,12 @@ CREATE TABLE IF NOT EXISTS conversation_key_envelopes (
 
 CREATE INDEX IF NOT EXISTS idx_conv_key_envelopes_target
     ON conversation_key_envelopes (conversation_id, target_device_id, epoch ASC);
+
+CREATE INDEX IF NOT EXISTS idx_conv_key_envelopes_target_dev
+    ON conversation_key_envelopes (target_device_id);
+
+CREATE INDEX IF NOT EXISTS idx_conv_key_envelopes_sender_dev
+    ON conversation_key_envelopes (sender_device_id);
 
 CREATE TABLE IF NOT EXISTS user_key_backups (
     user_id    UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

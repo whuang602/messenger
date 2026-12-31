@@ -41,6 +41,8 @@ impl MirroredStore {
                 .enqueue_mirror_write(MirrorWrite::PutUserIdentity {
                     identity: result.identity.clone(),
                     revoked_devices: result.revoked_devices.clone(),
+                    evicted_device_ids: result.evicted_device_ids.clone(),
+                    evicted_envelopes: result.evicted_envelopes.clone(),
                     delete_backup: result.deleted_backup,
                 })
                 .await;
@@ -85,24 +87,28 @@ impl MirroredStore {
         detached(async move {
             let _lock = this.lock_user(device.user_id).await;
             let t0 = Instant::now();
-            let created = this.postgres.register_user_device(&device).await?;
+            let reg = this.postgres.register_user_device(&device).await?;
             let pg_elapsed = t0.elapsed();
 
             let pending = this
-                .enqueue_mirror_write(MirrorWrite::PutUserDevice(created.clone()))
+                .enqueue_mirror_write(MirrorWrite::PutUserDevice {
+                    device: reg.device.clone(),
+                    evicted_device_ids: reg.evicted_device_ids,
+                    evicted_envelopes: reg.evicted_envelopes,
+                })
                 .await;
             drop(_lock);
 
             if let Some(pending) = pending {
                 this.finish_mirror_write(
                     "register_user_device",
-                    created.device_id.to_string(),
+                    reg.device.device_id.to_string(),
                     pg_elapsed,
                     pending,
                 )
                 .await;
             }
-            Ok(created)
+            Ok(reg.device)
         })
         .await
     }
@@ -185,8 +191,12 @@ impl MirroredStore {
 
             let pending = match &updated {
                 Some(dev) => {
-                    this.enqueue_mirror_write(MirrorWrite::PutUserDevice(dev.clone()))
-                        .await
+                    this.enqueue_mirror_write(MirrorWrite::PutUserDevice {
+                        device: dev.clone(),
+                        evicted_device_ids: Vec::new(),
+                        evicted_envelopes: Vec::new(),
+                    })
+                    .await
                 }
                 None => None,
             };
@@ -339,6 +349,7 @@ impl MirroredStore {
                 ops::list_conversation_e2ee_envelopes_for_device(
                     engine,
                     conversation_id,
+                    actor_id,
                     target_device_id,
                     after_epoch,
                     limit,
@@ -399,9 +410,12 @@ impl MirroredStore {
                 .custom_db
                 .read_timed(move |engine| ops::get_user_key_backup(engine, user_id))
                 .await;
-            if let Ok(ref custom_val) = custom_res
-                && *custom_val != pg_val
-            {
+            let needs_retry = match &custom_res {
+                Ok(custom_val) => *custom_val != pg_val,
+                // Retry once after flush on transient two-key torn reads (PR33-M5).
+                Err(_) => true,
+            };
+            if needs_retry {
                 let _ = self.custom_db.flush().await;
                 let (retry_res, retry_elapsed) = self
                     .custom_db

@@ -236,6 +236,9 @@ pub(crate) fn is_disallowed_label_char(c: char) -> bool {
                 | '\u{FFA0}'
                 // BOM / Zero-Width No-Break Space
                 | '\u{FEFF}'
+                // Unicode Tags and Variation Selectors Supplement (invisible spoofing chars)
+                | '\u{E0000}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}'
         )
 }
 
@@ -492,11 +495,17 @@ pub struct ReadCursor {
     pub last_read_seq: i64,
 }
 
+fn default_min_e2ee_epoch() -> i32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberVisibility {
     pub conversation_id: Uuid,
     pub user_id: Uuid,
     pub visible_from_seq: i64,
+    #[serde(default = "default_min_e2ee_epoch")]
+    pub min_e2ee_epoch: i32,
 }
 
 /// API projection of a [`Conversation`] enriched with caller-specific read state

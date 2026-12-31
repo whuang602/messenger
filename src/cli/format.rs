@@ -249,15 +249,25 @@ pub fn format_conversations(
                 } else {
                     String::new()
                 };
-                let cleaned = sanitize_terminal_text(&msg.body, false);
-                let flat: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+                let is_e2ee = msg.content_type == crate::models::E2EE_MESSAGE_CONTENT_TYPE;
+                let flat = if is_e2ee {
+                    "[encrypted message]".to_string()
+                } else {
+                    let cleaned = sanitize_terminal_text(&msg.body, false);
+                    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+                };
                 let display = match &msg.attachment {
                     Some(att) => {
-                        let name = sanitize_terminal_text(&att.filename, false);
-                        if flat.is_empty() {
-                            format!("[image: {name}]")
+                        let tag = if att.content_type == "application/octet-stream" || is_e2ee {
+                            "[encrypted attachment]".to_string()
                         } else {
-                            format!("[image: {name}] {flat}")
+                            let name = sanitize_terminal_text(&att.filename, false);
+                            format!("[image: {name}]")
+                        };
+                        if flat.is_empty() || (is_e2ee && att.content_type == "application/octet-stream") {
+                            tag
+                        } else {
+                            format!("{tag} {flat}")
                         }
                     }
                     None => flat,
@@ -512,13 +522,22 @@ pub fn format_message_line(
 }
 
 pub(crate) fn render_message_body(msg: &Message, allow_newlines: bool) -> String {
-    let safe_body = sanitize_terminal_text(&msg.body, allow_newlines);
+    let is_e2ee = msg.content_type == crate::models::E2EE_MESSAGE_CONTENT_TYPE;
+    let safe_body = if is_e2ee {
+        "[encrypted message]".to_string()
+    } else {
+        sanitize_terminal_text(&msg.body, allow_newlines)
+    };
     match &msg.attachment {
         Some(att) => {
-            let name = sanitize_terminal_text(&att.filename, false);
             let size = format_bytes(u64::try_from(att.byte_size).ok());
-            let tag = format!("[image: {name} ({size}) id={}]", att.id);
-            if safe_body.is_empty() {
+            let tag = if att.content_type == "application/octet-stream" || is_e2ee {
+                format!("[encrypted attachment ({size}) id={}]", att.id)
+            } else {
+                let name = sanitize_terminal_text(&att.filename, false);
+                format!("[image: {name} ({size}) id={}]", att.id)
+            };
+            if safe_body.is_empty() || (is_e2ee && att.content_type == "application/octet-stream") {
                 tag
             } else {
                 format!("{tag} {safe_body}")
@@ -1011,5 +1030,75 @@ mod tests {
         assert!(admin_out.contains(&uid.to_string()));
         assert!(admin_out.contains("Revoked sessions:        3"));
         assert!(admin_out.contains("Disconnected WebSockets: 2"));
+    }
+
+    #[test]
+    fn renders_e2ee_message_and_encrypted_attachment_placeholders() {
+        use crate::models::{AttachmentMeta, Conversation, ConversationKind, ConversationSummary, E2EE_MESSAGE_CONTENT_TYPE, Message, utc_now_micros};
+
+        let now = utc_now_micros();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let conv_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        let users = HashMap::from([(alice, "alice".to_string()), (bob, "bob".to_string())]);
+
+        let e2ee_msg = Message {
+            id: Uuid::new_v4(),
+            conversation_id: conv_id,
+            seq: 1,
+            sender_id: alice,
+            recipient_id: Some(bob),
+            content_type: E2EE_MESSAGE_CONTENT_TYPE.into(),
+            body: r#"{"v":1,"epoch":1,"nonce":"AAAA","ct":"RAW_CIPHERTEXT_SHOULD_NOT_DISPLAY"}"#.into(),
+            attachment: None,
+            created_at: now,
+            delivered_at: None,
+        };
+        let rendered_line = format_message_line_for(&e2ee_msg, bob, &users, false);
+        assert!(rendered_line.contains("[encrypted message]"));
+        assert!(!rendered_line.contains("RAW_CIPHERTEXT_SHOULD_NOT_DISPLAY"));
+
+        let e2ee_att_msg = Message {
+            attachment: Some(AttachmentMeta {
+                id: att_id,
+                conversation_id: conv_id,
+                uploader_id: alice,
+                content_type: "application/octet-stream".into(),
+                filename: "encrypted.bin".into(),
+                byte_size: 4096,
+                sha256: "00".repeat(32),
+                created_at: now,
+            }),
+            ..e2ee_msg.clone()
+        };
+        let rendered_att = format_message_line_for(&e2ee_att_msg, bob, &users, false);
+        assert!(rendered_att.contains("[encrypted attachment"));
+        assert!(!rendered_att.contains("[image:"));
+        assert!(!rendered_att.contains("RAW_CIPHERTEXT_SHOULD_NOT_DISPLAY"));
+
+        let table = format_conversations(
+            &[ConversationSummary {
+                conversation: Conversation {
+                    id: conv_id,
+                    kind: ConversationKind::Direct,
+                    direct_key: Some(format!("{alice}:{bob}")),
+                    name: None,
+                    creator_id: None,
+                    share_history_with_new_members: false,
+                    current_e2ee_epoch: 1,
+                    members: vec![alice, bob],
+                    last_seq: 1,
+                    created_at: now,
+                },
+                last_read_seq: 0,
+                unread_count: 1,
+                last_message: Some(e2ee_msg),
+            }],
+            bob,
+            &users,
+        );
+        assert!(table.contains("[encrypted message]"));
+        assert!(!table.contains("RAW_CIPHERTEXT_SHOULD_NOT_DISPLAY"));
     }
 }

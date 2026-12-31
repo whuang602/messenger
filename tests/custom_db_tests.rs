@@ -896,7 +896,7 @@ async fn custom_db_group_lifecycle_and_member_cleanup() {
         let mut without_bob = renamed.clone();
         without_bob.members.retain(|&id| id != bob.id);
         store
-            .remove_conversation_member(without_bob.clone(), bob.id)
+            .remove_conversation_member(without_bob.clone(), bob.id, Vec::new())
             .await
             .unwrap();
 
@@ -1021,7 +1021,7 @@ async fn group_history_visibility_and_member_cutoff_persistence() {
         with_charlie.members.push(charlie.id);
         with_charlie.members.sort();
         store
-            .add_conversation_member(with_charlie.clone(), charlie.id, 3)
+            .add_conversation_member(with_charlie.clone(), charlie.id, 3, 1)
             .await
             .unwrap();
 
@@ -1109,7 +1109,7 @@ async fn group_history_visibility_and_member_cutoff_persistence() {
         let mut without_charlie = store.get_conversation(group.id).await.unwrap().unwrap();
         without_charlie.members.retain(|&id| id != charlie.id);
         store
-            .remove_conversation_member(without_charlie.clone(), charlie.id)
+            .remove_conversation_member(without_charlie.clone(), charlie.id, Vec::new())
             .await
             .unwrap();
         assert_eq!(
@@ -1133,7 +1133,7 @@ async fn group_history_visibility_and_member_cutoff_persistence() {
         readded.members.push(charlie.id);
         readded.members.sort();
         store
-            .add_conversation_member(readded.clone(), charlie.id, 0)
+            .add_conversation_member(readded.clone(), charlie.id, 0, 1)
             .await
             .unwrap();
 
@@ -2423,7 +2423,7 @@ async fn e2ee_custom_db_persistence_reopen_and_monotonic_epoch() {
         );
         assert_eq!(
             store
-                .list_conversation_e2ee_envelopes_for_device(conv_id, dev_id, 0, 200)
+                .list_conversation_e2ee_envelopes_for_device(conv_id, alice_id, dev_id, 0, 200)
                 .await
                 .unwrap(),
             vec![env]
@@ -2431,7 +2431,7 @@ async fn e2ee_custom_db_persistence_reopen_and_monotonic_epoch() {
         assert_eq!(store.get_user_key_backup(alice_id).await.unwrap(), Some(backup));
 
         // Atomic identity reset revokes device and deletes backup in one WriteBatch.
-        let mut revoked_dev = device;
+        let mut revoked_dev = device.clone();
         revoked_dev.revoked_at = Some(now);
         let reset_id = UserIdentity {
             user_id: alice_id,
@@ -2447,9 +2447,26 @@ async fn e2ee_custom_db_persistence_reopen_and_monotonic_epoch() {
         assert!(store.list_user_devices(alice_id, false).await.unwrap().is_empty());
         assert_eq!(
             store.list_user_devices(alice_id, true).await.unwrap(),
-            vec![revoked_dev]
+            vec![revoked_dev.clone()]
         );
         assert_eq!(store.get_user_key_backup(alice_id).await.unwrap(), None);
+
+        // Stale unrevoked write must never clear revoked_at (PR33-L4).
+        store.put_user_device(device).await.unwrap();
+        assert_eq!(
+            store.get_user_device(dev_id).await.unwrap(),
+            Some(revoked_dev)
+        );
+
+        // purge_all_non_meta_keys preserves meta:* keys while clearing data keys (PR33-M5).
+        store.set_backfill_state("in_progress").await.unwrap();
+        let purged = store.purge_all_non_meta_keys().await.unwrap();
+        assert!(purged > 0);
+        assert_eq!(
+            store.get_backfill_state().await.unwrap().as_deref(),
+            Some("in_progress")
+        );
+        assert_eq!(store.get_user_identity(alice_id).await.unwrap(), None);
         store.shutdown().await;
     }
 }

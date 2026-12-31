@@ -73,9 +73,14 @@ impl AppState {
                 "message caption cannot be whitespace or invisible characters only".into(),
             ));
         }
-        let max_body_bytes = if input.content_type.as_deref().map(str::trim)
-            == Some(E2EE_MESSAGE_CONTENT_TYPE)
-        {
+        let is_e2ee =
+            input.content_type.as_deref().map(str::trim) == Some(E2EE_MESSAGE_CONTENT_TYPE);
+        if is_e2ee && !input.body.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            return Err(AppError::BadRequest(
+                "E2EE message body must contain printable ASCII characters only".into(),
+            ));
+        }
+        let max_body_bytes = if is_e2ee {
             MAX_E2EE_MESSAGE_BYTES
         } else {
             MAX_MESSAGE_BYTES

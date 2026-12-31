@@ -323,9 +323,13 @@ impl MirroredStore {
             }
         }
         // Check for orphaned `e2ee_bak_data:{user_id}` blobs in `db-engine` with no PG row (MEDIUM-3).
+        // Point-recheck live PostgreSQL before flagging so a concurrent backup upload between
+        // the PG list and custom_db key scan never produces a false positive (PR33-L4).
         let pg_bak_user_ids: BTreeSet<Uuid> = pg_bak_metas.iter().map(|m| m.user_id).collect();
         for data_user_id in self.custom_db.list_all_e2ee_backup_data_keys().await? {
-            if !pg_bak_user_ids.contains(&data_user_id) {
+            if !pg_bak_user_ids.contains(&data_user_id)
+                && self.postgres.get_user_key_backup(data_user_id).await?.is_none()
+            {
                 discrepancies.push(AuditDiscrepancy {
                     entity_type: "e2ee_backup".into(),
                     entity_id: data_user_id.to_string(),
@@ -461,7 +465,9 @@ impl MirroredStore {
             }
         }
         for indexed_dev_id in self.custom_db.list_all_e2ee_dev_by_id_keys().await? {
-            if !pg_device_id_set.contains(&indexed_dev_id) {
+            if !pg_device_id_set.contains(&indexed_dev_id)
+                && self.postgres.get_user_device(indexed_dev_id).await?.is_none()
+            {
                 out.push(AuditDiscrepancy {
                     entity_type: "e2ee_dev_by_id_index".into(),
                     entity_id: indexed_dev_id.to_string(),

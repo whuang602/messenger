@@ -130,7 +130,11 @@ impl MirroredStore {
         match backfill_state.as_deref() {
             Some("complete") => return Ok(BackfillSummary::skipped()),
             Some("in_progress") => {
-                tracing::warn!("resuming interrupted startup backfill from postgres");
+                let purged = self.custom_db.purge_all_non_meta_keys().await?;
+                tracing::warn!(
+                    purged_keys = purged,
+                    "resuming interrupted startup backfill from postgres after purging stale partial keys"
+                );
             }
             _ => {
                 let existing_users = self.custom_db.list_users().await?;
@@ -173,6 +177,10 @@ impl MirroredStore {
             && e2ee_backup_ids.is_empty()
         {
             tx.commit().await?;
+            if backfill_state.as_deref() == Some("in_progress") {
+                self.custom_db.set_backfill_state("complete").await?;
+                self.custom_db.flush().await?;
+            }
             return Ok(BackfillSummary {
                 skipped: false,
                 users: 0,

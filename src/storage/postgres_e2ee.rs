@@ -7,20 +7,128 @@ use uuid::Uuid;
 use crate::models::{
     Conversation, ConversationKeyEnvelope, ConversationKind, MAX_ACTIVE_DEVICES_PER_USER,
     MAX_TOTAL_DEVICES_PER_USER, NewKeyEnvelope, UserDevice, UserE2eeBundle, UserIdentity,
-    UserKeyBackup, UserKeyBackupMeta, sha256_hex,
+    UserKeyBackup, UserKeyBackupMeta, verify_device_root_signature,
 };
 use crate::storage::postgres::PostgresStore;
 use crate::storage::{
-    BackupUpsertResult, EpochRotationResult, IdentityUpsertResult, StorageError, StorageResult,
+    BackupUpsertResult, DeviceRegisterResult, EpochRotationResult, IdentityUpsertResult,
+    StorageError, StorageResult,
 };
+
+/// Evicts up to `limit` oldest soft-revoked devices belonging to `user_id` that are
+/// NOT referenced as `sender_device_id` in `conversation_key_envelopes`, returning
+/// `(evicted_device_ids, evicted_envelopes)` so PostgreSQL and `db-engine` stay 100% in sync.
+///
+/// Must be called while holding `users WHERE id = $1 FOR UPDATE`.
+async fn evict_unreferenced_revoked_devices(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    limit: i64,
+) -> StorageResult<(Vec<Uuid>, Vec<(Uuid, i32, Uuid)>)> {
+    if limit <= 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    // Select oldest candidate device IDs without locking first, then lock them in
+    // strictly ascending `device_id` order so `user_devices` lock order is globally
+    // acyclic with `insert_conversation_e2ee_envelopes` and `create_conversation_e2ee_epoch`.
+    let candidate_rows = sqlx::query(
+        "SELECT d.device_id
+         FROM user_devices d
+         WHERE d.user_id = $1
+           AND d.revoked_at IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM conversation_key_envelopes e
+               WHERE e.sender_device_id = d.device_id
+           )
+         ORDER BY d.revoked_at ASC, d.created_at ASC, d.device_id ASC
+         LIMIT $2",
+    )
+    .bind(user_id)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let candidate_ids: Vec<Uuid> = candidate_rows
+        .into_iter()
+        .map(|r| r.get("device_id"))
+        .collect();
+    if candidate_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let doomed_rows = sqlx::query(
+        "SELECT d.device_id
+         FROM user_devices d
+         WHERE d.device_id = ANY($1)
+           AND d.user_id = $2
+           AND d.revoked_at IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM conversation_key_envelopes e
+               WHERE e.sender_device_id = d.device_id
+           )
+         ORDER BY d.device_id ASC
+         FOR UPDATE",
+    )
+    .bind(&candidate_ids)
+    .bind(user_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let evicted_device_ids: Vec<Uuid> = doomed_rows.into_iter().map(|r| r.get("device_id")).collect();
+    if evicted_device_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    // Explicitly pre-lock and delete envelopes targeting the evicted revoked devices in
+    // deterministic primary-key order `(conversation_id, epoch, target_device_id)` so
+    // concurrent `remove_conversation_member` purges cannot deadlock, and capture exact
+    // deleted keys for `db-engine` mirror parity (PG would otherwise CASCADE them).
+    let env_rows = sqlx::query(
+        "WITH locked AS MATERIALIZED (
+             SELECT conversation_id, epoch, target_device_id
+             FROM conversation_key_envelopes
+             WHERE target_device_id = ANY($1)
+             ORDER BY conversation_id ASC, epoch ASC, target_device_id ASC
+             FOR UPDATE
+         )
+         DELETE FROM conversation_key_envelopes e
+         USING locked l
+         WHERE e.conversation_id = l.conversation_id
+           AND e.epoch = l.epoch
+           AND e.target_device_id = l.target_device_id
+         RETURNING e.conversation_id, e.epoch, e.target_device_id",
+    )
+    .bind(&evicted_device_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    let evicted_envelopes: Vec<(Uuid, i32, Uuid)> = env_rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.get("conversation_id"),
+                r.get("epoch"),
+                r.get("target_device_id"),
+            )
+        })
+        .collect();
+
+    sqlx::query("DELETE FROM user_devices WHERE device_id = ANY($1)")
+        .bind(&evicted_device_ids)
+        .execute(&mut **tx)
+        .await?;
+
+    Ok((evicted_device_ids, evicted_envelopes))
+}
 
 impl PostgresStore {
     // ---- Root Identities ----
 
     /// Publishes or (when `reset == true`) replaces a user's E2EE Root Identity public key.
     ///
-    /// On a reset, atomically revokes all active devices owned by `user_id` and deletes
-    /// any stale Recovery Key backup in the same transaction.
+    /// On a reset, atomically soft-revokes all active devices owned by `user_id` (preserving
+    /// audit history; unreferenced revoked devices are evicted lazily on subsequent
+    /// `register_user_device` calls when capacity is reached) and deletes any stale Recovery
+    /// Key backup in the same transaction.
     pub async fn upsert_user_identity(
         &self,
         user_id: Uuid,
@@ -72,6 +180,8 @@ impl PostgresStore {
                     },
                     created: true,
                     revoked_devices: Vec::new(),
+                    evicted_device_ids: Vec::new(),
+                    evicted_envelopes: Vec::new(),
                     deleted_backup: false,
                 })
             }
@@ -81,6 +191,8 @@ impl PostgresStore {
                     identity: current,
                     created: false,
                     revoked_devices: Vec::new(),
+                    evicted_device_ids: Vec::new(),
+                    evicted_envelopes: Vec::new(),
                     deleted_backup: false,
                 })
             }
@@ -149,6 +261,8 @@ impl PostgresStore {
                     },
                     created: false,
                     revoked_devices,
+                    evicted_device_ids: Vec::new(),
+                    evicted_envelopes: Vec::new(),
                     deleted_backup: deleted.rows_affected() > 0,
                 })
             }
@@ -193,7 +307,10 @@ impl PostgresStore {
 
     // ---- Cross-Signed Devices & Public Bundles ----
 
-    pub async fn register_user_device(&self, device: &UserDevice) -> StorageResult<UserDevice> {
+    pub async fn register_user_device(
+        &self,
+        device: &UserDevice,
+    ) -> StorageResult<DeviceRegisterResult> {
         let mut tx = self.pool().begin().await?;
 
         let user_exists = sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
@@ -205,16 +322,33 @@ impl PostgresStore {
             return Err(StorageError::NotFound("user not found".into()));
         }
 
-        let has_identity =
-            sqlx::query("SELECT user_id FROM user_identities WHERE user_id = $1")
-                .bind(device.user_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if has_identity.is_none() {
+        let identity_row = sqlx::query(
+            "SELECT identity_pub FROM user_identities WHERE user_id = $1",
+        )
+        .bind(device.user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(identity_row) = identity_row else {
             tx.rollback().await?;
             return Err(StorageError::InvalidInput(
                 "publish an E2EE identity key before registering a device".into(),
             ));
+        };
+        let identity_pub: String = identity_row.get("identity_pub");
+
+        // Verify the ECDSA P-256 `root_signature` server-side against the published
+        // Root Identity public key so a compromised session token alone cannot forge
+        // cross-signed devices or exhaust device slots (PR33-H3).
+        if let Err(err) = verify_device_root_signature(
+            &identity_pub,
+            device.user_id,
+            device.device_id,
+            &device.sign_pub,
+            &device.dh_pub,
+            &device.root_signature,
+        ) {
+            tx.rollback().await?;
+            return Err(StorageError::InvalidInput(err));
         }
 
         let counts = sqlx::query(
@@ -235,12 +369,38 @@ impl PostgresStore {
                 "maximum active E2EE devices limit ({MAX_ACTIVE_DEVICES_PER_USER}) reached; revoke an unused device first"
             )));
         }
-        if total >= MAX_TOTAL_DEVICES_PER_USER as i64 {
+
+        // Reject duplicate `device_id` BEFORE evicting revoked rows so a caller at the
+        // 128-device cap can never resurrect an evicted revoked `device_id` (and keeps
+        // 409 Conflict behavior consistent across all device counts).
+        let already_exists = sqlx::query("SELECT 1 FROM user_devices WHERE device_id = $1")
+            .bind(device.device_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        if already_exists {
             tx.rollback().await?;
-            return Err(StorageError::InvalidInput(format!(
-                "maximum total E2EE devices limit ({MAX_TOTAL_DEVICES_PER_USER}) reached"
-            )));
+            return Err(StorageError::AlreadyExists(
+                "device_id already exists".into(),
+            ));
         }
+
+        // Reclaim oldest unreferenced soft-revoked devices when approaching the total cap
+        // so normal device churn never permanently locks out a user (PR33-H3).
+        let (evicted_device_ids, evicted_envelopes) = if total >= MAX_TOTAL_DEVICES_PER_USER as i64 {
+            let needed = total - MAX_TOTAL_DEVICES_PER_USER as i64 + 1;
+            let (evicted_ids, evicted_envs) =
+                evict_unreferenced_revoked_devices(&mut tx, device.user_id, needed).await?;
+            if total - evicted_ids.len() as i64 >= MAX_TOTAL_DEVICES_PER_USER as i64 {
+                tx.rollback().await?;
+                return Err(StorageError::InvalidInput(format!(
+                    "maximum total E2EE devices limit ({MAX_TOTAL_DEVICES_PER_USER}) reached"
+                )));
+            }
+            (evicted_ids, evicted_envs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let insert_res = sqlx::query(
             "INSERT INTO user_devices (device_id, user_id, label, sign_pub, dh_pub, root_signature, created_at, revoked_at)
@@ -260,7 +420,11 @@ impl PostgresStore {
         match insert_res {
             Ok(_) => {
                 tx.commit().await?;
-                Ok(device.clone())
+                Ok(DeviceRegisterResult {
+                    device: device.clone(),
+                    evicted_device_ids,
+                    evicted_envelopes,
+                })
             }
             Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
                 let _ = tx.rollback().await;
@@ -316,8 +480,9 @@ impl PostgresStore {
         Ok(rows.into_iter().map(row_to_user_device).collect())
     }
 
-    /// Fetches public E2EE bundles (root identity + active devices) for a batch of
-    /// users inside a single `REPEATABLE READ READ ONLY` snapshot, sorted by `user_id`.
+    /// Fetches public E2EE bundles (root identity + active devices) for existing users in
+    /// `user_ids` inside a single `REPEATABLE READ READ ONLY` snapshot, sorted by `user_id`.
+    /// Unknown user IDs are omitted (consistent with `GET /api/v1/e2ee/users/{id}/bundle`).
     pub async fn list_users_e2ee_bundles(
         &self,
         user_ids: &[Uuid],
@@ -331,13 +496,28 @@ impl PostgresStore {
 
         let mut tx = self.begin_repeatable_read_tx().await?;
 
+        let existing_users: Vec<Uuid> = sqlx::query(
+            "SELECT id FROM users WHERE id = ANY($1) ORDER BY id ASC",
+        )
+        .bind(&sorted)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|r| r.get("id"))
+        .collect();
+
+        if existing_users.is_empty() {
+            tx.commit().await?;
+            return Ok(Vec::new());
+        }
+
         let id_rows = sqlx::query(
             "SELECT user_id, identity_pub, created_at, updated_at
              FROM user_identities
              WHERE user_id = ANY($1)
              ORDER BY user_id ASC",
         )
-        .bind(&sorted)
+        .bind(&existing_users)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -347,7 +527,7 @@ impl PostgresStore {
              WHERE user_id = ANY($1) AND revoked_at IS NULL
              ORDER BY created_at ASC, device_id ASC",
         )
-        .bind(&sorted)
+        .bind(&existing_users)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -363,7 +543,7 @@ impl PostgresStore {
             devices_by_user.entry(dev.user_id).or_default().push(dev);
         }
 
-        Ok(sorted
+        Ok(existing_users
             .into_iter()
             .map(|user_id| UserE2eeBundle {
                 user_id,
@@ -449,7 +629,10 @@ impl PostgresStore {
 
     /// Atomically advances a conversation's `current_e2ee_epoch` from
     /// `expected_current_epoch` to `expected_current_epoch + 1` under a `FOR UPDATE`
-    /// conversation lock, validating membership, active devices, and history visibility.
+    /// conversation lock, enforcing:
+    /// - complete active-device coverage across all current members (PR33-H5),
+    /// - deterministic lock order `conversations -> users (FOR SHARE) -> user_devices (FOR SHARE)`,
+    /// - per-member `min_e2ee_epoch` pre-join history protection (PR33-H4).
     #[allow(clippy::too_many_arguments)]
     pub async fn create_conversation_e2ee_epoch(
         &self,
@@ -491,7 +674,7 @@ impl PostgresStore {
         };
 
         let member_rows = sqlx::query(
-            "SELECT user_id, visible_from_seq
+            "SELECT user_id, min_e2ee_epoch
              FROM conversation_members
              WHERE conversation_id = $1
              ORDER BY user_id ASC",
@@ -501,16 +684,16 @@ impl PostgresStore {
         .await?;
 
         let mut members: Vec<Uuid> = Vec::with_capacity(member_rows.len());
-        let mut visible_from_by_user: HashMap<Uuid, i64> = HashMap::with_capacity(member_rows.len());
+        let mut min_epoch_by_user: HashMap<Uuid, i32> = HashMap::with_capacity(member_rows.len());
         for r in member_rows {
             let uid: Uuid = r.get("user_id");
-            let vis: i64 = r.get("visible_from_seq");
+            let min_ep: i32 = r.get("min_e2ee_epoch");
             members.push(uid);
-            visible_from_by_user.insert(uid, vis);
+            min_epoch_by_user.insert(uid, min_ep);
         }
         members.sort();
 
-        if !visible_from_by_user.contains_key(&actor_id) {
+        if !min_epoch_by_user.contains_key(&actor_id) {
             tx.rollback().await?;
             return Err(StorageError::Forbidden(
                 "you are not a member of this conversation".into(),
@@ -529,36 +712,35 @@ impl PostgresStore {
             StorageError::InvalidInput("conversation E2EE epoch overflow".into())
         })?;
 
-        // Lock all referenced devices (sender + targets) in deterministic device_id order
-        // with `FOR SHARE` so a concurrent `revoke_user_device` or identity reset cannot
-        // commit between our active check and envelope insertion (MEDIUM-1).
-        let mut all_device_ids: Vec<Uuid> = new_epoch_envelopes
-            .iter()
-            .chain(historical_envelopes.iter())
-            .map(|e| e.target_device_id)
-            .chain(std::iter::once(sender_device_id))
-            .collect();
-        all_device_ids.sort();
-        all_device_ids.dedup();
+        // Lock all current member `users` rows in ascending UUID order `FOR SHARE` so no
+        // concurrent `register_user_device`, `revoke_user_device`, or `upsert_user_identity`
+        // can mutate the active device set between reading it and committing this epoch
+        // (strictly acyclic lock order: `conversations -> users -> user_devices`, PR33-H5).
+        sqlx::query(
+            "SELECT id FROM users WHERE id = ANY($1) ORDER BY id ASC FOR SHARE",
+        )
+        .bind(&members)
+        .fetch_all(&mut *tx)
+        .await?;
 
-        let dev_rows = sqlx::query(
-            "SELECT device_id, user_id, revoked_at
+        let active_dev_rows = sqlx::query(
+            "SELECT device_id, user_id
              FROM user_devices
-             WHERE device_id = ANY($1)
+             WHERE user_id = ANY($1) AND revoked_at IS NULL
              ORDER BY device_id ASC
              FOR SHARE",
         )
-        .bind(&all_device_ids)
+        .bind(&members)
         .fetch_all(&mut *tx)
         .await?;
-        let device_info: HashMap<Uuid, (Uuid, Option<OffsetDateTime>)> = dev_rows
+        let active_devices: HashMap<Uuid, Uuid> = active_dev_rows
             .into_iter()
-            .map(|r| (r.get("device_id"), (r.get("user_id"), r.get("revoked_at"))))
+            .map(|r| (r.get("device_id"), r.get("user_id")))
             .collect();
 
-        // Validate sender_device_id belongs to actor_id and is not revoked.
-        match device_info.get(&sender_device_id) {
-            Some(&(owner_id, None)) if owner_id == actor_id => {}
+        // Validate sender_device_id belongs to actor_id and is active.
+        match active_devices.get(&sender_device_id) {
+            Some(&owner_id) if owner_id == actor_id => {}
             _ => {
                 tx.rollback().await?;
                 return Err(StorageError::Forbidden(
@@ -568,6 +750,8 @@ impl PostgresStore {
         }
 
         let mut seen_keys: HashSet<(i32, Uuid)> = HashSet::new();
+        let mut covered_new_epoch_devices: HashSet<Uuid> =
+            HashSet::with_capacity(new_epoch_envelopes.len());
         for env in new_epoch_envelopes {
             if env.epoch != new_epoch {
                 tx.rollback().await?;
@@ -581,15 +765,23 @@ impl PostgresStore {
                     "duplicate target_device_id in new epoch envelopes".into(),
                 ));
             }
-            match device_info.get(&env.target_device_id) {
-                Some(&(owner_id, None)) if visible_from_by_user.contains_key(&owner_id) => {}
-                _ => {
-                    tx.rollback().await?;
-                    return Err(StorageError::InvalidInput(
-                        "every target_device_id must be an active device of a current conversation member".into(),
-                    ));
-                }
+            if !active_devices.contains_key(&env.target_device_id) {
+                tx.rollback().await?;
+                return Err(StorageError::InvalidInput(
+                    "every target_device_id must be an active device of a current conversation member".into(),
+                ));
             }
+            covered_new_epoch_devices.insert(env.target_device_id);
+        }
+
+        // Enforce complete active-device coverage across all current members so a
+        // malicious or stale caller cannot silently exclude a peer's device from the
+        // new epoch (PR33-H5). Stale callers receive 409 Conflict to refresh bundles.
+        if covered_new_epoch_devices.len() != active_devices.len() {
+            tx.rollback().await?;
+            return Err(StorageError::AlreadyExists(
+                "epoch rotation missing envelopes for one or more active member devices; refresh E2EE bundles and retry".into(),
+            ));
         }
 
         for env in historical_envelopes {
@@ -605,13 +797,13 @@ impl PostgresStore {
                     "duplicate (epoch, target_device_id) in historical envelopes".into(),
                 ));
             }
-            match device_info.get(&env.target_device_id) {
-                Some(&(owner_id, None)) => match visible_from_by_user.get(&owner_id) {
-                    Some(&0) => {}
+            match active_devices.get(&env.target_device_id) {
+                Some(&owner_id) => match min_epoch_by_user.get(&owner_id) {
+                    Some(&min_ep) if env.epoch >= min_ep => {}
                     Some(_) => {
                         tx.rollback().await?;
                         return Err(StorageError::Forbidden(
-                            "cannot backfill historical epoch keys for a member restricted from pre-join history".into(),
+                            "cannot backfill pre-join historical epoch keys for a restricted member".into(),
                         ));
                     }
                     None => {
@@ -621,7 +813,7 @@ impl PostgresStore {
                         ));
                     }
                 },
-                _ => {
+                None => {
                     tx.rollback().await?;
                     return Err(StorageError::InvalidInput(
                         "every target_device_id must be an active device of a current conversation member".into(),
@@ -636,18 +828,33 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
 
-        let all_envelopes: Vec<&NewKeyEnvelope> = new_epoch_envelopes
-            .iter()
-            .chain(historical_envelopes.iter())
-            .collect();
-        let inserted_envelopes = bulk_insert_envelopes(
+        let mut insert_only_envelopes: Vec<&NewKeyEnvelope> = new_epoch_envelopes.iter().collect();
+        let mut self_historical_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
+        for env in historical_envelopes {
+            if active_devices.get(&env.target_device_id) == Some(&actor_id) {
+                self_historical_envelopes.push(env);
+            } else {
+                insert_only_envelopes.push(env);
+            }
+        }
+        let mut inserted_envelopes = bulk_insert_envelopes(
             &mut tx,
             conversation_id,
             sender_device_id,
-            &all_envelopes,
+            &insert_only_envelopes,
             now,
         )
         .await?;
+        let self_upserted = bulk_upsert_self_envelopes(
+            &mut tx,
+            conversation_id,
+            actor_id,
+            sender_device_id,
+            &self_historical_envelopes,
+            now,
+        )
+        .await?;
+        inserted_envelopes.extend(self_upserted);
 
         tx.commit().await?;
 
@@ -676,6 +883,11 @@ impl PostgresStore {
 
     /// Backfills envelopes for existing epochs `1..=current_e2ee_epoch` without advancing
     /// `current_e2ee_epoch` (e.g., when a member links a new device or receives shared history).
+    ///
+    /// - Enforces per-member `min_e2ee_epoch` (PR33-H4).
+    /// - When a user backfills their own device (`target_owner == actor_id`), allows
+    ///   overwriting an existing third-party-sent envelope so a malicious peer cannot
+    ///   permanently squat a device's `(conv, epoch, target_device_id)` slot (PR33-H5).
     pub async fn insert_conversation_e2ee_envelopes(
         &self,
         conversation_id: Uuid,
@@ -705,7 +917,7 @@ impl PostgresStore {
         };
 
         let member_rows = sqlx::query(
-            "SELECT user_id, visible_from_seq
+            "SELECT user_id, min_e2ee_epoch
              FROM conversation_members
              WHERE conversation_id = $1",
         )
@@ -713,14 +925,14 @@ impl PostgresStore {
         .fetch_all(&mut *tx)
         .await?;
 
-        let visible_from_by_user: HashMap<Uuid, i64> = member_rows
+        let min_epoch_by_user: HashMap<Uuid, i32> = member_rows
             .into_iter()
-            .map(|r| (r.get("user_id"), r.get("visible_from_seq")))
+            .map(|r| (r.get("user_id"), r.get("min_e2ee_epoch")))
             .collect();
 
         // Check membership BEFORE inspecting `current_e2ee_epoch` so non-members
         // cannot probe whether a conversation has E2EE enabled (LOW-1).
-        if !visible_from_by_user.contains_key(&actor_id) {
+        if !min_epoch_by_user.contains_key(&actor_id) {
             tx.rollback().await?;
             return Err(StorageError::Forbidden(
                 "you are not a member of this conversation".into(),
@@ -768,39 +980,9 @@ impl PostgresStore {
             }
         }
 
-        // For any target member restricted from pre-join history (`visible_from_seq > 0`),
-        // only allow backfilling `(conversation_id, epoch)` if that member ALREADY holds an
-        // envelope for that exact epoch on another of their devices (HIGH-1). This allows
-        // linking a new device to already-authorized post-join epochs while blocking any
-        // attempt to leak a pre-join `current_e2ee_epoch` before the next rotation occurs.
-        let mut restricted_target_users: Vec<Uuid> = envelopes
-            .iter()
-            .filter_map(|e| device_info.get(&e.target_device_id).map(|(uid, _)| *uid))
-            .filter(|uid| visible_from_by_user.get(uid).is_some_and(|&vis| vis > 0))
-            .collect();
-        restricted_target_users.sort();
-        restricted_target_users.dedup();
-
-        let existing_restricted_user_epochs: HashSet<(i32, Uuid)> =
-            if restricted_target_users.is_empty() {
-                HashSet::new()
-            } else {
-                sqlx::query(
-                    "SELECT DISTINCT e.epoch, d.user_id
-                     FROM conversation_key_envelopes e
-                     INNER JOIN user_devices d ON d.device_id = e.target_device_id
-                     WHERE e.conversation_id = $1 AND d.user_id = ANY($2)",
-                )
-                .bind(conversation_id)
-                .bind(&restricted_target_users)
-                .fetch_all(&mut *tx)
-                .await?
-                .into_iter()
-                .map(|r| (r.get("epoch"), r.get("user_id")))
-                .collect()
-            };
-
         let mut seen_keys: HashSet<(i32, Uuid)> = HashSet::new();
+        let mut self_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
+        let mut peer_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
         for env in envelopes {
             if env.epoch < 1 || env.epoch > current_epoch {
                 tx.rollback().await?;
@@ -815,15 +997,19 @@ impl PostgresStore {
                 ));
             }
             match device_info.get(&env.target_device_id) {
-                Some(&(owner_id, None)) => match visible_from_by_user.get(&owner_id) {
-                    Some(&0) => {}
-                    Some(_) => {
-                        if !existing_restricted_user_epochs.contains(&(env.epoch, owner_id)) {
-                            tx.rollback().await?;
-                            return Err(StorageError::Forbidden(
-                                "cannot backfill pre-join or unauthorized epoch keys for a member restricted from pre-join history".into(),
-                            ));
+                Some(&(owner_id, None)) => match min_epoch_by_user.get(&owner_id) {
+                    Some(&min_ep) if env.epoch >= min_ep => {
+                        if owner_id == actor_id {
+                            self_envelopes.push(env);
+                        } else {
+                            peer_envelopes.push(env);
                         }
+                    }
+                    Some(_) => {
+                        tx.rollback().await?;
+                        return Err(StorageError::Forbidden(
+                            "cannot backfill pre-join or unauthorized epoch keys for a member restricted from pre-join history".into(),
+                        ));
                     }
                     None => {
                         tx.rollback().await?;
@@ -841,22 +1027,32 @@ impl PostgresStore {
             }
         }
 
-        let refs: Vec<&NewKeyEnvelope> = envelopes.iter().collect();
-        let inserted = bulk_insert_envelopes(
+        let mut inserted = bulk_insert_envelopes(
             &mut tx,
             conversation_id,
             sender_device_id,
-            &refs,
+            &peer_envelopes,
             now,
         )
         .await?;
+        let self_upserted = bulk_upsert_self_envelopes(
+            &mut tx,
+            conversation_id,
+            sender_device_id,
+            actor_id,
+            &self_envelopes,
+            now,
+        )
+        .await?;
+        inserted.extend(self_upserted);
 
         tx.commit().await?;
         Ok(inserted)
     }
 
     /// Lists up to `limit` key envelopes in `conversation_id` addressed to `target_device_id`
-    /// with `epoch > after_epoch`, verifying caller membership and active device ownership.
+    /// with `epoch > after_epoch` and `epoch >= member.min_e2ee_epoch`, verifying caller
+    /// membership and active device ownership.
     pub async fn list_conversation_e2ee_envelopes_for_device(
         &self,
         conversation_id: Uuid,
@@ -876,19 +1072,22 @@ impl PostgresStore {
             return Err(StorageError::NotFound("conversation not found".into()));
         }
 
-        let is_member = sqlx::query(
-            "SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2",
+        let member_row = sqlx::query(
+            "SELECT min_e2ee_epoch
+             FROM conversation_members
+             WHERE conversation_id = $1 AND user_id = $2",
         )
         .bind(conversation_id)
         .bind(actor_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if is_member.is_none() {
+        let Some(member_row) = member_row else {
             tx.commit().await?;
             return Err(StorageError::Forbidden(
                 "you are not a member of this conversation".into(),
             ));
-        }
+        };
+        let min_e2ee_epoch: i32 = member_row.get("min_e2ee_epoch");
 
         // Require `revoked_at IS NULL` so revoked devices cannot continue pulling
         // wrapped conversation epoch keys (MEDIUM-2).
@@ -912,6 +1111,7 @@ impl PostgresStore {
             return Ok(Vec::new());
         }
 
+        let effective_after = after_epoch.max(0).max(min_e2ee_epoch.saturating_sub(1));
         let rows = sqlx::query(
             "SELECT conversation_id, epoch, target_device_id, sender_device_id,
                     ephemeral_pub, wrapped_key, signature, created_at
@@ -922,7 +1122,7 @@ impl PostgresStore {
         )
         .bind(conversation_id)
         .bind(target_device_id)
-        .bind(after_epoch.max(0))
+        .bind(effective_after)
         .bind(limit as i64)
         .fetch_all(&mut *tx)
         .await?;
@@ -1140,9 +1340,14 @@ impl PostgresStore {
         Ok(rows.into_iter().map(|r| r.get("user_id")).collect())
     }
 
+    /// Lists all backup metadata rows computing `byte_size` and `sha256` directly in
+    /// PostgreSQL without streaming up to 2 MiB ciphertext blobs per user into RAM (PR33-M2).
     pub async fn list_all_user_key_backup_metas(&self) -> StorageResult<Vec<UserKeyBackupMeta>> {
         let rows = sqlx::query(
-            "SELECT user_id, version, nonce, ciphertext, updated_at
+            "SELECT user_id, version, nonce,
+                    octet_length(ciphertext)::BIGINT AS byte_size,
+                    encode(sha256(ciphertext), 'hex') AS sha256,
+                    updated_at
              FROM user_key_backups
              ORDER BY user_id ASC",
         )
@@ -1187,6 +1392,62 @@ async fn bulk_insert_envelopes(
     .bind(&ephemeral_pubs)
     .bind(&wrapped_keys)
     .bind(&signatures)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows.into_iter().map(row_to_envelope).collect())
+}
+
+/// Inserts same-owner self-backfill envelopes, allowing a user's own active device to
+/// overwrite an existing envelope sent by a third party (anti-squatting, PR33-H5) while
+/// staying idempotent if the user already backfilled that slot themselves.
+async fn bulk_upsert_self_envelopes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conversation_id: Uuid,
+    sender_device_id: Uuid,
+    actor_id: Uuid,
+    envelopes: &[&NewKeyEnvelope],
+    now: OffsetDateTime,
+) -> StorageResult<Vec<ConversationKeyEnvelope>> {
+    if envelopes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let epochs: Vec<i32> = envelopes.iter().map(|e| e.epoch).collect();
+    let target_ids: Vec<Uuid> = envelopes.iter().map(|e| e.target_device_id).collect();
+    let ephemeral_pubs: Vec<&str> = envelopes.iter().map(|e| e.ephemeral_pub.as_str()).collect();
+    let wrapped_keys: Vec<&str> = envelopes.iter().map(|e| e.wrapped_key.as_str()).collect();
+    let signatures: Vec<&str> = envelopes.iter().map(|e| e.signature.as_str()).collect();
+
+    let rows = sqlx::query(
+        "INSERT INTO conversation_key_envelopes
+            (conversation_id, epoch, target_device_id, sender_device_id,
+             ephemeral_pub, wrapped_key, signature, created_at)
+         SELECT $1, u.epoch, u.target_device_id, $2, u.ephemeral_pub, u.wrapped_key, u.signature, $3
+         FROM UNNEST($4::INT[], $5::UUID[], $6::TEXT[], $7::TEXT[], $8::TEXT[])
+              AS u(epoch, target_device_id, ephemeral_pub, wrapped_key, signature)
+         ON CONFLICT (conversation_id, epoch, target_device_id) DO UPDATE
+         SET sender_device_id = EXCLUDED.sender_device_id,
+             ephemeral_pub    = EXCLUDED.ephemeral_pub,
+             wrapped_key      = EXCLUDED.wrapped_key,
+             signature        = EXCLUDED.signature,
+             created_at       = EXCLUDED.created_at
+         WHERE NOT EXISTS (
+             SELECT 1 FROM user_devices d
+             WHERE d.device_id = conversation_key_envelopes.sender_device_id
+               AND d.user_id = $9
+         )
+         RETURNING conversation_id, epoch, target_device_id, sender_device_id,
+                   ephemeral_pub, wrapped_key, signature, created_at",
+    )
+    .bind(conversation_id)
+    .bind(sender_device_id)
+    .bind(now)
+    .bind(&epochs)
+    .bind(&target_ids)
+    .bind(&ephemeral_pubs)
+    .bind(&wrapped_keys)
+    .bind(&signatures)
+    .bind(actor_id)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -1239,13 +1500,12 @@ fn row_to_backup(row: sqlx::postgres::PgRow) -> UserKeyBackup {
 }
 
 fn row_to_backup_meta(row: sqlx::postgres::PgRow) -> UserKeyBackupMeta {
-    let ciphertext: Vec<u8> = row.get("ciphertext");
     UserKeyBackupMeta {
         user_id: row.get("user_id"),
         version: row.get("version"),
         nonce: row.get("nonce"),
-        byte_size: ciphertext.len() as i64,
-        sha256: sha256_hex(&ciphertext),
+        byte_size: row.get("byte_size"),
+        sha256: row.get("sha256"),
         updated_at: row.get("updated_at"),
     }
 }

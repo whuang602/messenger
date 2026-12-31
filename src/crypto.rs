@@ -41,6 +41,11 @@ pub const ENCRYPTED_ATTACHMENT_MAGIC: &[u8; 5] = b"MENC\x01";
 /// 5-byte magic header marking a key-versioned v2 AES-256-GCM encrypted attachment payload
 /// (`MENC\x02<kid_len:u8><kid_bytes><nonce_12B><ciphertext>`).
 pub const ENCRYPTED_ATTACHMENT_V2_MAGIC: &[u8; 5] = b"MENC\x02";
+/// 5-byte magic header escaping unencrypted binary attachments (e.g. opaque E2EE `/blobs`)
+/// whose raw bytes start with reserved `MENC` or `MRAW` prefixes when encryption at rest is off.
+pub const PLAINTEXT_ATTACHMENT_ESCAPE_MAGIC: &[u8; 5] = b"MRAW\x01";
+const ATTACHMENT_ENCRYPTED_NAMESPACE: &[u8; 4] = b"MENC";
+const ATTACHMENT_ESCAPE_NAMESPACE: &[u8; 4] = b"MRAW";
 /// Implicit key ID used for legacy `DATA_ENCRYPTION_KEY` configurations and `enc:v1:` / `MENC\x01` rows.
 pub const LEGACY_KEY_ID: &str = "v1";
 /// Maximum permitted length in ASCII bytes for an at-rest encryption key ID (`<kid>`).
@@ -74,6 +79,22 @@ pub fn encode_plaintext_body_for_storage(plaintext: &str) -> String {
         format!("{PLAINTEXT_BODY_ESCAPE_PREFIX}{plaintext}")
     } else {
         plaintext.to_string()
+    }
+}
+
+/// Escapes raw binary attachment bytes before storing them unencrypted when encryption at
+/// rest is disabled, so opaque uploads (such as E2EE `/blobs` ciphertext) starting with
+/// `MENC` or `MRAW` can never collide with server-side at-rest encryption headers.
+pub fn escape_plaintext_attachment_bytes(raw: &[u8]) -> Vec<u8> {
+    if raw.starts_with(ATTACHMENT_ENCRYPTED_NAMESPACE)
+        || raw.starts_with(ATTACHMENT_ESCAPE_NAMESPACE)
+    {
+        let mut escaped = Vec::with_capacity(PLAINTEXT_ATTACHMENT_ESCAPE_MAGIC.len() + raw.len());
+        escaped.extend_from_slice(PLAINTEXT_ATTACHMENT_ESCAPE_MAGIC);
+        escaped.extend_from_slice(raw);
+        escaped
+    } else {
+        raw.to_vec()
     }
 }
 
@@ -356,14 +377,21 @@ impl DataCipher {
         Ok(out)
     }
 
-    /// Decrypts stored v1 attachment bytes. Legacy unencrypted image payloads pass through unchanged.
-    /// Rejects v2 ciphertexts (`MENC\x02`) fail-closed; use [`DataKeyRing::decrypt_attachment_bytes`].
+    /// Decrypts stored v1 attachment bytes. Unwraps `MRAW\x01` escaped plaintext payloads
+    /// and passes through legacy unencrypted image payloads unchanged.
+    /// Rejects v2 ciphertexts (`MENC\x02`) and unknown `MENC`/`MRAW` versions fail-closed.
     pub fn decrypt_attachment_bytes(
         &self,
         attachment_id: Uuid,
         conversation_id: Uuid,
         stored: &[u8],
     ) -> Result<Vec<u8>, String> {
+        if let Some(raw) = stored.strip_prefix(PLAINTEXT_ATTACHMENT_ESCAPE_MAGIC) {
+            return Ok(raw.to_vec());
+        }
+        if stored.starts_with(ATTACHMENT_ESCAPE_NAMESPACE) {
+            return Err("unrecognized reserved MRAW header in attachment payload".into());
+        }
         if stored.starts_with(ENCRYPTED_ATTACHMENT_V2_MAGIC) {
             return Err(
                 "v2 encrypted attachment payload requires DataKeyRing::decrypt_attachment_bytes"
@@ -371,7 +399,7 @@ impl DataCipher {
             );
         }
         let Some(rest) = stored.strip_prefix(ENCRYPTED_ATTACHMENT_MAGIC) else {
-            if stored.starts_with(b"MENC") {
+            if stored.starts_with(ATTACHMENT_ENCRYPTED_NAMESPACE) {
                 return Err("unrecognized reserved MENC header in attachment payload".into());
             }
             return Ok(stored.to_vec());
@@ -733,13 +761,20 @@ impl DataKeyRing {
         cipher.encrypt_attachment_bytes_v2(&self.active_kid, attachment_id, conversation_id, raw)
     }
 
-    /// Decrypts stored attachment bytes (`MENC\x02...`, legacy `MENC\x01...`, or raw plaintext).
+    /// Decrypts stored attachment bytes (`MRAW\x01` escaped plaintext, `MENC\x02...`,
+    /// legacy `MENC\x01...`, or raw plaintext).
     pub fn decrypt_attachment_bytes(
         &self,
         attachment_id: Uuid,
         conversation_id: Uuid,
         stored: &[u8],
     ) -> Result<Vec<u8>, String> {
+        if let Some(raw) = stored.strip_prefix(PLAINTEXT_ATTACHMENT_ESCAPE_MAGIC) {
+            return Ok(raw.to_vec());
+        }
+        if stored.starts_with(ATTACHMENT_ESCAPE_NAMESPACE) {
+            return Err("unrecognized reserved MRAW header in attachment payload".into());
+        }
         if let Some(rest) = stored.strip_prefix(ENCRYPTED_ATTACHMENT_V2_MAGIC) {
             if rest.is_empty() {
                 return Err("corrupted v2 encrypted attachment payload (missing key id length)".into());
@@ -771,7 +806,7 @@ impl DataKeyRing {
             })?;
             return cipher.decrypt_attachment_bytes(attachment_id, conversation_id, stored);
         }
-        if stored.starts_with(b"MENC") {
+        if stored.starts_with(ATTACHMENT_ENCRYPTED_NAMESPACE) {
             return Err("unrecognized reserved MENC header in attachment payload".into());
         }
         Ok(stored.to_vec())
@@ -802,21 +837,28 @@ pub fn decrypt_message_body_opt(
     }
 }
 
-/// Helper that decrypts attachment bytes when a key ring is configured, or errors clearly if
-/// encrypted data is encountered without `DATA_ENCRYPTION_KEYS` / `DATA_ENCRYPTION_KEY`.
+/// Helper that decrypts attachment bytes when a key ring is configured, unwraps `MRAW\x01`
+/// escaped plaintext attachments, or errors clearly if encrypted data is encountered without
+/// `DATA_ENCRYPTION_KEYS` / `DATA_ENCRYPTION_KEY`.
 pub fn decrypt_attachment_bytes_opt(
     key_ring: Option<&DataKeyRing>,
     attachment_id: Uuid,
     conversation_id: Uuid,
     stored: &[u8],
 ) -> Result<Vec<u8>, String> {
+    if let Some(raw) = stored.strip_prefix(PLAINTEXT_ATTACHMENT_ESCAPE_MAGIC) {
+        return Ok(raw.to_vec());
+    }
+    if stored.starts_with(ATTACHMENT_ESCAPE_NAMESPACE) {
+        return Err("unrecognized reserved MRAW header in attachment payload".into());
+    }
     if let Some(ring) = key_ring {
         ring.decrypt_attachment_bytes(attachment_id, conversation_id, stored)
     } else if stored.starts_with(ENCRYPTED_ATTACHMENT_MAGIC)
         || stored.starts_with(ENCRYPTED_ATTACHMENT_V2_MAGIC)
     {
         Err("stored attachment is encrypted at rest; set DATA_ENCRYPTION_KEYS or DATA_ENCRYPTION_KEY".into())
-    } else if stored.starts_with(b"MENC") {
+    } else if stored.starts_with(ATTACHMENT_ENCRYPTED_NAMESPACE) {
         Err("unrecognized reserved MENC header in attachment payload".into())
     } else {
         Ok(stored.to_vec())
@@ -1193,7 +1235,13 @@ mod tests {
             );
         }
 
-        for bad_att in [b"MENC\x03payload".as_slice(), b"MENC", b"MENC\xFF"] {
+        for bad_att in [
+            b"MENC\x03payload".as_slice(),
+            b"MENC",
+            b"MENC\xFF",
+            b"MRAW\x02payload",
+            b"MRAW",
+        ] {
             assert!(
                 cipher
                     .decrypt_attachment_bytes(att_id, conv_id, bad_att)
@@ -1208,6 +1256,31 @@ mod tests {
             assert!(
                 decrypt_attachment_bytes_opt(None, att_id, conv_id, bad_att).is_err(),
                 "decrypt_attachment_bytes_opt(None) must fail closed on {bad_att:?}"
+            );
+        }
+
+        // MRAW\x01 escaping preserves raw opaque blobs starting with MENC or MRAW (PR33-H1).
+        for raw_blob in [
+            b"MENC\x01fake-e2ee-blob-payload".as_slice(),
+            b"MENC\x02\x02k1fake-e2ee-blob",
+            b"MRAW\x01already-starts-with-mraw",
+            b"normal-binary-blob",
+        ] {
+            let escaped = escape_plaintext_attachment_bytes(raw_blob);
+            assert_eq!(
+                decrypt_attachment_bytes_opt(None, att_id, conv_id, &escaped).unwrap(),
+                raw_blob
+            );
+            assert_eq!(
+                ring.decrypt_attachment_bytes(att_id, conv_id, &escaped)
+                    .unwrap(),
+                raw_blob
+            );
+            assert_eq!(
+                cipher
+                    .decrypt_attachment_bytes(att_id, conv_id, &escaped)
+                    .unwrap(),
+                raw_blob
             );
         }
     }

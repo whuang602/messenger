@@ -78,7 +78,8 @@ fn decode_canonical_b64(raw: &str, max_decoded: usize, field: &str) -> Result<Ve
 }
 
 /// Validates a canonical standard-base64 uncompressed SEC1 P-256 public key
-/// (exact 65 bytes starting with `0x04`, non-zero coordinates).
+/// (exact 65 bytes starting with `0x04`) and verifies that the point lies on
+/// the NIST P-256 curve and is not the point at infinity.
 pub fn validate_p256_public_key_b64(raw: &str, field: &str) -> Result<String, String> {
     let bytes = decode_canonical_b64(raw, P256_UNCOMPRESSED_PUBKEY_BYTES, field)?;
     if bytes.len() != P256_UNCOMPRESSED_PUBKEY_BYTES || bytes[0] != 0x04 {
@@ -86,14 +87,13 @@ pub fn validate_p256_public_key_b64(raw: &str, field: &str) -> Result<String, St
             "{field} must be a 65-byte uncompressed SEC1 P-256 public key (0x04 prefix)"
         ));
     }
-    if bytes[1..33].iter().all(|&b| b == 0) || bytes[33..65].iter().all(|&b| b == 0) {
-        return Err(format!("{field} contains an invalid all-zero coordinate"));
-    }
+    p256::PublicKey::from_sec1_bytes(&bytes)
+        .map_err(|_| format!("{field} is not a valid NIST P-256 curve point"))?;
     Ok(raw.to_string())
 }
 
 /// Validates a canonical standard-base64 IEEE P1363 ECDSA P-256 signature
-/// (exact 64 bytes `r || s`, both non-zero).
+/// (exact 64 bytes `r || s`, with `1 <= r < n` and `1 <= s < n`).
 pub fn validate_p256_signature_b64(raw: &str, field: &str) -> Result<String, String> {
     let bytes = decode_canonical_b64(raw, P256_P1363_SIGNATURE_BYTES, field)?;
     if bytes.len() != P256_P1363_SIGNATURE_BYTES {
@@ -101,10 +101,55 @@ pub fn validate_p256_signature_b64(raw: &str, field: &str) -> Result<String, Str
             "{field} must be a 64-byte IEEE P1363 ECDSA P-256 signature"
         ));
     }
-    if bytes[0..32].iter().all(|&b| b == 0) || bytes[32..64].iter().all(|&b| b == 0) {
-        return Err(format!("{field} contains an invalid all-zero signature half"));
-    }
+    p256::ecdsa::Signature::from_slice(&bytes)
+        .map_err(|_| format!("{field} is not a valid NIST P-256 ECDSA signature (r, s out of range)"))?;
     Ok(raw.to_string())
+}
+
+/// Canonical domain-separated transcript signed by a user's Root Identity ECDSA P-256
+/// private key (`user_identities.identity_pub`) when cross-signing a device registration.
+pub fn device_root_signature_message(
+    user_id: Uuid,
+    device_id: Uuid,
+    sign_pub: &str,
+    dh_pub: &str,
+) -> String {
+    format!("messenger:device:v1:{user_id}:{device_id}:{sign_pub}:{dh_pub}")
+}
+
+/// Verifies a device's IEEE P1363 ECDSA P-256 `root_signature` over
+/// [`device_root_signature_message`] against the user's published Root Identity public key.
+pub fn verify_device_root_signature(
+    identity_pub_b64: &str,
+    user_id: Uuid,
+    device_id: Uuid,
+    sign_pub: &str,
+    dh_pub: &str,
+    root_signature_b64: &str,
+) -> Result<(), String> {
+    use p256::ecdsa::signature::Verifier as _;
+
+    let id_bytes = decode_canonical_b64(
+        identity_pub_b64,
+        P256_UNCOMPRESSED_PUBKEY_BYTES,
+        "identity_pub",
+    )?;
+    if id_bytes.len() != P256_UNCOMPRESSED_PUBKEY_BYTES || id_bytes[0] != 0x04 {
+        return Err("stored identity_pub is not a valid uncompressed P-256 public key".into());
+    }
+    let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&id_bytes)
+        .map_err(|_| "stored identity_pub is not a valid P-256 verifying key".to_string())?;
+    let sig_bytes = decode_canonical_b64(
+        root_signature_b64,
+        P256_P1363_SIGNATURE_BYTES,
+        "root_signature",
+    )?;
+    let signature = p256::ecdsa::Signature::from_slice(&sig_bytes)
+        .map_err(|_| "root_signature is not a valid P-256 ECDSA signature".to_string())?;
+    let message = device_root_signature_message(user_id, device_id, sign_pub, dh_pub);
+    verifying_key
+        .verify(message.as_bytes(), &signature)
+        .map_err(|_| "root_signature verification failed against published identity_pub".to_string())
 }
 
 /// Validates a canonical standard-base64 wrapped epoch key (`48..=128` decoded bytes).
@@ -321,15 +366,26 @@ impl std::fmt::Debug for NewKeyEnvelope {
 mod tests {
     use super::*;
     use crate::models::utc_now_micros;
+    use p256::ecdsa::signature::Signer as _;
+    use p256::ecdsa::{Signature, SigningKey};
+
+    fn signing_key_from_seed(seed: u8) -> SigningKey {
+        let mut scalar = [0u8; 32];
+        scalar[31] = seed.max(1);
+        scalar[0] = seed.wrapping_mul(7).max(1);
+        SigningKey::from_slice(&scalar).expect("valid P-256 scalar")
+    }
 
     fn sample_pubkey_b64(seed: u8) -> String {
-        let mut bytes = [seed; 65];
-        bytes[0] = 0x04;
-        BASE64_STD.encode(bytes)
+        let sk = signing_key_from_seed(seed);
+        let point = sk.verifying_key().to_sec1_point(false);
+        BASE64_STD.encode(point.as_bytes())
     }
 
     fn sample_sig_b64(seed: u8) -> String {
-        BASE64_STD.encode([seed; 64])
+        let sk = signing_key_from_seed(seed);
+        let sig: Signature = sk.sign(b"unit-test-message");
+        BASE64_STD.encode(sig.to_bytes())
     }
 
     #[test]
@@ -338,6 +394,22 @@ mod tests {
         assert_eq!(
             validate_p256_public_key_b64(&valid, "identity_pub").unwrap(),
             valid
+        );
+
+        // Off-curve 65-byte point with 0x04 prefix must be rejected (PR33-H2).
+        let mut off_curve = [0x11u8; 65];
+        off_curve[0] = 0x04;
+        assert!(
+            validate_p256_public_key_b64(&BASE64_STD.encode(off_curve), "identity_pub").is_err(),
+            "off-curve point must be rejected"
+        );
+
+        // Coordinates >= field prime p must be rejected (PR33-H2).
+        let mut overflow = [0xFFu8; 65];
+        overflow[0] = 0x04;
+        assert!(
+            validate_p256_public_key_b64(&BASE64_STD.encode(overflow), "identity_pub").is_err(),
+            "out-of-field coordinates must be rejected"
         );
 
         // Wrong prefix (compressed 0x02 instead of uncompressed 0x04)
@@ -350,18 +422,12 @@ mod tests {
         short[0] = 0x04;
         assert!(validate_p256_public_key_b64(&BASE64_STD.encode(short), "identity_pub").is_err());
 
-        // All-zero X coordinate
-        let mut zero_x = [0x11u8; 65];
-        zero_x[0] = 0x04;
-        zero_x[1..33].fill(0);
-        assert!(validate_p256_public_key_b64(&BASE64_STD.encode(zero_x), "identity_pub").is_err());
-
         // Non-canonical whitespace
         assert!(validate_p256_public_key_b64(&format!(" {valid}"), "identity_pub").is_err());
     }
 
     #[test]
-    fn validates_canonical_p256_signatures() {
+    fn validates_canonical_p256_signatures_and_verifies_root_signature() {
         let valid = sample_sig_b64(0x22);
         assert_eq!(
             validate_p256_signature_b64(&valid, "signature").unwrap(),
@@ -375,6 +441,59 @@ mod tests {
         let mut zero_r = [0x22u8; 64];
         zero_r[0..32].fill(0);
         assert!(validate_p256_signature_b64(&BASE64_STD.encode(zero_r), "signature").is_err());
+
+        // Out-of-range r >= curve order n must be rejected (PR33-H2).
+        let overflow_sig = [0xFFu8; 64];
+        assert!(
+            validate_p256_signature_b64(&BASE64_STD.encode(overflow_sig), "signature").is_err(),
+            "r/s >= n must be rejected"
+        );
+
+        // Real ECDSA P-256 device cross-signing verification (PR33-H3).
+        let root_sk = signing_key_from_seed(0x05);
+        let identity_pub = BASE64_STD.encode(root_sk.verifying_key().to_sec1_point(false).as_bytes());
+        let user_id = Uuid::new_v4();
+        let device_id = Uuid::new_v4();
+        let sign_pub = sample_pubkey_b64(0x06);
+        let dh_pub = sample_pubkey_b64(0x07);
+        let msg = device_root_signature_message(user_id, device_id, &sign_pub, &dh_pub);
+        let root_sig: Signature = root_sk.sign(msg.as_bytes());
+        let root_sig_b64 = BASE64_STD.encode(root_sig.to_bytes());
+
+        assert!(
+            verify_device_root_signature(
+                &identity_pub,
+                user_id,
+                device_id,
+                &sign_pub,
+                &dh_pub,
+                &root_sig_b64,
+            )
+            .is_ok()
+        );
+        // Tampering device_id, sign_pub, or dh_pub must fail verification.
+        assert!(
+            verify_device_root_signature(
+                &identity_pub,
+                user_id,
+                Uuid::new_v4(),
+                &sign_pub,
+                &dh_pub,
+                &root_sig_b64,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_device_root_signature(
+                &identity_pub,
+                user_id,
+                device_id,
+                &sample_pubkey_b64(0x08),
+                &dh_pub,
+                &root_sig_b64,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -400,6 +519,9 @@ mod tests {
         assert!(sanitize_device_label("   ").is_err());
         assert!(sanitize_device_label("foo\nbar").is_err());
         assert!(sanitize_device_label("foo\u{202E}bar").is_err());
+        // Unicode Tags and Variation Selectors Supplement rejected (PR33-L3).
+        assert!(sanitize_device_label("Device\u{E0041}").is_err());
+        assert!(sanitize_device_label("Device\u{E0100}").is_err());
         assert!(sanitize_device_label(&"a".repeat(65)).is_err());
     }
 

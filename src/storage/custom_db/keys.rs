@@ -49,6 +49,10 @@ pub(super) fn conv_member_visible_from_key(conv_id: Uuid, user_id: Uuid) -> Stri
     format!("conv_member_visible_from:{conv_id}:{user_id}")
 }
 
+pub(super) fn conv_member_min_e2ee_epoch_key(conv_id: Uuid, user_id: Uuid) -> String {
+    format!("conv_member_min_e2ee_epoch:{conv_id}:{user_id}")
+}
+
 pub(super) fn att_msg_max_seq_key(conv_id: Uuid, attachment_id: Uuid) -> String {
     format!("att_msg_max_seq:{conv_id}:{attachment_id}")
 }

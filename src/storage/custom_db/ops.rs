@@ -309,6 +309,7 @@ pub(super) fn add_conversation_member(
     mut conv: Conversation,
     added_user_id: Uuid,
     visible_from_seq: i64,
+    min_e2ee_epoch: i32,
 ) -> StorageResult<()> {
     conv.members.sort();
     conv.members.dedup();
@@ -323,6 +324,12 @@ pub(super) fn add_conversation_member(
         &conv_member_visible_from_key(conv.id, added_user_id),
         &visible_from_seq,
     )?;
+    let min_epoch_key = conv_member_min_e2ee_epoch_key(conv.id, added_user_id);
+    if min_e2ee_epoch > 1 {
+        batch_put_json(&mut batch, &min_epoch_key, &min_e2ee_epoch)?;
+    } else if engine.contains_key(min_epoch_key.as_bytes()) {
+        batch.delete(min_epoch_key.into_bytes());
+    }
     batch_put_json(
         &mut batch,
         &read_cursor_key(conv.id, added_user_id),
@@ -360,6 +367,12 @@ pub(super) fn put_member_visibility(
         &conv_member_visible_from_key(vis.conversation_id, vis.user_id),
         &vis.visible_from_seq,
     )?;
+    let min_epoch_key = conv_member_min_e2ee_epoch_key(vis.conversation_id, vis.user_id);
+    if vis.min_e2ee_epoch > 1 {
+        batch_put_json(&mut batch, &min_epoch_key, &vis.min_e2ee_epoch)?;
+    } else if engine.contains_key(min_epoch_key.as_bytes()) {
+        batch.delete(min_epoch_key.into_bytes());
+    }
     let unread_key = conv_unread_seqs_key(vis.conversation_id, vis.user_id);
     if let Some(mut seqs) = get_json::<Vec<i64>>(engine, &unread_key)? {
         let before = seqs.len();
@@ -375,6 +388,7 @@ pub(super) fn remove_conversation_member(
     engine: &Engine,
     mut conv: Conversation,
     removed_user_id: Uuid,
+    purged_envelopes: &[(i32, Uuid)],
 ) -> StorageResult<()> {
     conv.members.sort();
     conv.members.dedup();
@@ -394,9 +408,19 @@ pub(super) fn remove_conversation_member(
     if engine.contains_key(vis_key.as_bytes()) {
         batch.delete(vis_key.into_bytes());
     }
+    let min_epoch_key = conv_member_min_e2ee_epoch_key(conv.id, removed_user_id);
+    if engine.contains_key(min_epoch_key.as_bytes()) {
+        batch.delete(min_epoch_key.into_bytes());
+    }
     let unread_key = conv_unread_seqs_key(conv.id, removed_user_id);
     if engine.contains_key(unread_key.as_bytes()) {
         batch.delete(unread_key.into_bytes());
+    }
+    for &(epoch, target_device_id) in purged_envelopes {
+        let env_key = e2ee_env_key(conv.id, epoch, target_device_id);
+        if engine.contains_key(env_key.as_bytes()) {
+            batch.delete(env_key.into_bytes());
+        }
     }
     commit_batch(engine, &batch)
 }
@@ -845,10 +869,14 @@ pub(crate) fn list_all_member_visibilities(
             let visible_from_seq =
                 get_json::<i64>(engine, &conv_member_visible_from_key(conv.id, member_id))?
                     .unwrap_or(0);
+            let min_e2ee_epoch =
+                get_json::<i32>(engine, &conv_member_min_e2ee_epoch_key(conv.id, member_id))?
+                    .unwrap_or(1);
             visibilities.push(MemberVisibility {
                 conversation_id: conv.id,
                 user_id: member_id,
                 visible_from_seq,
+                min_e2ee_epoch,
             });
         }
     }
@@ -1158,10 +1186,37 @@ pub(crate) fn delete_orphan_attachment(engine: &Engine, attachment_id: Uuid) -> 
 
 // ---- E2EE Identities, Devices, Envelopes, and Backups ----
 
+fn stage_evict_devices_and_envelopes(
+    engine: &Engine,
+    batch: &mut WriteBatch,
+    user_id: Uuid,
+    evicted_device_ids: &[Uuid],
+    evicted_envelopes: &[(Uuid, i32, Uuid)],
+) {
+    for &dev_id in evicted_device_ids {
+        let dev_key = e2ee_dev_key(user_id, dev_id);
+        if engine.contains_key(dev_key.as_bytes()) {
+            batch.delete(dev_key.into_bytes());
+        }
+        let idx_key = e2ee_dev_by_id_key(dev_id);
+        if engine.contains_key(idx_key.as_bytes()) {
+            batch.delete(idx_key.into_bytes());
+        }
+    }
+    for &(conv_id, epoch, target_dev_id) in evicted_envelopes {
+        let env_key = e2ee_env_key(conv_id, epoch, target_dev_id);
+        if engine.contains_key(env_key.as_bytes()) {
+            batch.delete(env_key.into_bytes());
+        }
+    }
+}
+
 pub(super) fn put_user_identity(
     engine: &Engine,
     identity: &UserIdentity,
     revoked_devices: &[UserDevice],
+    evicted_device_ids: &[Uuid],
+    evicted_envelopes: &[(Uuid, i32, Uuid)],
     delete_backup: bool,
 ) -> StorageResult<()> {
     let mut batch = WriteBatch::new();
@@ -1177,6 +1232,13 @@ pub(super) fn put_user_identity(
             device.user_id.to_string().into_bytes(),
         );
     }
+    stage_evict_devices_and_envelopes(
+        engine,
+        &mut batch,
+        identity.user_id,
+        evicted_device_ids,
+        evicted_envelopes,
+    );
     if delete_backup {
         let meta_key = e2ee_bak_meta_key(identity.user_id);
         if engine.contains_key(meta_key.as_bytes()) {
@@ -1207,16 +1269,38 @@ pub(crate) fn list_all_user_identities(engine: &Engine) -> StorageResult<Vec<Use
     Ok(out)
 }
 
-pub(super) fn put_user_device(engine: &Engine, device: &UserDevice) -> StorageResult<()> {
+pub(super) fn put_user_device(
+    engine: &Engine,
+    device: &UserDevice,
+    evicted_device_ids: &[Uuid],
+    evicted_envelopes: &[(Uuid, i32, Uuid)],
+) -> StorageResult<()> {
+    let mut to_store = device.clone();
+    // Preserve `revoked_at` monotonously so a stale write can never un-revoke an
+    // already-revoked device (PR33-L4), unless that device ID was explicitly evicted
+    // first in the same atomic transaction.
+    let dev_key = e2ee_dev_key(to_store.user_id, to_store.device_id);
+    if to_store.revoked_at.is_none()
+        && !evicted_device_ids.contains(&to_store.device_id)
+        && let Some(existing) = get_json::<UserDevice>(engine, &dev_key)?
+        && existing.revoked_at.is_some()
+    {
+        to_store.revoked_at = existing.revoked_at;
+    }
     let mut batch = WriteBatch::new();
-    batch_put_json(
+    // Match PostgreSQL's evict-then-insert order so an eviction can never erase the
+    // newly registered device if keys ever overlap.
+    stage_evict_devices_and_envelopes(
+        engine,
         &mut batch,
-        &e2ee_dev_key(device.user_id, device.device_id),
-        device,
-    )?;
+        to_store.user_id,
+        evicted_device_ids,
+        evicted_envelopes,
+    );
+    batch_put_json(&mut batch, &dev_key, &to_store)?;
     batch.set(
-        e2ee_dev_by_id_key(device.device_id).into_bytes(),
-        device.user_id.to_string().into_bytes(),
+        e2ee_dev_by_id_key(to_store.device_id).into_bytes(),
+        to_store.user_id.to_string().into_bytes(),
     );
     commit_batch(engine, &batch)
 }
@@ -1262,6 +1346,10 @@ pub(crate) fn list_users_e2ee_bundles(
     sorted.dedup();
     let mut bundles = Vec::with_capacity(sorted.len());
     for user_id in sorted {
+        // Filter to existing users to match PostgreSQL (PR33-L2).
+        if !engine.contains_key(user_key(user_id).as_bytes()) {
+            continue;
+        }
         let identity = get_user_identity(engine, user_id)?;
         let devices = list_user_devices(engine, user_id, false)?;
         bundles.push(UserE2eeBundle {
@@ -1326,9 +1414,13 @@ pub(super) fn put_conversation_e2ee_envelopes(
     commit_batch(engine, &batch)
 }
 
+/// Lists up to `limit` envelopes in `conversation_id` for `target_device_id` with
+/// `epoch > max(after_epoch, min_e2ee_epoch - 1)` by parsing `{epoch:020}` directly from
+/// the sorted key index and stopping as soon as `limit` rows are read (PR33-H4, PR33-M3).
 pub(crate) fn list_conversation_e2ee_envelopes_for_device(
     engine: &Engine,
     conversation_id: Uuid,
+    actor_id: Uuid,
     target_device_id: Uuid,
     after_epoch: i32,
     limit: usize,
@@ -1336,18 +1428,33 @@ pub(crate) fn list_conversation_e2ee_envelopes_for_device(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let min_epoch = after_epoch.max(0);
+    let member_min_epoch =
+        get_json::<i32>(engine, &conv_member_min_e2ee_epoch_key(conversation_id, actor_id))?
+            .unwrap_or(1);
+    let min_exclusive = after_epoch.max(0).max(member_min_epoch.saturating_sub(1));
     let prefix = format!("e2ee_env:{conversation_id}:{target_device_id}:");
-    let entries = scan_prefix(engine, prefix.as_bytes())?;
-    let mut envelopes = Vec::new();
-    for (_, bytes) in entries {
-        let env: ConversationKeyEnvelope = serde_json::from_slice(&bytes)?;
-        if env.epoch > min_epoch {
+    let mut keys = engine.keys_with_prefix(prefix.as_bytes());
+    keys.sort();
+    let mut envelopes = Vec::with_capacity(limit.min(keys.len()));
+    for key in keys {
+        let key_str = std::str::from_utf8(&key)
+            .map_err(|e| StorageError::CustomDb(format!("invalid UTF-8 e2ee_env key: {e}")))?;
+        let Some(epoch_str) = key_str.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(epoch) = epoch_str.parse::<i32>() else {
+            continue;
+        };
+        if epoch <= min_exclusive {
+            continue;
+        }
+        if let Some(env) = get_json::<ConversationKeyEnvelope>(engine, key_str)? {
             envelopes.push(env);
+            if envelopes.len() >= limit {
+                break;
+            }
         }
     }
-    envelopes.sort_by_key(|e| e.epoch);
-    envelopes.truncate(limit);
     Ok(envelopes)
 }
 
@@ -1403,6 +1510,15 @@ pub(crate) fn get_user_key_backup(
             "e2ee backup for user '{user_id}' metadata exists but ciphertext bytes are missing"
         )));
     };
+    // Guard against a concurrent two-key torn read between `e2ee_bak:` and `e2ee_bak_data:`
+    // (PR33-M5); `MirroredStore::get_user_key_backup` flushes and retries once on error.
+    if ciphertext.len() as i64 != meta.byte_size
+        || crate::models::sha256_hex(&ciphertext) != meta.sha256
+    {
+        return Err(StorageError::CustomDb(format!(
+            "e2ee backup for user '{user_id}' metadata and ciphertext checksum mismatch (transient torn read or corruption)"
+        )));
+    }
     Ok(Some(UserKeyBackup {
         user_id: meta.user_id,
         version: meta.version,
@@ -1462,4 +1578,22 @@ pub(crate) fn list_all_e2ee_backup_data_keys(engine: &Engine) -> StorageResult<V
     }
     ids.sort();
     Ok(ids)
+}
+
+/// Deletes every key outside `meta:*` so resuming an interrupted startup backfill
+/// (`meta:backfill_state == "in_progress"`) starts from a clean slate without stale
+/// partial rows lingering in `db-engine` (PR33-M5).
+pub(super) fn purge_all_non_meta_keys(engine: &Engine) -> StorageResult<usize> {
+    let keys = engine.keys_with_prefix(b"");
+    let mut batch = WriteBatch::new();
+    let mut deleted = 0usize;
+    for key in keys {
+        if key.starts_with(b"meta:") {
+            continue;
+        }
+        batch.delete(key);
+        deleted += 1;
+    }
+    commit_batch(engine, &batch)?;
+    Ok(deleted)
 }

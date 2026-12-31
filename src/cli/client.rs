@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async, connect_async_tls_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    connect_async_with_config,
 };
 use uuid::Uuid;
 
@@ -698,10 +700,10 @@ impl ApiClient {
             .await
             .map_err(|err| ClientError::Network(err.to_string()))?
         {
-            if bytes.len().saturating_add(chunk.len()) > crate::models::MAX_IMAGE_BYTES {
+            if bytes.len().saturating_add(chunk.len()) > crate::models::MAX_ENCRYPTED_BLOB_BYTES {
                 return Err(ClientError::Network(format!(
                     "attachment download exceeded maximum size of {} bytes",
-                    crate::models::MAX_IMAGE_BYTES
+                    crate::models::MAX_ENCRYPTED_BLOB_BYTES
                 )));
             }
             bytes.extend_from_slice(&chunk);
@@ -757,17 +759,21 @@ impl ApiClient {
         auth_val.set_sensitive(true);
         request.headers_mut().insert(AUTHORIZATION, auth_val);
 
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(128 * 1024))
+            .max_frame_size(Some(128 * 1024));
+
         let connect_fut = async {
             if let Some(ref tls_cfg) = self.ws_tls_config {
                 connect_async_tls_with_config(
                     request,
-                    None,
+                    Some(ws_config),
                     false,
                     Some(Connector::Rustls(Arc::clone(tls_cfg))),
                 )
                 .await
             } else {
-                connect_async(request).await
+                connect_async_with_config(request, Some(ws_config), false).await
             }
         };
 
