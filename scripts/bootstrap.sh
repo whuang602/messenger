@@ -1214,6 +1214,7 @@ export_runtime_env_vars() {
     STATIC_DIR \
     TLS_CERT_PATH \
     TLS_KEY_PATH \
+    DATA_ENCRYPTION_KEYS \
     DATA_ENCRYPTION_KEY \
     ALLOWED_ORIGINS \
     ALLOW_REGISTRATION \

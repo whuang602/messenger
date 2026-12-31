@@ -62,7 +62,7 @@ Customizable environment variables for Podman / Distrobox / CLI: `PG_CONTAINER_N
 
 - **Verified toolchain installs (no remote pipe-to-root-shell)**: On Debian/Ubuntu and Fedora/RHEL, `bootstrap.sh` configures the NodeSource 22.x package repository directly after verifying the downloaded GPG signing key's exact fingerprint before installing the keyring (`/usr/share/keyrings/nodesource.gpg` or `/etc/pki/rpm-gpg/RPM-GPG-KEY-nodesource`). When installing Rust from scratch, it downloads the official `rustup-init` binary and verifies its `.sha256` checksum from `static.rust-lang.org` before executing.
 - **Safe PostgreSQL provisioning**: Native provisioning base64-encodes `PG_PASSWORD` before interpolation and decodes inside PostgreSQL via `format(...)` over stdin without overwriting existing roles' passwords; Podman provisioning passes `POSTGRES_PASSWORD` and `PGPASSWORD` strictly through process environment variables.
-- Pair `--target=pi` (or `--pg=native --release` / `--target=steamos --release`) with native TLS (`TLS_CERT_PATH` / `TLS_KEY_PATH`) and `DATA_ENCRYPTION_KEY` (see [`../src/README.md`](../src/README.md)) for encrypted LAN or WireGuard/Tailscale deployments.
+- Pair `--target=pi` (or `--pg=native --release` / `--target=steamos --release`) with native TLS (`TLS_CERT_PATH` / `TLS_KEY_PATH`) and `DATA_ENCRYPTION_KEYS` (or legacy `DATA_ENCRYPTION_KEY`; see [`../src/README.md`](../src/README.md)) for encrypted LAN or WireGuard/Tailscale deployments.
 
 ## `uninstall.sh`
 

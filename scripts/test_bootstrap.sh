@@ -256,8 +256,8 @@ case "\$sub" in
     fi
     ;;
   enter)
-    printf 'BOOTSTRAP_IN_DISTROBOX=%s\nPG_PASSWORD=%s\nDATA_ENCRYPTION_KEY=%s\nADMIN_TOKEN=%s\nREGISTRATION_INVITE_CODE=%s\nDATABASE_URL=%s\n' \
-      "\${BOOTSTRAP_IN_DISTROBOX:-}" "\${PG_PASSWORD:-}" "\${DATA_ENCRYPTION_KEY:-}" \
+    printf 'BOOTSTRAP_IN_DISTROBOX=%s\nPG_PASSWORD=%s\nDATA_ENCRYPTION_KEYS=%s\nDATA_ENCRYPTION_KEY=%s\nADMIN_TOKEN=%s\nREGISTRATION_INVITE_CODE=%s\nDATABASE_URL=%s\n' \
+      "\${BOOTSTRAP_IN_DISTROBOX:-}" "\${PG_PASSWORD:-}" "\${DATA_ENCRYPTION_KEYS:-}" "\${DATA_ENCRYPTION_KEY:-}" \
       "\${ADMIN_TOKEN:-}" "\${REGISTRATION_INVITE_CODE:-}" "\${DATABASE_URL:-}" \
       > "\${STATE}/distrobox_enter_env.log"
     ;;
@@ -768,6 +768,7 @@ EOF
 
   local secret_pw="DeckPgPass!77"
   local secret_key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  local secret_keys="k2:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210,v1:${secret_key}"
   local secret_admin="AdminTok!88"
   local secret_invite="InviteCode!99"
 
@@ -783,6 +784,7 @@ EOF
     export CONTAINER_ID=""
     export BOOTSTRAP_IN_DISTROBOX=0
     export PG_PASSWORD="$secret_pw"
+    export DATA_ENCRYPTION_KEYS="$secret_keys"
     export DATA_ENCRYPTION_KEY="$secret_key"
     export ADMIN_TOKEN="$secret_admin"
     export REGISTRATION_INVITE_CODE="$secret_invite"
@@ -804,12 +806,14 @@ EOF
 
   # Verify ZERO secrets leaked into distrobox argv, and ALL secrets inherited via environment!
   assert_not_contains "$dbx_argv" "$secret_pw" "PG_PASSWORD must not appear in distrobox argv"
+  assert_not_contains "$dbx_argv" "$secret_keys" "DATA_ENCRYPTION_KEYS must not appear in distrobox argv"
   assert_not_contains "$dbx_argv" "$secret_key" "DATA_ENCRYPTION_KEY must not appear in distrobox argv"
   assert_not_contains "$dbx_argv" "$secret_admin" "ADMIN_TOKEN must not appear in distrobox argv"
   assert_not_contains "$dbx_argv" "$secret_invite" "REGISTRATION_INVITE_CODE must not appear in distrobox argv"
 
   assert_contains "$dbx_env" "BOOTSTRAP_IN_DISTROBOX=1" "BOOTSTRAP_IN_DISTROBOX=1 inherited"
   assert_contains "$dbx_env" "PG_PASSWORD=${secret_pw}" "PG_PASSWORD inherited via env"
+  assert_contains "$dbx_env" "DATA_ENCRYPTION_KEYS=${secret_keys}" "DATA_ENCRYPTION_KEYS inherited via env"
   assert_contains "$dbx_env" "DATA_ENCRYPTION_KEY=${secret_key}" "DATA_ENCRYPTION_KEY inherited via env"
   assert_contains "$dbx_env" "ADMIN_TOKEN=${secret_admin}" "ADMIN_TOKEN inherited via env"
   assert_contains "$dbx_env" "REGISTRATION_INVITE_CODE=${secret_invite}" "REGISTRATION_INVITE_CODE inherited via env"
@@ -937,8 +941,8 @@ test_start_server_tls_and_backwards_compat() {
   touch "${dir}/repo/web/dist/index.html"
   write_stub "${dir}/repo/target/debug/messenger-server" <<'EOF'
 #!/usr/bin/env bash
-printf 'BIN_ENV:TLS_CERT=%s|TLS_KEY=%s|ENC=%s|STATIC=%s\n' \
-  "${TLS_CERT_PATH:-}" "${TLS_KEY_PATH:-}" "${DATA_ENCRYPTION_KEY:-}" "${STATIC_DIR:-}"
+printf 'BIN_ENV:TLS_CERT=%s|TLS_KEY=%s|ENC=%s|ENCS=%s|STATIC=%s\n' \
+  "${TLS_CERT_PATH:-}" "${TLS_KEY_PATH:-}" "${DATA_ENCRYPTION_KEY:-}" "${DATA_ENCRYPTION_KEYS:-}" "${STATIC_DIR:-}"
 EOF
 
   # Without TLS -> http://
@@ -972,10 +976,12 @@ EOF
     TLS_KEY_PATH="/etc/messenger/certs/privkey.pem"
     # shellcheck disable=SC2034
     DATA_ENCRYPTION_KEY="test_key_marker"
+    # shellcheck disable=SC2034
+    DATA_ENCRYPTION_KEYS="k2:test_keyring_marker"
     start_server
   )"
   assert_contains "$out_https" "Starting messenger-server on https://10.8.0.2:443" "start_server logs https:// when TLS vars are set"
-  assert_contains "$out_https" "BIN_ENV:TLS_CERT=/etc/messenger/certs/fullchain.pem|TLS_KEY=/etc/messenger/certs/privkey.pem|ENC=test_key_marker|STATIC=${dir}/repo/web/dist" \
+  assert_contains "$out_https" "BIN_ENV:TLS_CERT=/etc/messenger/certs/fullchain.pem|TLS_KEY=/etc/messenger/certs/privkey.pem|ENC=test_key_marker|ENCS=k2:test_keyring_marker|STATIC=${dir}/repo/web/dist" \
     "start_server exports TLS, encryption, and static dir env vars"
 
   # Standard host summary (BOOTSTRAP_IN_DISTROBOX=0) remains backwards-compatible (not wrapped in distrobox)
