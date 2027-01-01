@@ -170,6 +170,12 @@ export interface PinnedIdentity {
   verified_at?: string | null
   /** Persisted when an in-person QR scan disagrees with the pinned/server identity key. */
   mismatch_alarm?: PinnedIdentityMismatchAlarm | null
+  /**
+   * Bounded list of previously accepted Root Identity public keys for this contact,
+   * retained solely to authenticate historical `sender_device_id`s on old messages
+   * after an intentional contact identity reset (never used for sending or new epochs).
+   */
+  previous_identity_pubs?: string[]
 }
 
 export interface KeyBackupPayloadV1 {

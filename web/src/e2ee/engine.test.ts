@@ -48,6 +48,8 @@ class MockE2eeBackend {
   backfillCalls = 0
   lastResetPassword: string | undefined
   tamperUploadSha256 = false
+  lastListAfterEpoch: number | undefined
+  failNextPutBackup = false
 
   apiFor(userId: string): MessengerApi {
     const partial: Partial<MessengerApi> = {
@@ -213,6 +215,7 @@ class MockE2eeBackend {
 
       listConversationEnvelopes: async (_t, convId, opts) => {
         const after = opts.after_epoch ?? 0
+        this.lastListAfterEpoch = after
         const filtered = this.envelopes
           .filter(
             (e) =>
@@ -230,6 +233,10 @@ class MockE2eeBackend {
       },
 
       putE2eeBackup: async (_t, req: PutBackupRequest) => {
+        if (this.failNextPutBackup) {
+          this.failNextPutBackup = false
+          throw new ApiClientError(503, 'service_unavailable', 'transient backup error')
+        }
         const existing = this.backups.get(userId)
         const curVer = existing?.version ?? 0
         if (curVer !== req.expected_version) {
@@ -1005,7 +1012,12 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
     const rot = await alice.rotateAfterMembershipChange(group, { allowHistoricalBackfill: true })
     assert.equal(rot.epoch, 3)
     assert.equal(backend.backfillCalls, 1)
+    // Normal incremental sync starts from Carol's high-water mark (epoch 2), never re-scanning from 0!
     await carol.syncConversationEnvelopes(groupId, group.members)
+    assert.equal(backend.lastListAfterEpoch, 2)
+    assert.equal(carol.hasEpochKey(groupId, 3), true)
+    // Targeted rescan (used by ensureMessagesDecrypted on missing_epoch) fetches late epoch-1 backfill.
+    await carol.syncConversationEnvelopes(groupId, group.members, undefined, { fromEpoch: 0 })
     assert.equal(carol.hasEpochKey(groupId, 1), true)
 
     // 3. Turning Strict Mode OFF survives a 409 backup merge from another device that still had strict=true.
@@ -1028,6 +1040,16 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
     await alice.setStrictVerifiedOnly(false)
     await alice.flushBackupSync()
     assert.equal(alice.getStrictVerifiedOnly(), false)
+    // Also verify a fresh restore sees strict=false (proving decryptKeyBackup preserved strict_updated_at!).
+    const alice3 = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await alice3.restoreFromRecoveryKey(recoveryKey, 'Alice 3')
+    assert.equal(alice3.getStrictVerifiedOnly(), false)
 
     // 4. Revoked devices are evicted from verifiedDevicesById on bundle refresh.
     const bobDevId = bob.getDeviceId()!
@@ -1079,5 +1101,146 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
     assert.notEqual(descriptor.ciphertext_sha256, 'f'.repeat(64))
     const storedBytes = backend.blobs.get(uploaded.id)!.bytes
     assert.equal(descriptor.ciphertext_sha256, await sha256Hex(storedBytes))
+  })
+
+  it('hardens 409 rotation recovery, open-tab self revocation/reset, historical messages after contact reset, and transient setup backup failures', async () => {
+    const backend = new MockE2eeBackend()
+    const aliceId = randomUuid()
+    const bobId = randomUuid()
+    const carolId = randomUuid()
+    const groupId = randomUuid()
+
+    const aliceStore = new MemoryE2eeVaultStore()
+    const alice = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: aliceStore,
+    })
+    const bob = new E2eeEngine({
+      api: backend.apiFor(bobId),
+      serverUrl: '',
+      userId: bobId,
+      getToken: () => 'tok-bob',
+      store: new MemoryE2eeVaultStore(),
+    })
+    const carol = new E2eeEngine({
+      api: backend.apiFor(carolId),
+      serverUrl: '',
+      userId: carolId,
+      getToken: () => 'tok-carol',
+      store: new MemoryE2eeVaultStore(),
+    })
+
+    // 1. Transient putE2eeBackup failure during setupNewIdentity MUST still persist vault,
+    //    transition to 'ready', return the Recovery Key, and succeed on retry!
+    backend.failNextPutBackup = true
+    const aliceSetup = await alice.setupNewIdentity('Alice Tab 1')
+    assert.equal(alice.getStatus(), 'ready')
+    assert.ok(aliceSetup.recoveryKey.length >= 40)
+    assert.ok(await aliceStore.get(`same-origin::${aliceId.toLowerCase()}`))
+    await alice.flushBackupSync()
+    assert.equal(alice.getHasServerBackup(), true)
+
+    await bob.setupNewIdentity('Bob 1')
+    await carol.setupNewIdentity('Carol 1')
+
+    const group: Conversation = {
+      id: groupId,
+      kind: 'group',
+      name: 'Race Group',
+      direct_key: null,
+      members: [aliceId, bobId, carolId],
+      last_seq: 0,
+      current_e2ee_epoch: 0,
+      created_at: new Date().toISOString(),
+    }
+
+    // Epoch 1 created by Alice with [Alice, Bob, Carol]
+    const ep1 = await alice.encryptOutgoingMessage(group, 'Hello all 3')
+    assert.equal(ep1.epoch, 1)
+    group.current_e2ee_epoch = 1
+    await bob.syncConversationEnvelopes(groupId, group.members)
+
+    // 2. 409 rotation recovery: Alice rotates to epoch 2 WITH Carol still included, while Bob
+    //    has a post-removal view [Alice, Bob] (stale expected_current_epoch = 1). Bob hits 409,
+    //    unwraps Alice's epoch 2 (which has no local coverage!), and MUST rotate to epoch 3
+    //    excluding Carol rather than returning epoch 2!
+    const aliceEp2 = await alice.ensureWritableEpoch(group, { forceRotate: true })
+    assert.equal(aliceEp2.epoch, 2)
+    const bobPostRemovalView: Conversation = {
+      ...group,
+      members: [aliceId, bobId],
+      current_e2ee_epoch: 1,
+    }
+    const bobPostRemoval = await bob.ensureWritableEpoch(bobPostRemovalView)
+    assert.equal(bobPostRemoval.epoch, 3)
+    assert.equal(bobPostRemoval.rotated, true)
+    assert.equal(
+      backend.envelopes.some(
+        (e) =>
+          e.conversation_id === groupId &&
+          e.epoch === 3 &&
+          e.target_device_id === carol.getDeviceId(),
+      ),
+      false,
+    )
+
+    // 3. Historical message decryption survives a contact's intentional identity reset via previous_identity_pubs!
+    const bobHistorical = await bob.encryptOutgoingMessage(bobPostRemovalView, 'Message before Bob reset')
+    await alice.syncConversationEnvelopes(groupId, [aliceId, bobId])
+    const histWireMsg: Message = {
+      id: randomUuid(),
+      conversation_id: groupId,
+      seq: 10,
+      sender_id: bobId,
+      recipient_id: null,
+      content_type: E2EE_MESSAGE_CONTENT_TYPE,
+      body: bobHistorical.wireBody,
+      created_at: new Date().toISOString(),
+      delivered_at: null,
+    }
+    const decBeforeReset = await alice.decryptMessage(histWireMsg)
+    assert.equal(decBeforeReset?.status, 'decrypted')
+
+    // Bob resets his identity -> Alice sees key_changed -> Alice accepts Bob's new key ->
+    // Alice can STILL decrypt & authenticate Bob's historical message!
+    await bob.resetIdentity('bob-password-123', 'Bob Reset Device')
+    await alice.fetchAndVerifyBundles([bobId])
+    assert.equal(alice.getVerifiedContact(bobId)?.status, 'key_changed')
+    await alice.acceptKeyChange(bobId, bob.getIdentityPub()!, false)
+    const decAfterReset = await alice.decryptMessage(histWireMsg)
+    assert.equal(decAfterReset?.status, 'decrypted')
+    assert.equal(decAfterReset?.text, 'Message before Bob reset')
+
+    // 4. Open-tab self-device revocation & self-identity reset immediately transition status out of 'ready'
+    //    while preserving IndexedDB pins!
+    const aliceTab2 = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await aliceTab2.restoreFromRecoveryKey(aliceSetup.recoveryKey, 'Alice Tab 2')
+    // Tab 2 revokes Tab 1's device remotely
+    await aliceTab2.revokeDevice(alice.getDeviceId()!)
+    // Tab 1 refreshes its own devices/bundle (triggered by WS e2ee_device_changed) -> drops to device_revoked!
+    await alice.refreshMyDevices()
+    assert.equal(alice.getStatus(), 'device_revoked')
+    assert.ok(await aliceStore.get(`same-origin::${aliceId.toLowerCase()}`))
+
+    // Tab 2 also transitions to needs_recovery if another session resets Alice's identity remotely!
+    const aliceTab3 = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await aliceTab3.resetIdentity('alice-password-123', 'Alice Reset Tab 3')
+    await aliceTab2.fetchAndVerifyBundles([aliceId])
+    assert.equal(aliceTab2.getStatus(), 'needs_recovery')
   })
 })

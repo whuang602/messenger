@@ -588,7 +588,6 @@ export function useMessages({
         }
         return { promptPlaintext: sec.missingE2eeUserIds }
       }
-      e2ee.clearPlaintextApprovalFor(conv.id)
       return 'encrypt'
     },
     [conversationsRef, e2ee],
@@ -850,7 +849,6 @@ export function useMessages({
   const confirmPendingPlaintextSend = useCallback(async () => {
     const pending = e2ee?.pendingPlaintext
     if (!pending || !e2ee) return
-    e2ee.approvePlaintextFor(pending.convId, pending.missingUserIds)
     e2ee.dismissPendingPlaintext()
     if (pending.kind === 'image' && pending.file) {
       await sendImageInConversation(pending.convId, pending.file, pending.body, {

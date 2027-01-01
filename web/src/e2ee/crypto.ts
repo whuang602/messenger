@@ -1086,7 +1086,18 @@ export async function decryptKeyBackup(params: {
   ) {
     throw new Error('Invalid or corrupted Recovery Key backup payload')
   }
-  return {
+  const strictConversationsUpdatedAt: Record<string, string> = {}
+  if (
+    parsed.strict_conversations_updated_at &&
+    typeof parsed.strict_conversations_updated_at === 'object'
+  ) {
+    for (const [convId, ts] of Object.entries(parsed.strict_conversations_updated_at)) {
+      if (typeof ts === 'string') {
+        strictConversationsUpdatedAt[convId] = ts
+      }
+    }
+  }
+  const result: KeyBackupPayloadV1 = {
     v: 1,
     user_id: parsed.user_id,
     root_id_priv_d: parsed.root_id_priv_d,
@@ -1096,6 +1107,13 @@ export async function decryptKeyBackup(params: {
     strict_verified_only: Boolean(parsed.strict_verified_only),
     strict_conversations: parsed.strict_conversations ?? {},
   }
+  if (typeof parsed.strict_updated_at === 'string') {
+    result.strict_updated_at = parsed.strict_updated_at
+  }
+  if (Object.keys(strictConversationsUpdatedAt).length > 0) {
+    result.strict_conversations_updated_at = strictConversationsUpdatedAt
+  }
+  return result
 }
 
 // ---- Safety Numbers (12x5 digits) & Direct Public-Key QR Payloads ----

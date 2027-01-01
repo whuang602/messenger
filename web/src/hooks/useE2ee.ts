@@ -48,9 +48,6 @@ export interface E2eeController {
   closeVerifyModal: () => void
   dismissPendingPlaintext: () => void
   setPendingPlaintext: (action: PendingPlaintextAction | null) => void
-  isPlaintextApprovedFor: (convId: string, missingUserIds: readonly string[]) => boolean
-  approvePlaintextFor: (convId: string, missingUserIds: readonly string[]) => void
-  clearPlaintextApprovalFor: (convId: string) => void
   setupNewIdentity: (label?: string) => Promise<E2eeSetupResult>
   restoreFromRecoveryKey: (
     recoveryKey: string,
@@ -94,10 +91,6 @@ export interface E2eeController {
   onEpochRotated: (convId: string, epoch: number, memberIds: readonly string[]) => void
   onPeerE2eeChanged: (userId: string) => void
   resetE2ee: () => void
-}
-
-function approvalKey(missingUserIds: readonly string[]): string {
-  return [...missingUserIds].sort().join(',')
 }
 
 /**
@@ -186,7 +179,6 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
   const failedDecryptRevisionRef = useRef<Map<string, number>>(new Map())
   const decryptInFlightRef = useRef<Set<string>>(new Set())
   const syncedEpochAttemptRef = useRef<Set<string>>(new Set())
-  const plaintextApprovedRef = useRef<Map<string, string>>(new Map())
 
   useEffect(() => {
     decryptedRef.current = decryptedByMsgId
@@ -205,7 +197,6 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       decryptedRef.current = {}
       failedDecryptRevisionRef.current.clear()
       syncedEpochAttemptRef.current.clear()
-      plaintextApprovedRef.current.clear()
       return
     }
 
@@ -266,21 +257,6 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
   const openVerifyModal = useCallback(() => setVerifyModalOpen(true), [])
   const closeVerifyModal = useCallback(() => setVerifyModalOpen(false), [])
   const dismissPendingPlaintext = useCallback(() => setPendingPlaintext(null), [])
-
-  const isPlaintextApprovedFor = useCallback(
-    (convId: string, missingUserIds: readonly string[]): boolean => {
-      return plaintextApprovedRef.current.get(convId) === approvalKey(missingUserIds)
-    },
-    [],
-  )
-
-  const approvePlaintextFor = useCallback((convId: string, missingUserIds: readonly string[]) => {
-    plaintextApprovedRef.current.set(convId, approvalKey(missingUserIds))
-  }, [])
-
-  const clearPlaintextApprovalFor = useCallback((convId: string) => {
-    plaintextApprovedRef.current.delete(convId)
-  }, [])
 
   const setupNewIdentity = useCallback(
     async (label?: string) => {
@@ -392,26 +368,42 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
     [sessionAbortRef],
   )
 
+  const clearFailedSyncCaches = useCallback(() => {
+    syncedEpochAttemptRef.current.clear()
+    failedDecryptRevisionRef.current.clear()
+  }, [])
+
   const verifyContactByQr = useCallback(
-    (qrPayload: string, expectedUserId?: string) =>
-      getEngine().verifyContactByQr(qrPayload, expectedUserId),
-    [getEngine],
+    async (qrPayload: string, expectedUserId?: string) => {
+      const res = await getEngine().verifyContactByQr(qrPayload, expectedUserId)
+      clearFailedSyncCaches()
+      return res
+    },
+    [clearFailedSyncCaches, getEngine],
   )
 
   const markContactVerified = useCallback(
-    (userId: string) => getEngine().markContactVerified(userId),
-    [getEngine],
+    async (userId: string) => {
+      await getEngine().markContactVerified(userId)
+      clearFailedSyncCaches()
+    },
+    [clearFailedSyncCaches, getEngine],
   )
 
   const acceptKeyChange = useCallback(
-    (userId: string, newIdentityPub: string, markVerified = false) =>
-      getEngine().acceptKeyChange(userId, newIdentityPub, markVerified),
-    [getEngine],
+    async (userId: string, newIdentityPub: string, markVerified = false) => {
+      await getEngine().acceptKeyChange(userId, newIdentityPub, markVerified)
+      clearFailedSyncCaches()
+    },
+    [clearFailedSyncCaches, getEngine],
   )
 
   const setStrictVerifiedOnly = useCallback(
-    (enabled: boolean, convId?: string) => getEngine().setStrictVerifiedOnly(enabled, convId),
-    [getEngine],
+    async (enabled: boolean, convId?: string) => {
+      await getEngine().setStrictVerifiedOnly(enabled, convId)
+      clearFailedSyncCaches()
+    },
+    [clearFailedSyncCaches, getEngine],
   )
 
   const inspectConversationSecurity = useCallback(
@@ -502,6 +494,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       try {
         const updates: Record<string, DecryptedMessageInfo> = {}
         let needEnvelopeSyncForConv: string | null = null
+        let minMissingEpoch = Number.POSITIVE_INFINITY
 
         for (const msg of candidates) {
           const key = decryptCacheKey(msg)
@@ -519,6 +512,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
             if (!syncedEpochAttemptRef.current.has(attemptKey)) {
               syncedEpochAttemptRef.current.add(attemptKey)
               needEnvelopeSyncForConv = msg.conversation_id
+              if (info.epoch < minMissingEpoch) minMissingEpoch = info.epoch
             }
           }
           updates[key] = info
@@ -530,6 +524,9 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
               needEnvelopeSyncForConv,
               convContext.members,
               sessionAbortRef.current.signal,
+              Number.isFinite(minMissingEpoch)
+                ? { fromEpoch: Math.max(0, minMissingEpoch - 1) }
+                : undefined,
             )
             .catch(() => 0)
           if (sessionEpoch !== sessionEpochRef.current) return
@@ -614,7 +611,6 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
     failedDecryptRevisionRef.current.clear()
     decryptInFlightRef.current.clear()
     syncedEpochAttemptRef.current.clear()
-    plaintextApprovedRef.current.clear()
     setDecryptedByMsgId({})
     setPendingPlaintext(null)
     setSetupModalOpen(false)
@@ -646,9 +642,6 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       closeVerifyModal,
       dismissPendingPlaintext,
       setPendingPlaintext,
-      isPlaintextApprovedFor,
-      approvePlaintextFor,
-      clearPlaintextApprovalFor,
       setupNewIdentity,
       restoreFromRecoveryKey,
       resetIdentity,
@@ -675,10 +668,8 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
     [
       acceptKeyChange,
       applyDecryptedView,
-      approvePlaintextFor,
       bootstrapError,
       clearLocalVault,
-      clearPlaintextApprovalFor,
       closeSetupModal,
       closeVerifyModal,
       decryptDownloadedAttachment,
@@ -689,7 +680,6 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       ensureMessagesDecrypted,
       fetchAndVerifyBundles,
       inspectConversationSecurity,
-      isPlaintextApprovedFor,
       markContactVerified,
       onEpochRotated,
       onPeerE2eeChanged,

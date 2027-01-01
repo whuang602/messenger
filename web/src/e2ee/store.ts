@@ -29,6 +29,8 @@ export interface E2eeVaultRecord {
   backupVersion: number
   /** `conversationId -> epochStr -> EpochLocalMeta` */
   epochs: Record<string, Record<string, EpochLocalMeta>>
+  /** Per-conversation high-water mark of the highest epoch fetched via `listConversationEnvelopes`. */
+  syncedEnvelopesUpToEpoch?: Record<string, number>
   /** `peerUserId -> PinnedIdentity` */
   pinnedIdentities: Record<string, PinnedIdentity>
   strictVerifiedOnly: boolean

@@ -13,6 +13,7 @@ import {
   encodeBase64,
   encodeRecoveryKey,
   encryptAttachmentBlob,
+  encryptKeyBackup,
   encryptMessageBody,
   formatQrIdentityPayload,
   generateDeviceKeyMaterial,
@@ -417,5 +418,54 @@ describe('E2EE crypto primitives & negative security guards', () => {
         }),
       /malformed encrypted attachment descriptor/i,
     )
+  })
+
+  it('preserves strict_updated_at, strict_conversations_updated_at, and previous_identity_pubs through encryptKeyBackup/decryptKeyBackup', async () => {
+    const userId = '11111111-1111-4111-8111-111111111111'
+    const peerId = '22222222-2222-4222-8222-222222222222'
+    const convId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const root = await generateRootIdentityKeyPair()
+    const peer1 = await generateRootIdentityKeyPair()
+    const peer2 = await generateRootIdentityKeyPair()
+    const rec = generateRecoveryKey()
+    const bakKey = await deriveBackupKey(rec.raw, userId)
+
+    const enc = await encryptKeyBackup({
+      backupKey: bakKey,
+      userId,
+      payload: {
+        v: 1,
+        user_id: userId,
+        root_id_priv_d: root.privateScalarB64,
+        root_id_pub: root.publicKeyB64,
+        epochs: {},
+        pinned_identities: {
+          [peerId]: {
+            identity_pub: peer2.publicKeyB64,
+            trust: 'tofu',
+            pinned_at: '2026-12-31T02:00:00.000Z',
+            verified_at: null,
+            mismatch_alarm: null,
+            previous_identity_pubs: [peer1.publicKeyB64],
+          },
+        },
+        strict_verified_only: false,
+        strict_updated_at: '2026-12-31T02:05:00.000Z',
+        strict_conversations: { [convId]: false },
+        strict_conversations_updated_at: { [convId]: '2026-12-31T02:06:00.000Z' },
+      },
+    })
+    const dec = await decryptKeyBackup({
+      backupKey: bakKey,
+      userId,
+      nonceB64: enc.nonce,
+      ciphertextB64: enc.ciphertext,
+    })
+    assert.equal(dec.strict_verified_only, false)
+    assert.equal(dec.strict_updated_at, '2026-12-31T02:05:00.000Z')
+    assert.deepEqual(dec.strict_conversations_updated_at, {
+      [convId]: '2026-12-31T02:06:00.000Z',
+    })
+    assert.deepEqual(dec.pinned_identities[peerId]?.previous_identity_pubs, [peer1.publicKeyB64])
   })
 })

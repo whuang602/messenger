@@ -104,8 +104,8 @@ async function main() {
     senderSignPrivateKey: aliceDev.signPrivateKey,
     targetDeviceId: IDS.bob_device_id,
     targetDhPubB64: bobDev.dhPubB64,
-    ephemeralKeyPair: { privateKey: ephDhPriv, publicKeyB64: ephKp.publicKeyB64 },
-    nonce: wrapNonce,
+    ephemeralKeyPairOverride: { privateKey: ephDhPriv, publicKeyB64: ephKp.publicKeyB64 },
+    nonceOverride: wrapNonce,
   })
 
   const pngBytes = decodeBase64(SAMPLE_PNG_B64)
@@ -115,8 +115,8 @@ async function main() {
     conversationId: IDS.conversation_id,
     plaintextBytes: pngBytes,
     filename: 'pixel.png',
-    fileKey,
-    fileNonce,
+    fileKeyOverride: fileKey,
+    fileNonceOverride: fileNonce,
   })
   const attachmentDescriptor = {
     attachment_id: IDS.attachment_id,
@@ -140,7 +140,7 @@ async function main() {
     epoch: 1,
     senderDeviceId: IDS.alice_device_id,
     plaintext: msgPlaintext,
-    nonce: msgNonce,
+    nonceOverride: msgNonce,
   })
 
   const recoveryRaw = Uint8Array.from({ length: 32 }, (_, i) => (i * 13 + 5) & 0xff)
@@ -172,7 +172,7 @@ async function main() {
     backupKey,
     userId: IDS.alice_user_id,
     payload: backupPlaintext,
-    nonce: backupNonce,
+    nonceOverride: backupNonce,
   })
 
   const asUtf8 = (v) => (typeof v === 'string' ? v : utf8Decode(v))
