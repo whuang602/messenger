@@ -78,6 +78,12 @@ impl MirroredStore {
         Ok(pg_val)
     }
 
+    /// Lightweight co-member lookup for E2EE peer lifecycle broadcasts (avoids
+    /// unread counts, last-message decryption, and shadow reads).
+    pub async fn list_e2ee_peer_user_ids(&self, user_id: Uuid) -> StorageResult<Vec<Uuid>> {
+        self.postgres.list_e2ee_peer_user_ids(user_id).await
+    }
+
     // ---- E2EE Cross-Signed Devices & Public Bundles ----
 
     pub async fn register_user_device(&self, mut device: UserDevice) -> StorageResult<UserDevice> {

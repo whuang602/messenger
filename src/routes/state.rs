@@ -448,19 +448,17 @@ impl AppState {
     pub(super) async fn broadcast_e2ee_peer_event(&self, actor_id: Uuid, msg: ServerWsMessage) {
         let mut recipients = std::collections::HashSet::new();
         recipients.insert(actor_id);
-        match self.store.list_user_conversation_summaries(actor_id).await {
-            Ok(convs) => {
-                for conv in convs {
-                    for &member_id in &conv.members {
-                        recipients.insert(member_id);
-                    }
+        match self.store.list_e2ee_peer_user_ids(actor_id).await {
+            Ok(peer_ids) => {
+                for peer_id in peer_ids {
+                    recipients.insert(peer_id);
                 }
             }
             Err(err) => {
                 tracing::warn!(
                     user_id = %actor_id,
                     error = %err,
-                    "failed to list conversations for E2EE peer broadcast; notifying actor only"
+                    "failed to list E2EE peers for broadcast; notifying actor only"
                 );
             }
         }

@@ -708,6 +708,7 @@ impl PostgresStore {
         }
 
         let current_epoch: i32 = conv_row.get("current_e2ee_epoch");
+        let creator_id: Option<Uuid> = conv_row.get("creator_id");
         if expected_current_epoch != current_epoch {
             tx.rollback().await?;
             return Err(StorageError::AlreadyExists(format!(
@@ -844,11 +845,15 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
 
+        let is_group_owner = creator_id == Some(actor_id);
         let mut insert_only_envelopes: Vec<&NewKeyEnvelope> = new_epoch_envelopes.iter().collect();
         let mut self_historical_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
+        let mut owner_peer_historical_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
         for env in historical_envelopes {
             if active_devices.get(&env.target_device_id) == Some(&actor_id) {
                 self_historical_envelopes.push(env);
+            } else if is_group_owner {
+                owner_peer_historical_envelopes.push(env);
             } else {
                 insert_only_envelopes.push(env);
             }
@@ -871,6 +876,16 @@ impl PostgresStore {
         )
         .await?;
         inserted_envelopes.extend(self_upserted);
+        let owner_upserted = bulk_upsert_owner_backfill_envelopes(
+            &mut tx,
+            conversation_id,
+            sender_device_id,
+            actor_id,
+            &owner_peer_historical_envelopes,
+            now,
+        )
+        .await?;
+        inserted_envelopes.extend(owner_upserted);
 
         tx.commit().await?;
 
@@ -921,7 +936,7 @@ impl PostgresStore {
         let mut tx = self.pool().begin().await?;
 
         let conv_row = sqlx::query(
-            "SELECT current_e2ee_epoch FROM conversations WHERE id = $1 FOR UPDATE",
+            "SELECT current_e2ee_epoch, creator_id FROM conversations WHERE id = $1 FOR UPDATE",
         )
         .bind(conversation_id)
         .fetch_optional(&mut *tx)
@@ -956,6 +971,7 @@ impl PostgresStore {
         }
 
         let current_epoch: i32 = conv_row.get("current_e2ee_epoch");
+        let creator_id: Option<Uuid> = conv_row.get("creator_id");
         if current_epoch <= 0 {
             tx.rollback().await?;
             return Err(StorageError::InvalidInput(
@@ -997,9 +1013,11 @@ impl PostgresStore {
         }
 
         let sender_min_epoch = *min_epoch_by_user.get(&actor_id).unwrap_or(&1);
+        let is_group_owner = creator_id == Some(actor_id);
 
         let mut seen_keys: HashSet<(i32, Uuid)> = HashSet::new();
         let mut self_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
+        let mut owner_peer_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
         let mut peer_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
         for env in envelopes {
             if env.epoch < 1 || env.epoch > current_epoch {
@@ -1026,6 +1044,8 @@ impl PostgresStore {
                     Some(&min_ep) if env.epoch >= min_ep => {
                         if owner_id == actor_id {
                             self_envelopes.push(env);
+                        } else if is_group_owner {
+                            owner_peer_envelopes.push(env);
                         } else {
                             peer_envelopes.push(env);
                         }
@@ -1070,6 +1090,16 @@ impl PostgresStore {
         )
         .await?;
         inserted.extend(self_upserted);
+        let owner_upserted = bulk_upsert_owner_backfill_envelopes(
+            &mut tx,
+            conversation_id,
+            sender_device_id,
+            actor_id,
+            &owner_peer_envelopes,
+            now,
+        )
+        .await?;
+        inserted.extend(owner_upserted);
 
         tx.commit().await?;
         Ok(inserted)
@@ -1380,6 +1410,23 @@ impl PostgresStore {
         .await?;
         Ok(rows.into_iter().map(row_to_backup_meta).collect())
     }
+
+    /// Lightweight query returning distinct user IDs sharing at least one conversation
+    /// with `user_id`, used for broadcasting E2EE identity/device lifecycle events
+    /// without loading conversation summaries or decrypting last-message previews.
+    pub async fn list_e2ee_peer_user_ids(&self, user_id: Uuid) -> StorageResult<Vec<Uuid>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT cm2.user_id
+             FROM conversation_members cm1
+             JOIN conversation_members cm2 ON cm2.conversation_id = cm1.conversation_id
+             WHERE cm1.user_id = $1
+             ORDER BY cm2.user_id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.into_iter().map(|r| r.get("user_id")).collect())
+    }
 }
 
 async fn bulk_insert_envelopes(
@@ -1473,6 +1520,64 @@ async fn bulk_upsert_self_envelopes(
     .bind(&wrapped_keys)
     .bind(&signatures)
     .bind(actor_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows.into_iter().map(row_to_envelope).collect())
+}
+
+/// Inserts historical peer-backfill envelopes authored by the group owner, allowing the
+/// group owner to supersede third-party (potentially squatted) envelopes while preserving
+/// the target user's own self-envelopes and remaining idempotent across owner retries.
+async fn bulk_upsert_owner_backfill_envelopes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conversation_id: Uuid,
+    sender_device_id: Uuid,
+    owner_user_id: Uuid,
+    envelopes: &[&NewKeyEnvelope],
+    now: OffsetDateTime,
+) -> StorageResult<Vec<ConversationKeyEnvelope>> {
+    if envelopes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let epochs: Vec<i32> = envelopes.iter().map(|e| e.epoch).collect();
+    let target_ids: Vec<Uuid> = envelopes.iter().map(|e| e.target_device_id).collect();
+    let ephemeral_pubs: Vec<&str> = envelopes.iter().map(|e| e.ephemeral_pub.as_str()).collect();
+    let wrapped_keys: Vec<&str> = envelopes.iter().map(|e| e.wrapped_key.as_str()).collect();
+    let signatures: Vec<&str> = envelopes.iter().map(|e| e.signature.as_str()).collect();
+
+    let rows = sqlx::query(
+        "INSERT INTO conversation_key_envelopes
+            (conversation_id, epoch, target_device_id, sender_device_id,
+             ephemeral_pub, wrapped_key, signature, created_at)
+         SELECT $1, u.epoch, u.target_device_id, $2, u.ephemeral_pub, u.wrapped_key, u.signature, $3
+         FROM UNNEST($4::INT[], $5::UUID[], $6::TEXT[], $7::TEXT[], $8::TEXT[])
+              AS u(epoch, target_device_id, ephemeral_pub, wrapped_key, signature)
+         ON CONFLICT (conversation_id, epoch, target_device_id) DO UPDATE
+         SET sender_device_id = EXCLUDED.sender_device_id,
+             ephemeral_pub    = EXCLUDED.ephemeral_pub,
+             wrapped_key      = EXCLUDED.wrapped_key,
+             signature        = EXCLUDED.signature,
+             created_at       = EXCLUDED.created_at
+         WHERE NOT EXISTS (
+             SELECT 1
+             FROM user_devices sd
+             JOIN user_devices td ON td.device_id = conversation_key_envelopes.target_device_id
+             WHERE sd.device_id = conversation_key_envelopes.sender_device_id
+               AND (sd.user_id = td.user_id OR sd.user_id = $9)
+         )
+         RETURNING conversation_id, epoch, target_device_id, sender_device_id,
+                   ephemeral_pub, wrapped_key, signature, created_at",
+    )
+    .bind(conversation_id)
+    .bind(sender_device_id)
+    .bind(now)
+    .bind(&epochs)
+    .bind(&target_ids)
+    .bind(&ephemeral_pubs)
+    .bind(&wrapped_keys)
+    .bind(&signatures)
+    .bind(owner_user_id)
     .fetch_all(&mut **tx)
     .await?;
 

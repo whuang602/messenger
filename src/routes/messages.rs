@@ -146,6 +146,11 @@ impl AppState {
                 "this conversation has end-to-end encryption enabled; plaintext messages are not permitted".into(),
             ));
         }
+        if conversation.current_e2ee_epoch == 0 && is_e2ee {
+            return Err(AppError::BadRequest(
+                "cannot send an encrypted message before an E2EE epoch has been created for this conversation".into(),
+            ));
+        }
 
         let attachment_meta = if let Some(att_id) = input.attachment_id {
             let meta = self

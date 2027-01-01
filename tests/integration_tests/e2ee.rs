@@ -934,17 +934,7 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .await
         .unwrap();
 
-    // Send a pre-join message (so last_seq = 1) and establish epoch 1.
-    server
-        .send_message(
-            alice_tok,
-            json!({
-                "conversation_id": private_group.id,
-                "content_type": E2EE_MESSAGE_CONTENT_TYPE,
-                "body": "{\"v\":1,\"epoch\":1,\"ct\":\"prejoin\"}",
-            }),
-        )
-        .await;
+    // Establish epoch 1, then send a pre-join E2EE message (so last_seq = 1).
     let rot1 = server
         .client
         .post(server.url(&format!(
@@ -974,6 +964,16 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .await
         .unwrap();
     assert_eq!(rot1.status(), StatusCode::CREATED);
+    server
+        .send_message(
+            alice_tok,
+            json!({
+                "conversation_id": private_group.id,
+                "content_type": E2EE_MESSAGE_CONTENT_TYPE,
+                "body": "{\"v\":1,\"epoch\":1,\"ct\":\"prejoin\"}",
+            }),
+        )
+        .await;
 
     // Add Carol -> visible_from_seq = 1, min_e2ee_epoch = 2 (cannot receive pre-join epoch 1!).
     let add_carol = server
@@ -1183,16 +1183,6 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .json()
         .await
         .unwrap();
-    server
-        .send_message(
-            alice_tok,
-            json!({
-                "conversation_id": shared_group.id,
-                "content_type": E2EE_MESSAGE_CONTENT_TYPE,
-                "body": "{\"v\":1,\"epoch\":1,\"ct\":\"shared\"}",
-            }),
-        )
-        .await;
     let shared_rot1 = server
         .client
         .post(server.url(&format!(
@@ -1222,6 +1212,16 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .await
         .unwrap();
     assert_eq!(shared_rot1.status(), StatusCode::CREATED);
+    server
+        .send_message(
+            alice_tok,
+            json!({
+                "conversation_id": shared_group.id,
+                "content_type": E2EE_MESSAGE_CONTENT_TYPE,
+                "body": "{\"v\":1,\"epoch\":1,\"ct\":\"shared\"}",
+            }),
+        )
+        .await;
 
     let add_dave = server
         .client
@@ -1232,6 +1232,30 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .await
         .unwrap();
     assert_eq!(add_dave.status(), StatusCode::OK);
+
+    // Anti-squatting: non-owner Bob races ahead and squats Dave's epoch-1 slot with garbage;
+    // group owner Alice MUST still supersede Bob's third-party slot on backfill!
+    let bob_squat = server
+        .client
+        .post(server.url(&format!(
+            "/api/v1/conversations/{}/e2ee/envelopes",
+            shared_group.id
+        )))
+        .bearer_auth(bob_tok)
+        .json(&json!({
+            "sender_device_id": bob_dev.device_id,
+            "envelopes": [{
+                "epoch": 1,
+                "target_device_id": dave_dev.device_id,
+                "ephemeral_pub": sample_pubkey(0x99),
+                "wrapped_key": sample_wrapped_key(0x99),
+                "signature": sample_sig(0x99),
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_squat.status(), StatusCode::OK);
 
     let shared_rot2: EpochRotationResponse = server
         .client
@@ -1293,6 +1317,13 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .json()
         .await
         .unwrap();
+    let dave_ep1 = dave_envs
+        .envelopes
+        .iter()
+        .find(|e| e.epoch == 1)
+        .expect("dave should have epoch 1 envelope");
+    assert_eq!(dave_ep1.sender_device_id, alice_dev.device_id);
+    assert_eq!(dave_ep1.wrapped_key, sample_wrapped_key(0x87));
     assert_eq!(dave_envs.envelopes.len(), 2);
     assert_eq!(dave_envs.envelopes[0].epoch, 1);
     assert_eq!(dave_envs.envelopes[1].epoch, 2);
@@ -1567,6 +1598,67 @@ async fn e2ee_encrypted_blobs_and_32kib_e2ee_messages_over_http_and_ws() {
     )
     .await;
 
+    // Plaintext 16 KiB + 1 is rejected (before E2EE epoch is enabled), and E2EE on epoch 0 is rejected.
+    let too_big_plain = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(alice_tok)
+        .json(&json!({
+            "conversation_id": conv.id,
+            "content_type": "text/plain",
+            "body": "x".repeat(16 * 1024 + 1),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_error(too_big_plain, StatusCode::BAD_REQUEST, "bad_request").await;
+
+    let e2ee_before_epoch = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(alice_tok)
+        .json(&json!({
+            "conversation_id": conv.id,
+            "content_type": E2EE_MESSAGE_CONTENT_TYPE,
+            "body": "{\"v\":1,\"epoch\":1,\"ct\":\"too_early\"}",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_error(e2ee_before_epoch, StatusCode::BAD_REQUEST, "bad_request").await;
+
+    // Establish epoch 1 on conv before sending application/x-e2ee-v1 messages.
+    publish_identity(&server, alice_tok, 0xA1).await;
+    publish_identity(&server, bob_tok, 0xA2).await;
+    let alice_dev = register_device(&server, alice_tok, alice.user.id, 0xA1, "Alice", 0xA3).await;
+    let bob_dev = register_device(&server, bob_tok, bob.user.id, 0xA2, "Bob", 0xA4).await;
+    let ep1 = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/epochs", conv.id)))
+        .bearer_auth(alice_tok)
+        .json(&json!({
+            "expected_current_epoch": 0,
+            "sender_device_id": alice_dev.device_id,
+            "envelopes": [
+                {
+                    "target_device_id": alice_dev.device_id,
+                    "ephemeral_pub": sample_pubkey(0xA5),
+                    "wrapped_key": sample_wrapped_key(0xA5),
+                    "signature": sample_sig(0xA5),
+                },
+                {
+                    "target_device_id": bob_dev.device_id,
+                    "ephemeral_pub": sample_pubkey(0xA6),
+                    "wrapped_key": sample_wrapped_key(0xA6),
+                    "signature": sample_sig(0xA6),
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ep1.status(), StatusCode::CREATED);
+
     // 2. Link blob in a 24 KiB application/x-e2ee-v1 message (above 16 KiB plaintext cap).
     let e2ee_24k = format!(
         "{{\"v\":1,\"epoch\":1,\"ct\":\"{}\"}}",
@@ -1586,21 +1678,7 @@ async fn e2ee_encrypted_blobs_and_32kib_e2ee_messages_over_http_and_ws() {
     assert_eq!(msg.content_type, E2EE_MESSAGE_CONTENT_TYPE);
     assert_eq!(msg.attachment.as_ref().map(|a| a.id), Some(meta.id));
 
-    // Plaintext 16 KiB + 1 is STILL rejected, and E2EE 32 KiB + 1 is rejected.
-    let too_big_plain = server
-        .client
-        .post(server.url("/api/v1/messages"))
-        .bearer_auth(alice_tok)
-        .json(&json!({
-            "conversation_id": conv.id,
-            "content_type": "text/plain",
-            "body": "x".repeat(16 * 1024 + 1),
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_error(too_big_plain, StatusCode::BAD_REQUEST, "bad_request").await;
-
+    // E2EE 32 KiB + 1 is STILL rejected.
     let too_big_e2ee = server
         .client
         .post(server.url("/api/v1/messages"))
@@ -2565,6 +2643,37 @@ async fn e2ee_ws_escaped_32kib_body_and_non_ascii_rejection() {
     let alice = server.register("alice").await;
     let bob = server.register("bob").await;
     let conv = server.direct_conversation(&alice.token, "bob").await;
+
+    publish_identity(&server, &alice.token, 0xB1).await;
+    publish_identity(&server, &bob.token, 0xB2).await;
+    let alice_dev = register_device(&server, &alice.token, alice.user.id, 0xB1, "Alice", 0xB3).await;
+    let bob_dev = register_device(&server, &bob.token, bob.user.id, 0xB2, "Bob", 0xB4).await;
+    let ep1 = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/epochs", conv.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "expected_current_epoch": 0,
+            "sender_device_id": alice_dev.device_id,
+            "envelopes": [
+                {
+                    "target_device_id": alice_dev.device_id,
+                    "ephemeral_pub": sample_pubkey(0xB5),
+                    "wrapped_key": sample_wrapped_key(0xB5),
+                    "signature": sample_sig(0xB5),
+                },
+                {
+                    "target_device_id": bob_dev.device_id,
+                    "ephemeral_pub": sample_pubkey(0xB6),
+                    "wrapped_key": sample_wrapped_key(0xB6),
+                    "signature": sample_sig(0xB6),
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ep1.status(), StatusCode::CREATED);
 
     // 1. Non-ASCII / control chars in application/x-e2ee-v1 are rejected with 400 (PR33-H6).
     for bad_body in ["{\"ct\":\"emoji🔐\"}", "{\"ct\":\"line1\nline2\"}"] {

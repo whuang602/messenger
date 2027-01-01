@@ -1118,6 +1118,14 @@ impl PostgresStore {
                 "this conversation has end-to-end encryption enabled; plaintext messages are not permitted".into(),
             ));
         }
+        if current_e2ee_epoch == 0
+            && crate::models::is_e2ee_message_content_type(&new_msg.content_type)
+        {
+            tx.rollback().await?;
+            return Err(StorageError::InvalidInput(
+                "cannot send an encrypted message before an E2EE epoch has been created for this conversation".into(),
+            ));
+        }
 
         let attachment_meta = if let Some(att_id) = new_msg.attachment_id {
             let row = sqlx::query(
