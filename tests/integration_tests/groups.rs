@@ -757,9 +757,7 @@ async fn group_chat_strict_authorization_and_validation() {
 
 #[tokio::test]
 async fn group_chat_encryption_at_rest_and_startup_backfill_parity() {
-    use messenger_server::crypto::{
-        DataCipher, ENCRYPTED_ATTACHMENT_MAGIC, ENCRYPTED_BODY_PREFIX,
-    };
+    use messenger_server::crypto::DataCipher;
     use messenger_server::models::AttachmentMeta;
 
     let isolated = create_isolated_pg_db().await;
@@ -890,7 +888,7 @@ async fn group_chat_encryption_at_rest_and_startup_backfill_parity() {
         .fetch_one(store.postgres().pool())
         .await
         .unwrap();
-    assert!(raw_body.starts_with(ENCRYPTED_BODY_PREFIX));
+    assert!(raw_body.starts_with("enc:v2:v1:"));
     assert!(!raw_body.contains(secret_text));
 
     let raw_att_bytes: Vec<u8> = sqlx::query_scalar("SELECT data FROM attachments WHERE id = $1")
@@ -898,7 +896,7 @@ async fn group_chat_encryption_at_rest_and_startup_backfill_parity() {
         .fetch_one(store.postgres().pool())
         .await
         .unwrap();
-    assert!(raw_att_bytes.starts_with(ENCRYPTED_ATTACHMENT_MAGIC));
+    assert!(raw_att_bytes.starts_with(b"MENC\x02\x02v1"));
     assert_ne!(raw_att_bytes, secret_png);
 
     // Verify plaintext never appears in db-engine file on disk.

@@ -6,7 +6,9 @@ use uuid::Uuid;
 use crate::models::{Conversation, Message, User, sha256_hex, utc_now_micros};
 use crate::storage::{AuditDiscrepancy, AuditReport, StorageError, StorageResult};
 
-use super::{MirroredStore, decrypt_attachment_bytes_opt, redact_token};
+use super::{
+    MirroredStore, decrypt_attachment_bytes_opt, decrypt_message_body_opt, redact_token,
+};
 use super::telemetry::{
     MAX_AUDIT_DISCREPANCIES, redacted_attachment_summary, snapshot,
 };
@@ -19,14 +21,13 @@ impl MirroredStore {
     /// DB secondary indexes (`user_by_name`, `user_convs`, `user_undelivered`) —
     /// between PostgreSQL and `db-engine`.
     ///
-    /// Only one audit may run at a time; a concurrent call fails fast with
-    /// `StorageError::InvalidInput("audit already in progress")`. Message bodies,
-    /// raw image bytes, and session tokens are redacted from the report.
+    /// Only one audit or re-encryption batch may run at a time; a concurrent call fails
+    /// fast with `StorageError::Conflict("storage audit or re-encryption already in progress")`.
+    /// Message bodies, raw image bytes, and session tokens are redacted from the report.
     pub async fn run_full_audit(&self) -> StorageResult<AuditReport> {
-        let _permit = self
-            .audit_permit
-            .try_acquire()
-            .map_err(|_| StorageError::InvalidInput("audit already in progress".into()))?;
+        let _permit = self.maintenance_permit.try_acquire().map_err(|_| {
+            StorageError::Conflict("storage audit or re-encryption already in progress".into())
+        })?;
 
         if !self.mode.mirrors_writes() {
             return Err(StorageError::InvalidInput(
@@ -82,7 +83,7 @@ impl MirroredStore {
             &mut discrepancies,
         );
 
-        // 4. Messages
+        // 4. Messages (exact stored parity + at-rest decryptability under configured key ring)
         let pg_msgs = self.postgres.list_all_messages().await?;
         self.custom_db.flush().await?;
         let custom_msgs = self.custom_db.list_all_messages().await?;
@@ -93,6 +94,25 @@ impl MirroredStore {
             |id| id.to_string(),
             &mut discrepancies,
         );
+        for msg in &pg_msgs {
+            if decrypt_message_body_opt(
+                self.key_ring.as_ref(),
+                msg.id,
+                msg.conversation_id,
+                &msg.body,
+            )
+            .is_err()
+            {
+                discrepancies.push(AuditDiscrepancy {
+                    entity_type: "message".into(),
+                    entity_id: msg.id.to_string(),
+                    issue: "message body failed at-rest decryption under configured key ring"
+                        .into(),
+                    postgres_value: snapshot(msg),
+                    custom_db_value: None,
+                });
+            }
+        }
 
         // 5. Read cursors
         let pg_cursors = self.postgres.list_all_read_cursors().await?;
@@ -150,7 +170,7 @@ impl MirroredStore {
             match (pg_att, custom_att) {
                 (Some(pg), Ok(Some(custom))) => {
                     let decrypted_hash_matches = match decrypt_attachment_bytes_opt(
-                        self.cipher.as_ref(),
+                        self.key_ring.as_ref(),
                         pg.meta.id,
                         pg.meta.conversation_id,
                         &pg.data,

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -22,21 +23,53 @@ pub const MIN_PASSWORD_LEN: usize = 8;
 /// Maximum accepted password length in bytes (prevents DoS on password hashing).
 pub const MAX_PASSWORD_LEN: usize = 128;
 
-/// Prefix marking an AES-256-GCM encrypted message body stored in PostgreSQL and `db-engine`.
+/// Prefix marking a legacy v1 AES-256-GCM encrypted message body stored in PostgreSQL and `db-engine`.
 pub const ENCRYPTED_BODY_PREFIX: &str = "enc:v1:";
-/// Prefix escaping literal plaintext bodies that start with `enc:v1:` or `raw:v1:` when
-/// encryption at rest is disabled, preventing prefix-injection read errors.
+/// Prefix marking a key-versioned v2 AES-256-GCM encrypted message body (`enc:v2:<kid>:<b64>`).
+pub const ENCRYPTED_BODY_V2_PREFIX: &str = "enc:v2:";
+/// Reserved namespace prefix for all current and future server-side encrypted message formats.
+pub const ENCRYPTED_BODY_NAMESPACE_PREFIX: &str = "enc:";
+/// Reserved namespace prefix for all current and future escaped plaintext message formats.
+pub const RAW_BODY_NAMESPACE_PREFIX: &str = "raw:";
+/// Prefix escaping literal plaintext bodies that start with `enc:` or `raw:`
+/// when encryption at rest is disabled, preventing prefix-injection read errors across
+/// current (`enc:v1:`, `enc:v2:`, `raw:v1:`) and future format versions.
 pub const PLAINTEXT_BODY_ESCAPE_PREFIX: &str = "raw:v1:";
-/// 5-byte magic header marking an AES-256-GCM encrypted attachment payload.
+/// 5-byte magic header marking a legacy v1 AES-256-GCM encrypted attachment payload.
 /// Chosen so it never collides with PNG, JPEG, GIF, or WebP magic headers.
 pub const ENCRYPTED_ATTACHMENT_MAGIC: &[u8; 5] = b"MENC\x01";
+/// 5-byte magic header marking a key-versioned v2 AES-256-GCM encrypted attachment payload
+/// (`MENC\x02<kid_len:u8><kid_bytes><nonce_12B><ciphertext>`).
+pub const ENCRYPTED_ATTACHMENT_V2_MAGIC: &[u8; 5] = b"MENC\x02";
+/// Implicit key ID used for legacy `DATA_ENCRYPTION_KEY` configurations and `enc:v1:` / `MENC\x01` rows.
+pub const LEGACY_KEY_ID: &str = "v1";
+/// Maximum permitted length in ASCII bytes for an at-rest encryption key ID (`<kid>`).
+pub const MAX_KEY_ID_LEN: usize = 32;
 const AES_GCM_NONCE_LEN: usize = 12;
 
+/// Validates an at-rest encryption key ID (`1..=32` ASCII characters from `[A-Za-z0-9_-]`).
+pub fn validate_key_id(kid: &str) -> Result<(), String> {
+    if kid.is_empty() || kid.len() > MAX_KEY_ID_LEN {
+        return Err(format!(
+            "encryption key id must be 1..={MAX_KEY_ID_LEN} ASCII characters"
+        ));
+    }
+    if !kid
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "encryption key id {kid:?} may only contain ASCII letters, digits, '_' or '-'"
+        ));
+    }
+    Ok(())
+}
+
 /// Escapes plaintext message bodies before storing them unencrypted so user-supplied text
-/// beginning with `enc:v1:` or `raw:v1:` can never be confused with ciphertext.
+/// beginning with `enc:` or `raw:` can never be confused with current or future storage prefixes.
 pub fn encode_plaintext_body_for_storage(plaintext: &str) -> String {
-    if plaintext.starts_with(ENCRYPTED_BODY_PREFIX)
-        || plaintext.starts_with(PLAINTEXT_BODY_ESCAPE_PREFIX)
+    if plaintext.starts_with(ENCRYPTED_BODY_NAMESPACE_PREFIX)
+        || plaintext.starts_with(RAW_BODY_NAMESPACE_PREFIX)
     {
         format!("{PLAINTEXT_BODY_ESCAPE_PREFIX}{plaintext}")
     } else {
@@ -247,7 +280,8 @@ impl DataCipher {
         ))
     }
 
-    /// Decrypts a stored message body. Escaped `raw:v1:` and legacy unencrypted strings pass through.
+    /// Decrypts a stored v1 message body. Escaped `raw:v1:` and legacy unencrypted strings pass through.
+    /// Rejects v2 ciphertexts (`enc:v2:`) fail-closed; use [`DataKeyRing::decrypt_message_body`].
     pub fn decrypt_message_body(
         &self,
         message_id: Uuid,
@@ -257,7 +291,13 @@ impl DataCipher {
         if let Some(raw) = stored.strip_prefix(PLAINTEXT_BODY_ESCAPE_PREFIX) {
             return Ok(raw.to_string());
         }
+        if stored.starts_with(ENCRYPTED_BODY_V2_PREFIX) {
+            return Err("v2 encrypted message body requires DataKeyRing::decrypt_message_body".into());
+        }
         let Some(encoded) = stored.strip_prefix(ENCRYPTED_BODY_PREFIX) else {
+            if stored.starts_with("enc:") || stored.starts_with("raw:") {
+                return Err("unrecognized reserved storage prefix in message body".into());
+            }
             return Ok(stored.to_string());
         };
         let combined = BASE64_STD
@@ -316,14 +356,24 @@ impl DataCipher {
         Ok(out)
     }
 
-    /// Decrypts stored attachment bytes. Legacy unencrypted image payloads pass through unchanged.
+    /// Decrypts stored v1 attachment bytes. Legacy unencrypted image payloads pass through unchanged.
+    /// Rejects v2 ciphertexts (`MENC\x02`) fail-closed; use [`DataKeyRing::decrypt_attachment_bytes`].
     pub fn decrypt_attachment_bytes(
         &self,
         attachment_id: Uuid,
         conversation_id: Uuid,
         stored: &[u8],
     ) -> Result<Vec<u8>, String> {
+        if stored.starts_with(ENCRYPTED_ATTACHMENT_V2_MAGIC) {
+            return Err(
+                "v2 encrypted attachment payload requires DataKeyRing::decrypt_attachment_bytes"
+                    .into(),
+            );
+        }
         let Some(rest) = stored.strip_prefix(ENCRYPTED_ATTACHMENT_MAGIC) else {
+            if stored.starts_with(b"MENC") {
+                return Err("unrecognized reserved MENC header in attachment payload".into());
+            }
             return Ok(stored.to_vec());
         };
         if rest.len() < AES_GCM_NONCE_LEN + 16 {
@@ -346,13 +396,393 @@ impl DataCipher {
                     .to_string()
             })
     }
+
+    fn encrypt_message_body_v2(
+        &self,
+        kid: &str,
+        message_id: Uuid,
+        conversation_id: Uuid,
+        plaintext: &str,
+    ) -> Result<String, String> {
+        let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::try_generate()
+            .map_err(|_| "OS cryptographic RNG unavailable for message nonce".to_string())?;
+        let aad = format!("msg:v2:{kid}:{message_id}:{conversation_id}");
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "AES-256-GCM encryption failed for message body".to_string())?;
+        let mut combined = Vec::with_capacity(AES_GCM_NONCE_LEN + ciphertext.len());
+        combined.extend_from_slice(&nonce);
+        combined.extend_from_slice(&ciphertext);
+        Ok(format!(
+            "{ENCRYPTED_BODY_V2_PREFIX}{kid}:{}",
+            BASE64_STD.encode(combined)
+        ))
+    }
+
+    fn decrypt_message_body_v2_payload(
+        &self,
+        kid: &str,
+        message_id: Uuid,
+        conversation_id: Uuid,
+        encoded: &str,
+    ) -> Result<String, String> {
+        let combined = BASE64_STD
+            .decode(encoded)
+            .map_err(|_| "corrupted v2 encrypted message body (invalid base64)".to_string())?;
+        if combined.len() < AES_GCM_NONCE_LEN + 16 {
+            return Err("corrupted v2 encrypted message body (truncated)".into());
+        }
+        let (nonce_bytes, ciphertext) = combined.split_at(AES_GCM_NONCE_LEN);
+        let nonce = Nonce::try_from(nonce_bytes)
+            .map_err(|_| "corrupted v2 encrypted message body (invalid nonce)".to_string())?;
+        let aad = format!("msg:v2:{kid}:{message_id}:{conversation_id}");
+        let plaintext = self
+            .cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| {
+                format!(
+                    "failed to decrypt v2 message body for key id '{kid}' (wrong key or tampered data)"
+                )
+            })?;
+        String::from_utf8(plaintext)
+            .map_err(|_| "decrypted message body is not valid UTF-8".to_string())
+    }
+
+    fn encrypt_attachment_bytes_v2(
+        &self,
+        kid: &str,
+        attachment_id: Uuid,
+        conversation_id: Uuid,
+        raw: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let kid_bytes = kid.as_bytes();
+        let kid_len = u8::try_from(kid_bytes.len())
+            .map_err(|_| "encryption key id exceeds 255 bytes".to_string())?;
+        let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::try_generate()
+            .map_err(|_| "OS cryptographic RNG unavailable for attachment nonce".to_string())?;
+        let aad = format!("att:v2:{kid}:{attachment_id}:{conversation_id}");
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: raw,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "AES-256-GCM encryption failed for attachment".to_string())?;
+        let mut out = Vec::with_capacity(
+            ENCRYPTED_ATTACHMENT_V2_MAGIC.len()
+                + 1
+                + kid_bytes.len()
+                + AES_GCM_NONCE_LEN
+                + ciphertext.len(),
+        );
+        out.extend_from_slice(ENCRYPTED_ATTACHMENT_V2_MAGIC);
+        out.push(kid_len);
+        out.extend_from_slice(kid_bytes);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    fn decrypt_attachment_bytes_v2_payload(
+        &self,
+        kid: &str,
+        attachment_id: Uuid,
+        conversation_id: Uuid,
+        rest_after_kid: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if rest_after_kid.len() < AES_GCM_NONCE_LEN + 16 {
+            return Err("corrupted v2 encrypted attachment payload (truncated)".into());
+        }
+        let (nonce_bytes, ciphertext) = rest_after_kid.split_at(AES_GCM_NONCE_LEN);
+        let nonce = Nonce::try_from(nonce_bytes)
+            .map_err(|_| "corrupted v2 encrypted attachment payload (invalid nonce)".to_string())?;
+        let aad = format!("att:v2:{kid}:{attachment_id}:{conversation_id}");
+        self.cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| {
+                format!(
+                    "failed to decrypt v2 attachment for key id '{kid}' (wrong key or tampered data)"
+                )
+            })
+    }
 }
 
-/// Helper that decrypts a message body when a cipher is configured, unwraps `raw:v1:`
+/// Key-versioned AES-256-GCM key ring for zero-downtime at-rest key rotation.
+///
+/// The first entry in `DATA_ENCRYPTION_KEYS` is the `active_kid` used for all new writes
+/// (`enc:v2:<kid>:` / `MENC\x02<kid_len><kid>`). Remaining entries are read-only decrypt
+/// keys used to read rows written under previous keys (including legacy `enc:v1:` / `MENC\x01`
+/// rows when key ID `"v1"` is present in the ring).
+#[derive(Clone)]
+pub struct DataKeyRing {
+    active_kid: String,
+    keys: HashMap<String, DataCipher>,
+}
+
+impl fmt::Debug for DataKeyRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataKeyRing")
+            .field("active_kid", &self.active_kid)
+            .field("key_ids", &self.key_ids())
+            .finish()
+    }
+}
+
+impl DataKeyRing {
+    /// Builds a key ring from an ordered `(kid, cipher)` list. The first entry becomes the
+    /// active write key; duplicate or invalid key IDs are rejected.
+    pub fn from_entries(entries: Vec<(String, DataCipher)>) -> Result<Self, String> {
+        if entries.is_empty() {
+            return Err("DATA_ENCRYPTION_KEYS must contain at least one key entry".into());
+        }
+        let mut active_kid = None;
+        let mut keys = HashMap::with_capacity(entries.len());
+        for (kid, cipher) in entries {
+            validate_key_id(&kid)?;
+            if keys.contains_key(&kid) {
+                return Err(format!("duplicate encryption key id '{kid}' in DATA_ENCRYPTION_KEYS"));
+            }
+            if active_kid.is_none() {
+                active_kid = Some(kid.clone());
+            }
+            keys.insert(kid, cipher);
+        }
+        Ok(Self {
+            active_kid: active_kid.expect("non-empty entries checked above"),
+            keys,
+        })
+    }
+
+    /// Wraps a single legacy `DataCipher` (`DATA_ENCRYPTION_KEY`) under key ID `"v1"`.
+    pub fn from_legacy_cipher(cipher: DataCipher) -> Self {
+        let mut keys = HashMap::with_capacity(1);
+        keys.insert(LEGACY_KEY_ID.to_string(), cipher);
+        Self {
+            active_kid: LEGACY_KEY_ID.to_string(),
+            keys,
+        }
+    }
+
+    /// Parses `DATA_ENCRYPTION_KEYS="k2:<64-hex-or-b64>,k1:<64-hex-or-b64>"`.
+    ///
+    /// Error messages never echo raw key material.
+    pub fn from_env_spec(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("DATA_ENCRYPTION_KEYS must not be empty".into());
+        }
+        let mut entries = Vec::new();
+        for (idx, part) in trimmed.split(',').enumerate() {
+            let entry = part.trim();
+            if entry.is_empty() {
+                return Err(format!(
+                    "DATA_ENCRYPTION_KEYS contains an empty entry at position {}",
+                    idx + 1
+                ));
+            }
+            let Some((raw_kid, raw_key)) = entry.split_once(':') else {
+                return Err(format!(
+                    "DATA_ENCRYPTION_KEYS entry at position {} must have format '<kid>:<key>'",
+                    idx + 1
+                ));
+            };
+            let kid = raw_kid.trim();
+            validate_key_id(kid).map_err(|_| {
+                format!(
+                    "DATA_ENCRYPTION_KEYS entry at position {} has an invalid key id (must be 1..={MAX_KEY_ID_LEN} ASCII chars from [A-Za-z0-9_-])",
+                    idx + 1
+                )
+            })?;
+            let cipher = DataCipher::from_encoded(raw_key).map_err(|_| {
+                format!(
+                    "DATA_ENCRYPTION_KEYS entry '{kid}' must be a 32-byte key encoded as 64 hex chars or base64"
+                )
+            })?;
+            entries.push((kid.to_string(), cipher));
+        }
+        Self::from_entries(entries)
+    }
+
+    /// Returns the active write key ID.
+    pub fn active_kid(&self) -> &str {
+        &self.active_kid
+    }
+
+    /// Returns all configured key IDs sorted deterministically.
+    pub fn key_ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self.keys.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Returns `true` if `kid` is present in this key ring.
+    pub fn contains_key_id(&self, kid: &str) -> bool {
+        self.keys.contains_key(kid)
+    }
+
+    /// Exact stored message prefix written by the active key (`enc:v2:<active_kid>:`).
+    pub fn active_message_prefix(&self) -> String {
+        format!("{ENCRYPTED_BODY_V2_PREFIX}{}:", self.active_kid)
+    }
+
+    /// Exact stored attachment header prefix written by the active key (`MENC\x02<len><active_kid>`).
+    pub fn active_attachment_prefix(&self) -> Vec<u8> {
+        let kid_bytes = self.active_kid.as_bytes();
+        let mut prefix = Vec::with_capacity(ENCRYPTED_ATTACHMENT_V2_MAGIC.len() + 1 + kid_bytes.len());
+        prefix.extend_from_slice(ENCRYPTED_ATTACHMENT_V2_MAGIC);
+        prefix.push(kid_bytes.len() as u8);
+        prefix.extend_from_slice(kid_bytes);
+        prefix
+    }
+
+    /// Returns `true` when `stored` already uses the active v2 key prefix.
+    pub fn is_message_on_active_key(&self, stored: &str) -> bool {
+        stored.starts_with(&self.active_message_prefix())
+    }
+
+    /// Returns `true` when `stored` already uses the active v2 attachment header prefix.
+    pub fn is_attachment_on_active_key(&self, stored: &[u8]) -> bool {
+        stored.starts_with(&self.active_attachment_prefix())
+    }
+
+    /// Encrypts a message body under `active_kid` using format `enc:v2:<kid>:<b64>`
+    /// and AAD `msg:v2:{kid}:{message_id}:{conversation_id}`.
+    pub fn encrypt_message_body(
+        &self,
+        message_id: Uuid,
+        conversation_id: Uuid,
+        plaintext: &str,
+    ) -> Result<String, String> {
+        let cipher = self
+            .keys
+            .get(&self.active_kid)
+            .expect("active_kid always exists in DataKeyRing");
+        cipher.encrypt_message_body_v2(&self.active_kid, message_id, conversation_id, plaintext)
+    }
+
+    /// Decrypts a stored message body (`raw:v1:`, `enc:v2:<kid>:`, legacy `enc:v1:`, or plaintext).
+    pub fn decrypt_message_body(
+        &self,
+        message_id: Uuid,
+        conversation_id: Uuid,
+        stored: &str,
+    ) -> Result<String, String> {
+        if let Some(raw) = stored.strip_prefix(PLAINTEXT_BODY_ESCAPE_PREFIX) {
+            return Ok(raw.to_string());
+        }
+        if let Some(rest) = stored.strip_prefix(ENCRYPTED_BODY_V2_PREFIX) {
+            let Some((kid, encoded)) = rest.split_once(':') else {
+                return Err("corrupted v2 encrypted message body (missing key id)".into());
+            };
+            validate_key_id(kid)?;
+            let cipher = self.keys.get(kid).ok_or_else(|| {
+                format!(
+                    "unknown encryption key id '{kid}' for message body; include it in DATA_ENCRYPTION_KEYS"
+                )
+            })?;
+            return cipher.decrypt_message_body_v2_payload(kid, message_id, conversation_id, encoded);
+        }
+        if stored.starts_with(ENCRYPTED_BODY_PREFIX) {
+            let cipher = self.keys.get(LEGACY_KEY_ID).ok_or_else(|| {
+                format!(
+                    "stored message uses legacy v1 encryption; include key id '{LEGACY_KEY_ID}' in DATA_ENCRYPTION_KEYS or set DATA_ENCRYPTION_KEY"
+                )
+            })?;
+            return cipher.decrypt_message_body(message_id, conversation_id, stored);
+        }
+        if stored.starts_with("enc:") || stored.starts_with("raw:") {
+            return Err("unrecognized reserved storage prefix in message body".into());
+        }
+        Ok(stored.to_string())
+    }
+
+    /// Encrypts raw binary attachment bytes under `active_kid` using format
+    /// `MENC\x02<kid_len:u8><kid><nonce_12B><ct>` and AAD `att:v2:{kid}:{attachment_id}:{conversation_id}`.
+    pub fn encrypt_attachment_bytes(
+        &self,
+        attachment_id: Uuid,
+        conversation_id: Uuid,
+        raw: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let cipher = self
+            .keys
+            .get(&self.active_kid)
+            .expect("active_kid always exists in DataKeyRing");
+        cipher.encrypt_attachment_bytes_v2(&self.active_kid, attachment_id, conversation_id, raw)
+    }
+
+    /// Decrypts stored attachment bytes (`MENC\x02...`, legacy `MENC\x01...`, or raw plaintext).
+    pub fn decrypt_attachment_bytes(
+        &self,
+        attachment_id: Uuid,
+        conversation_id: Uuid,
+        stored: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if let Some(rest) = stored.strip_prefix(ENCRYPTED_ATTACHMENT_V2_MAGIC) {
+            if rest.is_empty() {
+                return Err("corrupted v2 encrypted attachment payload (missing key id length)".into());
+            }
+            let kid_len = usize::from(rest[0]);
+            if kid_len == 0 || kid_len > MAX_KEY_ID_LEN || rest.len() < 1 + kid_len {
+                return Err("corrupted v2 encrypted attachment payload (invalid key id header)".into());
+            }
+            let kid = std::str::from_utf8(&rest[1..1 + kid_len])
+                .map_err(|_| "corrupted v2 encrypted attachment payload (non-UTF-8 key id)".to_string())?;
+            validate_key_id(kid)?;
+            let cipher = self.keys.get(kid).ok_or_else(|| {
+                format!(
+                    "unknown encryption key id '{kid}' for attachment; include it in DATA_ENCRYPTION_KEYS"
+                )
+            })?;
+            return cipher.decrypt_attachment_bytes_v2_payload(
+                kid,
+                attachment_id,
+                conversation_id,
+                &rest[1 + kid_len..],
+            );
+        }
+        if stored.starts_with(ENCRYPTED_ATTACHMENT_MAGIC) {
+            let cipher = self.keys.get(LEGACY_KEY_ID).ok_or_else(|| {
+                format!(
+                    "stored attachment uses legacy v1 encryption; include key id '{LEGACY_KEY_ID}' in DATA_ENCRYPTION_KEYS or set DATA_ENCRYPTION_KEY"
+                )
+            })?;
+            return cipher.decrypt_attachment_bytes(attachment_id, conversation_id, stored);
+        }
+        if stored.starts_with(b"MENC") {
+            return Err("unrecognized reserved MENC header in attachment payload".into());
+        }
+        Ok(stored.to_vec())
+    }
+}
+
+/// Helper that decrypts a message body when a key ring is configured, unwraps `raw:v1:`
 /// escaped plaintext bodies, or errors clearly if ciphertext is encountered without
-/// `DATA_ENCRYPTION_KEY`.
+/// `DATA_ENCRYPTION_KEYS` / `DATA_ENCRYPTION_KEY`.
 pub fn decrypt_message_body_opt(
-    cipher: Option<&DataCipher>,
+    key_ring: Option<&DataKeyRing>,
     message_id: Uuid,
     conversation_id: Uuid,
     stored: &str,
@@ -360,27 +790,34 @@ pub fn decrypt_message_body_opt(
     if let Some(raw) = stored.strip_prefix(PLAINTEXT_BODY_ESCAPE_PREFIX) {
         return Ok(raw.to_string());
     }
-    if let Some(c) = cipher {
-        c.decrypt_message_body(message_id, conversation_id, stored)
-    } else if stored.starts_with(ENCRYPTED_BODY_PREFIX) {
-        Err("stored message is encrypted at rest; set DATA_ENCRYPTION_KEY".into())
+    if let Some(ring) = key_ring {
+        ring.decrypt_message_body(message_id, conversation_id, stored)
+    } else if stored.starts_with(ENCRYPTED_BODY_PREFIX) || stored.starts_with(ENCRYPTED_BODY_V2_PREFIX)
+    {
+        Err("stored message is encrypted at rest; set DATA_ENCRYPTION_KEYS or DATA_ENCRYPTION_KEY".into())
+    } else if stored.starts_with("enc:") || stored.starts_with("raw:") {
+        Err("unrecognized reserved storage prefix in message body".into())
     } else {
         Ok(stored.to_string())
     }
 }
 
-/// Helper that decrypts attachment bytes when a cipher is configured, or errors clearly if
-/// encrypted data is encountered without `DATA_ENCRYPTION_KEY`.
+/// Helper that decrypts attachment bytes when a key ring is configured, or errors clearly if
+/// encrypted data is encountered without `DATA_ENCRYPTION_KEYS` / `DATA_ENCRYPTION_KEY`.
 pub fn decrypt_attachment_bytes_opt(
-    cipher: Option<&DataCipher>,
+    key_ring: Option<&DataKeyRing>,
     attachment_id: Uuid,
     conversation_id: Uuid,
     stored: &[u8],
 ) -> Result<Vec<u8>, String> {
-    if let Some(c) = cipher {
-        c.decrypt_attachment_bytes(attachment_id, conversation_id, stored)
-    } else if stored.starts_with(ENCRYPTED_ATTACHMENT_MAGIC) {
-        Err("stored attachment is encrypted at rest; set DATA_ENCRYPTION_KEY".into())
+    if let Some(ring) = key_ring {
+        ring.decrypt_attachment_bytes(attachment_id, conversation_id, stored)
+    } else if stored.starts_with(ENCRYPTED_ATTACHMENT_MAGIC)
+        || stored.starts_with(ENCRYPTED_ATTACHMENT_V2_MAGIC)
+    {
+        Err("stored attachment is encrypted at rest; set DATA_ENCRYPTION_KEYS or DATA_ENCRYPTION_KEY".into())
+    } else if stored.starts_with(b"MENC") {
+        Err("unrecognized reserved MENC header in attachment payload".into())
     } else {
         Ok(stored.to_vec())
     }
@@ -487,11 +924,12 @@ mod tests {
         // Cross-message / cross-conversation AAD transplant rejected
         assert!(cipher.decrypt_message_body(Uuid::new_v4(), conv_id, &enc1).is_err());
         assert!(cipher.decrypt_message_body(msg_id, Uuid::new_v4(), &enc1).is_err());
+        let ring = DataKeyRing::from_legacy_cipher(cipher.clone());
         // Missing cipher rejects encrypted body
         assert!(decrypt_message_body_opt(None, msg_id, conv_id, &enc1).is_err());
         // Legacy plaintext passes through cleanly
         assert_eq!(
-            decrypt_message_body_opt(Some(&cipher), msg_id, conv_id, "legacy text").unwrap(),
+            decrypt_message_body_opt(Some(&ring), msg_id, conv_id, "legacy text").unwrap(),
             "legacy text"
         );
 
@@ -516,34 +954,186 @@ mod tests {
 
     #[test]
     fn plaintext_body_escaping_prevents_enc_prefix_poisoning() {
-        let cipher = DataCipher::from_bytes([0x42; 32]);
+        let ring = DataKeyRing::from_legacy_cipher(DataCipher::from_bytes([0x42; 32]));
         let msg_id = Uuid::new_v4();
         let conv_id = Uuid::new_v4();
 
         for body in [
             "enc:v1:not-valid-base64!!!",
+            "enc:v2:k9:not-valid-base64!!!",
+            "enc:v3:future-format",
+            "enc:arbitrary-prefix",
             "raw:v1:literal-user-text",
+            "raw:v2:future-escape",
             "raw:v1:enc:v1:nested",
+            "raw:v1:enc:v2:k1:nested",
             "ordinary message",
         ] {
             let stored = encode_plaintext_body_for_storage(body);
-            if body.starts_with(ENCRYPTED_BODY_PREFIX)
-                || body.starts_with(PLAINTEXT_BODY_ESCAPE_PREFIX)
+            if body.starts_with(ENCRYPTED_BODY_NAMESPACE_PREFIX)
+                || body.starts_with(RAW_BODY_NAMESPACE_PREFIX)
             {
                 assert!(stored.starts_with(PLAINTEXT_BODY_ESCAPE_PREFIX));
             } else {
                 assert_eq!(stored, body);
             }
-            // Readable both without a cipher and after enabling at-rest encryption later.
+            // Readable both without a key ring and after enabling at-rest encryption later.
             assert_eq!(
                 decrypt_message_body_opt(None, msg_id, conv_id, &stored).unwrap(),
                 body
             );
             assert_eq!(
-                decrypt_message_body_opt(Some(&cipher), msg_id, conv_id, &stored).unwrap(),
+                decrypt_message_body_opt(Some(&ring), msg_id, conv_id, &stored).unwrap(),
                 body
             );
         }
+    }
+
+    #[test]
+    fn key_ring_parsing_validation_and_redacted_debug() {
+        let k1_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+        let k2_b64 = BASE64_STD.encode([0x22u8; 32]);
+        let spec = format!("k2_2026:{k2_b64}, v1:{k1_hex}");
+        let ring = DataKeyRing::from_env_spec(&spec).unwrap();
+        assert_eq!(ring.active_kid(), "k2_2026");
+        assert_eq!(ring.key_ids(), vec!["k2_2026", "v1"]);
+        assert!(ring.contains_key_id("k2_2026"));
+        assert!(ring.contains_key_id("v1"));
+        assert!(!ring.contains_key_id("k3"));
+
+        // Debug output exposes key IDs but never leaks key bytes or encoded keys.
+        let dbg = format!("{ring:?}");
+        assert!(dbg.contains("k2_2026"));
+        assert!(!dbg.contains(k1_hex));
+        assert!(!dbg.contains(&k2_b64));
+
+        // Validation failures must never echo key material or malformed kid fragments.
+        assert!(DataKeyRing::from_env_spec("").is_err());
+        assert!(DataKeyRing::from_env_spec("k1:short,").is_err());
+        assert!(DataKeyRing::from_env_spec("missing_colon").is_err());
+        let bad_kid_secret = "secret!frag";
+        let kid_err = DataKeyRing::from_env_spec(&format!("{bad_kid_secret}:{k1_hex}")).unwrap_err();
+        assert!(!kid_err.contains(bad_kid_secret));
+        assert!(kid_err.contains("position 1"));
+        assert!(DataKeyRing::from_env_spec(&format!("k1:{k1_hex},k1:{k1_hex}")).is_err());
+        let bad_secret = "super-secret-invalid-key-material";
+        let err = DataKeyRing::from_env_spec(&format!("k1:{bad_secret}")).unwrap_err();
+        assert!(!err.contains(bad_secret));
+        assert!(err.contains("k1"));
+        assert!(validate_key_id(&"a".repeat(MAX_KEY_ID_LEN + 1)).is_err());
+        assert!(validate_key_id("k1:evil").is_err());
+    }
+
+    #[test]
+    fn key_ring_v2_roundtrip_legacy_reads_and_aad_kid_tampering_rejected() {
+        let legacy_cipher = DataCipher::from_bytes([0x11; 32]);
+        let new_cipher = DataCipher::from_bytes([0x22; 32]);
+
+        let ring = DataKeyRing::from_entries(vec![
+            ("k2".into(), new_cipher.clone()),
+            ("v1".into(), legacy_cipher.clone()),
+        ])
+        .unwrap();
+        let ring_k2_only = DataKeyRing::from_entries(vec![("k2".into(), new_cipher)]).unwrap();
+        // Same key bytes registered under two different kid labels to prove kid is bound in AAD!
+        let same_bytes_ring = DataKeyRing::from_entries(vec![
+            ("k2".into(), DataCipher::from_bytes([0x22; 32])),
+            ("k2_alias".into(), DataCipher::from_bytes([0x22; 32])),
+        ])
+        .unwrap();
+
+        let msg_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        let conv_id = Uuid::new_v4();
+
+        // 1. Legacy v1 rows decrypt through the multi-key ring, and fail cleanly after dropping v1.
+        let legacy_msg = legacy_cipher
+            .encrypt_message_body(msg_id, conv_id, "legacy v1 message")
+            .unwrap();
+        assert!(!ring.is_message_on_active_key(&legacy_msg));
+        assert_eq!(
+            ring.decrypt_message_body(msg_id, conv_id, &legacy_msg)
+                .unwrap(),
+            "legacy v1 message"
+        );
+        assert!(ring_k2_only.decrypt_message_body(msg_id, conv_id, &legacy_msg).is_err());
+
+        let raw_att = b"\x89PNG\r\n\x1a\nlegacy-image-bytes".to_vec();
+        let legacy_att = legacy_cipher
+            .encrypt_attachment_bytes(att_id, conv_id, &raw_att)
+            .unwrap();
+        assert!(!ring.is_attachment_on_active_key(&legacy_att));
+        assert_eq!(
+            ring.decrypt_attachment_bytes(att_id, conv_id, &legacy_att)
+                .unwrap(),
+            raw_att
+        );
+        assert!(ring_k2_only.decrypt_attachment_bytes(att_id, conv_id, &legacy_att).is_err());
+
+        // 2. New writes use enc:v2:k2: and MENC\x02\x02k2.
+        let v2_msg = ring
+            .encrypt_message_body(msg_id, conv_id, "rotated v2 message 🔐")
+            .unwrap();
+        assert!(v2_msg.starts_with("enc:v2:k2:"));
+        assert!(ring.is_message_on_active_key(&v2_msg));
+        assert_eq!(
+            ring.decrypt_message_body(msg_id, conv_id, &v2_msg).unwrap(),
+            "rotated v2 message 🔐"
+        );
+        assert!(decrypt_message_body_opt(None, msg_id, conv_id, &v2_msg).is_err());
+
+        let v2_att = ring
+            .encrypt_attachment_bytes(att_id, conv_id, &raw_att)
+            .unwrap();
+        assert!(v2_att.starts_with(b"MENC\x02\x02k2"));
+        assert!(ring.is_attachment_on_active_key(&v2_att));
+        assert_eq!(
+            ring.decrypt_attachment_bytes(att_id, conv_id, &v2_att)
+                .unwrap(),
+            raw_att
+        );
+        assert!(decrypt_attachment_bytes_opt(None, att_id, conv_id, &v2_att).is_err());
+
+        // 3. Swapping kid header while keeping identical key material MUST fail AAD authentication!
+        let b64_payload = v2_msg.strip_prefix("enc:v2:k2:").unwrap();
+        let tampered_msg_kid = format!("enc:v2:k2_alias:{b64_payload}");
+        assert!(
+            same_bytes_ring
+                .decrypt_message_body(msg_id, conv_id, &tampered_msg_kid)
+                .is_err(),
+            "kid tampering in message prefix must fail AAD check even with identical key bytes"
+        );
+
+        let att_payload = &v2_att[5 + 1 + 2..]; // after MENC\x02 + len(2) + "k2"
+        let mut tampered_att_kid = Vec::new();
+        tampered_att_kid.extend_from_slice(ENCRYPTED_ATTACHMENT_V2_MAGIC);
+        tampered_att_kid.push(b"k2_alias".len() as u8);
+        tampered_att_kid.extend_from_slice(b"k2_alias");
+        tampered_att_kid.extend_from_slice(att_payload);
+        assert!(
+            same_bytes_ring
+                .decrypt_attachment_bytes(att_id, conv_id, &tampered_att_kid)
+                .is_err(),
+            "kid tampering in attachment header must fail AAD check even with identical key bytes"
+        );
+
+        // 4. Malformed v2 headers fail cleanly without panicking, and legacy DataCipher fails closed on v2.
+        assert!(ring.decrypt_message_body(msg_id, conv_id, "enc:v2:nocolon").is_err());
+        assert!(ring.decrypt_attachment_bytes(att_id, conv_id, b"MENC\x02").is_err());
+        assert!(ring.decrypt_attachment_bytes(att_id, conv_id, b"MENC\x02\x00").is_err());
+        assert!(ring.decrypt_attachment_bytes(att_id, conv_id, b"MENC\x02\x10short").is_err());
+        assert!(
+            legacy_cipher
+                .decrypt_message_body(msg_id, conv_id, &v2_msg)
+                .is_err(),
+            "DataCipher::decrypt_message_body must fail closed on enc:v2: ciphertexts"
+        );
+        assert!(
+            legacy_cipher
+                .decrypt_attachment_bytes(att_id, conv_id, &v2_att)
+                .is_err(),
+            "DataCipher::decrypt_attachment_bytes must fail closed on MENC\\x02 ciphertexts"
+        );
     }
 
     #[test]
@@ -578,5 +1168,47 @@ mod tests {
             "password123",
             "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAA"
         ));
+    }
+
+    #[test]
+    fn unrecognized_prefix_versions_fail_closed() {
+        let msg_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        let conv_id = Uuid::new_v4();
+        let cipher = DataCipher::from_bytes([0x42; 32]);
+        let ring = DataKeyRing::from_entries(vec![("k1".into(), cipher.clone())]).unwrap();
+
+        for bad_msg in ["enc:v3:k1:AAAA", "enc:future", "raw:v2:hello", "raw:"] {
+            assert!(
+                cipher.decrypt_message_body(msg_id, conv_id, bad_msg).is_err(),
+                "DataCipher must fail closed on {bad_msg:?}"
+            );
+            assert!(
+                ring.decrypt_message_body(msg_id, conv_id, bad_msg).is_err(),
+                "DataKeyRing must fail closed on {bad_msg:?}"
+            );
+            assert!(
+                decrypt_message_body_opt(None, msg_id, conv_id, bad_msg).is_err(),
+                "decrypt_message_body_opt(None) must fail closed on {bad_msg:?}"
+            );
+        }
+
+        for bad_att in [b"MENC\x03payload".as_slice(), b"MENC", b"MENC\xFF"] {
+            assert!(
+                cipher
+                    .decrypt_attachment_bytes(att_id, conv_id, bad_att)
+                    .is_err(),
+                "DataCipher must fail closed on {bad_att:?}"
+            );
+            assert!(
+                ring.decrypt_attachment_bytes(att_id, conv_id, bad_att)
+                    .is_err(),
+                "DataKeyRing must fail closed on {bad_att:?}"
+            );
+            assert!(
+                decrypt_attachment_bytes_opt(None, att_id, conv_id, bad_att).is_err(),
+                "decrypt_attachment_bytes_opt(None) must fail closed on {bad_att:?}"
+            );
+        }
     }
 }

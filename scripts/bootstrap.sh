@@ -1208,12 +1208,19 @@ export_runtime_env_vars() {
   export MESSENGER_BIND_ADDR
   export CUSTOM_DB_PATH
 
+  local trimmed_enc_keys="${DATA_ENCRYPTION_KEYS:-}"
+  trimmed_enc_keys="${trimmed_enc_keys//[[:space:]]/}"
+  if [[ -n "${DATA_ENCRYPTION_KEYS:-}" && -z "$trimmed_enc_keys" ]]; then
+    unset DATA_ENCRYPTION_KEYS
+  fi
+
   local var
   for var in \
     PORT \
     STATIC_DIR \
     TLS_CERT_PATH \
     TLS_KEY_PATH \
+    DATA_ENCRYPTION_KEYS \
     DATA_ENCRYPTION_KEY \
     ALLOWED_ORIGINS \
     ALLOW_REGISTRATION \
@@ -1229,6 +1236,10 @@ export_runtime_env_vars() {
     PG_MAX_CONNECTIONS \
     MAX_DISCREPANCY_LOG
   do
+    if [[ "$var" == "DATA_ENCRYPTION_KEY" && -n "$trimmed_enc_keys" ]]; then
+      unset DATA_ENCRYPTION_KEY
+      continue
+    fi
     if [[ -n "${!var:-}" ]]; then
       export "${var?}"
     fi

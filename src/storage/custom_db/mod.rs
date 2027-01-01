@@ -30,6 +30,7 @@ use keys::*;
 const BACKFILL_STATE_KEY: &str = "meta:backfill_state";
 const AUTH_V4_MIGRATED_KEY: &str = "meta:auth_v4_migrated";
 const SESSION_V7_MIGRATED_KEY: &str = "meta:session_v7_migrated";
+const BODY_V8_MIGRATED_KEY: &str = "meta:body_v8_migrated";
 
 /// Maximum number of pending write operations queued for the `db-engine` worker thread.
 ///
@@ -249,6 +250,20 @@ pub enum MirrorWrite {
     },
     PutReadCursor(ReadCursor),
     PutAttachment(Attachment),
+    ReencryptMessage {
+        message_id: Uuid,
+        new_body: String,
+    },
+    ReencryptAttachment {
+        attachment_id: Uuid,
+        new_data: Vec<u8>,
+    },
+    DeleteOrphanMessage {
+        message_id: Uuid,
+    },
+    DeleteOrphanAttachment {
+        attachment_id: Uuid,
+    },
 }
 
 impl std::fmt::Debug for MirrorWrite {
@@ -327,6 +342,30 @@ impl std::fmt::Debug for MirrorWrite {
                 .field("meta", &att.meta)
                 .field("bytes", &att.data.len())
                 .finish(),
+            MirrorWrite::ReencryptMessage {
+                message_id,
+                new_body,
+            } => f
+                .debug_struct("ReencryptMessage")
+                .field("message_id", message_id)
+                .field("body_bytes", &new_body.len())
+                .finish(),
+            MirrorWrite::ReencryptAttachment {
+                attachment_id,
+                new_data,
+            } => f
+                .debug_struct("ReencryptAttachment")
+                .field("attachment_id", attachment_id)
+                .field("bytes", &new_data.len())
+                .finish(),
+            MirrorWrite::DeleteOrphanMessage { message_id } => f
+                .debug_struct("DeleteOrphanMessage")
+                .field("message_id", message_id)
+                .finish(),
+            MirrorWrite::DeleteOrphanAttachment { attachment_id } => f
+                .debug_struct("DeleteOrphanAttachment")
+                .field("attachment_id", attachment_id)
+                .finish(),
         }
     }
 }
@@ -373,6 +412,20 @@ impl MirrorWrite {
             } => ops::mark_message_delivered(engine, message_id, delivered_at).map(|_| ()),
             MirrorWrite::PutReadCursor(cursor) => ops::put_read_cursor(engine, cursor),
             MirrorWrite::PutAttachment(att) => ops::put_attachment(engine, &att),
+            MirrorWrite::ReencryptMessage {
+                message_id,
+                new_body,
+            } => ops::update_message_body(engine, message_id, &new_body),
+            MirrorWrite::ReencryptAttachment {
+                attachment_id,
+                new_data,
+            } => ops::update_attachment_data(engine, attachment_id, new_data),
+            MirrorWrite::DeleteOrphanMessage { message_id } => {
+                ops::delete_orphan_message(engine, message_id)
+            }
+            MirrorWrite::DeleteOrphanAttachment { attachment_id } => {
+                ops::delete_orphan_attachment(engine, attachment_id)
+            }
         }
     }
 }
@@ -810,6 +863,26 @@ impl CustomDbStore {
             .await
     }
 
+    /// Returns `true` if the one-time v8 plaintext-prefix escape migration marker
+    /// (`meta:body_v8_migrated`) has already been recorded in `db-engine`.
+    pub async fn is_body_v8_migrated(&self) -> StorageResult<bool> {
+        self.read(|engine| Ok(engine.contains_key(BODY_V8_MIGRATED_KEY.as_bytes())))
+            .await
+    }
+
+    /// Idempotently mirrors migration `0008_escape_pre_v2_plaintext_prefixes.sql` once
+    /// (gated on `meta:body_v8_migrated`), updating any pre-v8 `msg:{id}` record in
+    /// `db-engine` whose unescaped body matches `pg_body.strip_prefix("raw:v1:")`.
+    pub async fn sync_escaped_bodies_for_migration_v8(
+        &self,
+        pg_escaped_bodies: Vec<(Uuid, String)>,
+    ) -> StorageResult<usize> {
+        self.exec_write(move |engine| {
+            ops::sync_escaped_bodies_for_migration_v8(engine, &pg_escaped_bodies)
+        })
+        .await
+    }
+
     /// Removes all sessions whose `expires_at` is missing or at/before `now`
     /// (or whose `last_seen_at` is at/before `idle_cutoff` when set),
     /// returning the number of session records deleted.
@@ -1070,6 +1143,19 @@ impl CustomDbStore {
                 .collect()
         })
         .await
+    }
+
+    pub async fn list_unrotated_message_ids(&self, active_prefix: String) -> StorageResult<Vec<Uuid>> {
+        self.read(move |engine| ops::list_unrotated_message_ids(engine, &active_prefix))
+            .await
+    }
+
+    pub async fn list_unrotated_attachment_ids(
+        &self,
+        active_prefix: Vec<u8>,
+    ) -> StorageResult<Vec<Uuid>> {
+        self.read(move |engine| ops::list_unrotated_attachment_ids(engine, &active_prefix))
+            .await
     }
 
     pub async fn get_backfill_state(&self) -> StorageResult<Option<String>> {

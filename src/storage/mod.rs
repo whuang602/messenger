@@ -14,6 +14,9 @@ pub enum StorageError {
     #[error("already exists: {0}")]
     AlreadyExists(String),
 
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -234,4 +237,29 @@ pub struct PasswordRotation<'a> {
     pub new_session: Option<&'a crate::models::Session>,
     pub now: OffsetDateTime,
     pub idle_cutoff: Option<OffsetDateTime>,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Summary of a bounded at-rest re-encryption batch across PostgreSQL and `db-engine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReencryptReport {
+    pub active_key_id: String,
+    pub messages_reencrypted: usize,
+    pub attachments_reencrypted: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub healed_messages: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub healed_attachments: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub skipped_messages: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub skipped_attachments: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub orphans_removed: usize,
+    pub remaining_messages: u64,
+    pub remaining_attachments: u64,
+    pub done: bool,
 }

@@ -229,6 +229,35 @@ pub(super) fn sync_sessions_for_migration_v7(
     Ok(pg_sessions.len())
 }
 
+pub(super) fn sync_escaped_bodies_for_migration_v8(
+    engine: &Engine,
+    pg_escaped_bodies: &[(Uuid, String)],
+) -> StorageResult<usize> {
+    if engine.contains_key(BODY_V8_MIGRATED_KEY.as_bytes()) {
+        return Ok(0);
+    }
+    let mut batch = WriteBatch::new();
+    let mut updated = 0usize;
+    for (msg_id, pg_body) in pg_escaped_bodies {
+        let Some(expected_unescaped) =
+            pg_body.strip_prefix(crate::crypto::PLAINTEXT_BODY_ESCAPE_PREFIX)
+        else {
+            continue;
+        };
+        let key = msg_key(*msg_id);
+        if let Some(mut msg) = get_json::<Message>(engine, &key)?
+            && msg.body == expected_unescaped
+        {
+            msg.body = pg_body.clone();
+            batch_put_json(&mut batch, &key, &msg)?;
+            updated += 1;
+        }
+    }
+    batch.set(BODY_V8_MIGRATED_KEY.as_bytes(), b"1");
+    commit_batch(engine, &batch)?;
+    Ok(updated)
+}
+
 pub(super) fn delete_expired_sessions(
     engine: &Engine,
     now: OffsetDateTime,
@@ -938,4 +967,187 @@ pub(crate) fn list_all_attachment_metas(
     }
     metas.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     Ok(metas)
+}
+
+pub(super) fn update_message_body(
+    engine: &Engine,
+    message_id: Uuid,
+    new_body: &str,
+) -> StorageResult<()> {
+    let key = msg_key(message_id);
+    let Some(mut msg) = get_json::<Message>(engine, &key)? else {
+        return Err(StorageError::NotFound(format!(
+            "message '{message_id}' not found in custom db during re-encryption"
+        )));
+    };
+    if msg.body == new_body {
+        return Ok(());
+    }
+    msg.body = new_body.to_string();
+    let mut batch = WriteBatch::new();
+    batch_put_json(&mut batch, &key, &msg)?;
+    commit_batch(engine, &batch)
+}
+
+pub(super) fn update_attachment_data(
+    engine: &Engine,
+    attachment_id: Uuid,
+    new_data: Vec<u8>,
+) -> StorageResult<()> {
+    let meta_key = att_meta_key(attachment_id);
+    if !engine.contains_key(meta_key.as_bytes()) {
+        return Err(StorageError::NotFound(format!(
+            "attachment '{attachment_id}' not found in custom db during re-encryption"
+        )));
+    }
+    let mut batch = WriteBatch::new();
+    batch.set(att_data_key(attachment_id).into_bytes(), new_data);
+    commit_batch(engine, &batch)
+}
+
+/// Scans `msg:*` keys one-by-one in `db-engine` (without buffering all messages in RAM)
+/// and returns message IDs whose stored body does not yet start with `active_prefix`.
+pub(crate) fn list_unrotated_message_ids(
+    engine: &Engine,
+    active_prefix: &str,
+) -> StorageResult<Vec<Uuid>> {
+    let keys = engine.keys_with_prefix(b"msg:");
+    let mut ids = Vec::new();
+    for key in keys {
+        let key_str = std::str::from_utf8(&key)
+            .map_err(|e| StorageError::CustomDb(format!("invalid UTF-8 msg key: {e}")))?;
+        let Some(bytes) = get_bytes(engine, key_str)? else {
+            continue;
+        };
+        let msg: Message = serde_json::from_slice(&bytes)?;
+        if !msg.body.starts_with(active_prefix) {
+            ids.push(msg.id);
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// Scans `att_data:*` keys one-by-one in `db-engine` (without loading all blobs
+/// into RAM concurrently) and returns attachment IDs whose stored payload does
+/// not yet start with `active_prefix`.
+pub(crate) fn list_unrotated_attachment_ids(
+    engine: &Engine,
+    active_prefix: &[u8],
+) -> StorageResult<Vec<Uuid>> {
+    let keys = engine.keys_with_prefix(b"att_data:");
+    let mut ids = Vec::new();
+    for key in keys {
+        let key_str = std::str::from_utf8(&key)
+            .map_err(|e| StorageError::CustomDb(format!("invalid UTF-8 att_data key: {e}")))?;
+        let Some(id_str) = key_str.strip_prefix("att_data:") else {
+            continue;
+        };
+        let att_id = Uuid::parse_str(id_str)
+            .map_err(|e| StorageError::CustomDb(format!("invalid UUID in '{key_str}': {e}")))?;
+        if let Some(bytes) = get_bytes(engine, key_str)?
+            && !bytes.starts_with(active_prefix)
+        {
+            ids.push(att_id);
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// Deletes an orphaned `msg:*` record and all of its secondary index entries
+/// (`conv_msg`, `conv_latest_msg`, `conv_unread_seqs`, `user_undelivered`) in a single
+/// atomic `WriteBatch` when the row no longer exists in authoritative PostgreSQL.
+pub(crate) fn delete_orphan_message(engine: &Engine, message_id: Uuid) -> StorageResult<()> {
+    let key = msg_key(message_id);
+    let mut batch = WriteBatch::new();
+    if let Some(msg) = get_json::<Message>(engine, &key)? {
+        let cm_key = conv_msg_key(msg.conversation_id, msg.seq);
+        if get_uuid(engine, &cm_key)? == Some(message_id) {
+            batch.delete(cm_key.into_bytes());
+        }
+
+        // Update or clear `conv_latest_msg:{conv}` if it pointed to this orphan.
+        // Note: `conv_msg:{conv}:{seq}` uses unpadded decimal `seq`, so we compare
+        // numerically across all remaining keys rather than relying on byte order.
+        let latest_key = conv_latest_msg_key(msg.conversation_id);
+        if get_uuid(engine, &latest_key)? == Some(message_id) {
+            let prefix = format!("conv_msg:{}:", msg.conversation_id);
+            let remaining_keys = engine.keys_with_prefix(prefix.as_bytes());
+            let mut best: Option<(i64, Uuid)> = None;
+            for k_bytes in remaining_keys {
+                let Ok(k_str) = std::str::from_utf8(&k_bytes) else {
+                    continue;
+                };
+                let Some(seq) = k_str
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+                if seq == msg.seq {
+                    continue;
+                }
+                if best.is_some_and(|(best_seq, _)| seq <= best_seq) {
+                    continue;
+                }
+                if let Some(candidate_id) = get_uuid(engine, k_str)?
+                    && candidate_id != message_id
+                {
+                    best = Some((seq, candidate_id));
+                }
+            }
+            if let Some((_, prev_id)) = best {
+                batch.set(latest_key.into_bytes(), prev_id.to_string().into_bytes());
+            } else {
+                batch.delete(latest_key.into_bytes());
+            }
+        }
+
+        // Remove `msg.seq` from `conv_unread_seqs:{conv}:{member}` for any affected members.
+        let mut affected_members: Vec<Uuid> =
+            if let Some(conv) = get_json::<Conversation>(engine, &conv_key(msg.conversation_id))? {
+                conv.members
+            } else {
+                Vec::new()
+            };
+        if let Some(rid) = msg.recipient_id
+            && !affected_members.contains(&rid)
+        {
+            affected_members.push(rid);
+        }
+        for member_id in affected_members {
+            let unread_key = conv_unread_seqs_key(msg.conversation_id, member_id);
+            if let Some(mut seqs) = get_json::<Vec<i64>>(engine, &unread_key)?
+                && let Ok(pos) = seqs.binary_search(&msg.seq)
+            {
+                seqs.remove(pos);
+                if seqs.is_empty() {
+                    batch.delete(unread_key.into_bytes());
+                } else {
+                    batch_put_json(&mut batch, &unread_key, &seqs)?;
+                }
+            }
+        }
+
+        if let Some(recipient_id) = msg.recipient_id {
+            batch_remove_item(
+                engine,
+                &mut batch,
+                &user_undelivered_key(recipient_id),
+                &message_id,
+            )?;
+        }
+    }
+    batch.delete(key.into_bytes());
+    commit_batch(engine, &batch)
+}
+
+/// Deletes an orphaned `att_data:*` / `att_meta:*` record that no longer exists in
+/// authoritative PostgreSQL.
+pub(crate) fn delete_orphan_attachment(engine: &Engine, attachment_id: Uuid) -> StorageResult<()> {
+    let mut batch = WriteBatch::new();
+    batch.delete(att_data_key(attachment_id).into_bytes());
+    batch.delete(att_meta_key(attachment_id).into_bytes());
+    commit_batch(engine, &batch)
 }

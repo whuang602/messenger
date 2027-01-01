@@ -1,4 +1,5 @@
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use serde::{Deserialize, Serialize};
@@ -6,10 +7,15 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::models::normalize_username;
-use crate::storage::{AuditReport, ValidationStats};
+use crate::storage::{AuditReport, ReencryptReport, ValidationStats};
 
 use super::extractors::extract_bearer_token;
 use super::state::{AppState, constant_time_token_eq};
+
+pub const DEFAULT_REENCRYPT_MAX_MESSAGES: usize = 500;
+pub const MAX_REENCRYPT_MAX_MESSAGES: usize = 2_000;
+pub const DEFAULT_REENCRYPT_MAX_ATTACHMENTS: usize = 50;
+pub const MAX_REENCRYPT_MAX_ATTACHMENTS: usize = 200;
 
 pub struct AdminAuth;
 
@@ -46,6 +52,48 @@ pub(super) async fn run_storage_audit(
     _admin: AdminAuth,
 ) -> Result<Json<AuditReport>, AppError> {
     let report = state.store.run_full_audit().await?;
+    Ok(Json(report))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReencryptRequest {
+    pub max_messages: Option<usize>,
+    pub max_attachments: Option<usize>,
+}
+
+/// Re-encrypts a bounded batch of messages and attachments under the active at-rest key ID,
+/// mirroring every updated row 1-for-1 into `db-engine`.
+pub(super) async fn run_storage_reencrypt(
+    State(state): State<AppState>,
+    _admin: AdminAuth,
+    body: Bytes,
+) -> Result<Json<ReencryptReport>, AppError> {
+    if !state.store.encryption_enabled() {
+        return Err(AppError::ServiceUnavailable(
+            "encryption at rest is not configured; set DATA_ENCRYPTION_KEYS or DATA_ENCRYPTION_KEY"
+                .into(),
+        ));
+    }
+    let req: ReencryptRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        ReencryptRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| AppError::BadRequest(format!("invalid reencrypt request body: {e}")))?
+    };
+    let max_messages = req
+        .max_messages
+        .unwrap_or(DEFAULT_REENCRYPT_MAX_MESSAGES)
+        .min(MAX_REENCRYPT_MAX_MESSAGES);
+    let max_attachments = req
+        .max_attachments
+        .unwrap_or(DEFAULT_REENCRYPT_MAX_ATTACHMENTS)
+        .min(MAX_REENCRYPT_MAX_ATTACHMENTS);
+
+    let report = state
+        .store
+        .reencrypt_at_rest_batch(max_messages, max_attachments)
+        .await?;
     Ok(Json(report))
 }
 

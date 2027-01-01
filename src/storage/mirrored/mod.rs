@@ -1,11 +1,12 @@
 mod audit;
 mod backfill;
+mod reencrypt;
 mod telemetry;
 
 pub use backfill::BackfillSummary;
 pub use telemetry::{MAX_AUDIT_DISCREPANCIES, MAX_SNAPSHOT_BYTES, redact_token, sanitize_value};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -16,7 +17,9 @@ use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::crypto::{DataCipher, decrypt_attachment_bytes_opt, decrypt_message_body_opt};
+use crate::crypto::{
+    DataCipher, DataKeyRing, decrypt_attachment_bytes_opt, decrypt_message_body_opt,
+};
 use crate::models::{
     Attachment, AttachmentMeta, Conversation, ConversationSummary, Message, Session, User,
     UserCredentials, truncate_to_utc_micros, utc_now_micros,
@@ -73,10 +76,12 @@ pub struct MirroredStore {
     postgres: PostgresStore,
     custom_db: CustomDbStore,
     mode: MirrorMode,
-    cipher: Option<DataCipher>,
+    key_ring: Option<DataKeyRing>,
     session_idle_ttl_days: u64,
     telemetry: Telemetry,
-    audit_permit: Arc<Semaphore>,
+    maintenance_permit: Arc<Semaphore>,
+    reencrypt_skipped_msgs: Arc<Mutex<HashSet<Uuid>>>,
+    reencrypt_skipped_atts: Arc<Mutex<HashSet<Uuid>>>,
     conv_locks: KeyLockMap,
     user_locks: KeyLockMap,
 }
@@ -101,18 +106,30 @@ impl MirroredStore {
             postgres,
             custom_db,
             mode,
-            cipher: None,
+            key_ring: None,
             session_idle_ttl_days: crate::config::DEFAULT_SESSION_IDLE_TTL_DAYS,
             telemetry: Arc::new(Mutex::new(TelemetryState::new(max_discrepancies))),
-            audit_permit: Arc::new(Semaphore::new(1)),
+            maintenance_permit: Arc::new(Semaphore::new(1)),
+            reencrypt_skipped_msgs: Arc::new(Mutex::new(HashSet::new())),
+            reencrypt_skipped_atts: Arc::new(Mutex::new(HashSet::new())),
             conv_locks: Arc::new(Mutex::new(HashMap::new())),
             user_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Enables or disables AES-256-GCM encryption at rest for message bodies and attachments.
+    /// Configures a key-versioned AES-256-GCM key ring for encryption at rest and key rotation.
+    pub fn with_key_ring(mut self, key_ring: Option<DataKeyRing>) -> Self {
+        self.key_ring = key_ring;
+        self.reencrypt_skipped_msgs = Arc::new(Mutex::new(HashSet::new()));
+        self.reencrypt_skipped_atts = Arc::new(Mutex::new(HashSet::new()));
+        self
+    }
+
+    /// Enables or disables single-key AES-256-GCM encryption at rest (wrapped as key ID `"v1"`).
     pub fn with_cipher(mut self, cipher: Option<DataCipher>) -> Self {
-        self.cipher = cipher;
+        self.key_ring = cipher.map(DataKeyRing::from_legacy_cipher);
+        self.reencrypt_skipped_msgs = Arc::new(Mutex::new(HashSet::new()));
+        self.reencrypt_skipped_atts = Arc::new(Mutex::new(HashSet::new()));
         self
     }
 
@@ -128,7 +145,11 @@ impl MirroredStore {
     }
 
     pub fn encryption_enabled(&self) -> bool {
-        self.cipher.is_some()
+        self.key_ring.is_some()
+    }
+
+    pub fn active_key_id(&self) -> Option<&str> {
+        self.key_ring.as_ref().map(DataKeyRing::active_kid)
     }
 
     pub fn postgres(&self) -> &PostgresStore {
@@ -139,10 +160,27 @@ impl MirroredStore {
         &self.custom_db
     }
 
-    /// Drains every pending mirrored `db-engine` operation, then stops the worker
-    /// thread and releases the custom DB file lock. Call once during graceful
-    /// shutdown, after the HTTP server has stopped accepting requests.
+    /// Drains any in-flight maintenance operation (audit or re-encryption) up to a bounded
+    /// timeout, drains every pending mirrored `db-engine` operation, then stops the worker
+    /// thread and releases the custom DB file lock. Call once during graceful shutdown.
     pub async fn shutdown(&self) {
+        const SHUTDOWN_MAINTENANCE_WAIT: Duration = Duration::from_secs(15);
+        let _maintenance = match tokio::time::timeout(
+            SHUTDOWN_MAINTENANCE_WAIT,
+            self.maintenance_permit.acquire(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Some(permit),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = SHUTDOWN_MAINTENANCE_WAIT.as_secs(),
+                    "timed out waiting for in-flight maintenance task during shutdown; draining mirror queue"
+                );
+                None
+            }
+        };
         let depth = self.custom_db.queue_depth();
         tracing::info!(pending = depth, "draining custom db mirror queue");
         self.custom_db.shutdown().await;
@@ -877,8 +915,8 @@ impl MirroredStore {
     ) -> StorageResult<(Message, Vec<Uuid>)> {
         let this = self.clone();
         let mut stored_msg = new_msg.clone();
-        if let Some(ref cipher) = this.cipher {
-            stored_msg.body = cipher
+        if let Some(ref key_ring) = this.key_ring {
+            stored_msg.body = key_ring
                 .encrypt_message_body(stored_msg.id, stored_msg.conversation_id, &stored_msg.body)
                 .map_err(StorageError::Encryption)?;
         } else {
@@ -1082,8 +1120,8 @@ impl MirroredStore {
         max_total_bytes: u64,
     ) -> StorageResult<AttachmentMeta> {
         let this = self.clone();
-        if let Some(ref cipher) = this.cipher {
-            att.data = cipher
+        if let Some(ref key_ring) = this.key_ring {
+            att.data = key_ring
                 .encrypt_attachment_bytes(att.meta.id, att.meta.conversation_id, &att.data)
                 .map_err(StorageError::Encryption)?;
         }
@@ -1149,6 +1187,23 @@ impl MirroredStore {
                     .await;
                 custom_res = retry_res;
                 custom_elapsed = retry_elapsed;
+
+                // During active re-encryption (`maintenance_permit` held), a row can
+                // commit in PostgreSQL moments before the mirror write is enqueued;
+                // yield briefly and retry once more to avoid transient mismatch noise.
+                if let Ok(ref retry_val) = custom_res
+                    && *retry_val != pg_val
+                    && self.maintenance_permit.available_permits() == 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let _ = self.custom_db.flush().await;
+                    let (retry2_res, retry2_elapsed) = self
+                        .custom_db
+                        .read_timed(move |engine| ops::get_attachment(engine, id))
+                        .await;
+                    custom_res = retry2_res;
+                    custom_elapsed = retry2_elapsed;
+                }
             }
             match (custom_res, custom_elapsed) {
                 (Ok(custom_val), custom_elapsed) => {
@@ -1209,7 +1264,7 @@ impl MirroredStore {
 
     fn decrypt_message(&self, mut msg: Message) -> StorageResult<Message> {
         msg.body = decrypt_message_body_opt(
-            self.cipher.as_ref(),
+            self.key_ring.as_ref(),
             msg.id,
             msg.conversation_id,
             &msg.body,
@@ -1240,7 +1295,7 @@ impl MirroredStore {
 
     fn decrypt_attachment(&self, mut att: Attachment) -> StorageResult<Attachment> {
         att.data = decrypt_attachment_bytes_opt(
-            self.cipher.as_ref(),
+            self.key_ring.as_ref(),
             att.meta.id,
             att.meta.conversation_id,
             &att.data,
@@ -1368,9 +1423,23 @@ impl MirroredStore {
             // multi-key `WriteBatch`. Flush pending writes and retry once before
             // recording a discrepancy.
             let _ = self.custom_db.flush().await;
-            let (retry_res, retry_elapsed) = self.custom_db.read_timed(f).await;
+            let (retry_res, retry_elapsed) = self.custom_db.read_timed(f.clone()).await;
             custom_res = retry_res;
             custom_elapsed = retry_elapsed;
+
+            // During active re-encryption (`maintenance_permit` held), a row can
+            // commit in PostgreSQL moments before the mirror write is enqueued;
+            // yield briefly and retry once more to avoid transient mismatch noise.
+            if let Ok(ref retry_val) = custom_res
+                && retry_val != pg_val
+                && self.maintenance_permit.available_permits() == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = self.custom_db.flush().await;
+                let (retry2_res, retry2_elapsed) = self.custom_db.read_timed(f).await;
+                custom_res = retry2_res;
+                custom_elapsed = retry2_elapsed;
+            }
         }
         verify_read(
             &self.telemetry,

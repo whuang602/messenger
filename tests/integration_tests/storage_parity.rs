@@ -147,19 +147,21 @@ async fn storage_admin_endpoints_return_503_when_admin_token_is_not_configured()
 
     // Even a syntactically valid Bearer header (user token or guess) must not unlock them.
     for token in [alice.token.as_str(), ADMIN_TOKEN, ""] {
-        let audit = server
-            .client
-            .post(server.url("/api/v1/storage/audit"))
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
-            .await
-            .unwrap();
-        assert_error(
-            audit,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "service_unavailable",
-        )
-        .await;
+        for path in ["/api/v1/storage/audit", "/api/v1/storage/reencrypt"] {
+            let resp = server
+                .client
+                .post(server.url(path))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+                .unwrap();
+            assert_error(
+                resp,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+            )
+            .await;
+        }
     }
 
     // The rest of the API is unaffected.
@@ -498,9 +500,7 @@ async fn startup_backfill_rebuilds_empty_custom_db_from_postgres() {
 
 #[tokio::test]
 async fn encryption_at_rest_protects_messages_and_attachments_across_both_dbs_and_backfill() {
-    use messenger_server::crypto::{
-        DataCipher, ENCRYPTED_ATTACHMENT_MAGIC, ENCRYPTED_BODY_PREFIX,
-    };
+    use messenger_server::crypto::DataCipher;
     use messenger_server::models::sha256_hex;
     use sqlx::Row;
 
@@ -609,7 +609,7 @@ async fn encryption_at_rest_protects_messages_and_attachments_across_both_dbs_an
         .await
         .unwrap()
         .get("body");
-    assert!(pg_body.starts_with(ENCRYPTED_BODY_PREFIX));
+    assert!(pg_body.starts_with("enc:v2:v1:"));
     assert!(!pg_body.contains(secret_body));
 
     let custom_raw_msg = store.custom_db().get_message(sent.id).await.unwrap().unwrap();
@@ -621,7 +621,7 @@ async fn encryption_at_rest_protects_messages_and_attachments_across_both_dbs_an
         .await
         .unwrap()
         .get("data");
-    assert!(pg_att_bytes.starts_with(ENCRYPTED_ATTACHMENT_MAGIC));
+    assert!(pg_att_bytes.starts_with(b"MENC\x02\x02v1"));
     assert!(!pg_att_bytes.starts_with(b"\x89PNG"));
     assert!(
         !pg_att_bytes
@@ -1214,3 +1214,1227 @@ async fn migrate_v7_upgrades_pre_v7_postgres_and_raw_custom_db_in_sync() {
     store.shutdown().await;
 }
 
+async fn register_user(
+    client: &reqwest::Client,
+    base_url: &str,
+    username: &str,
+) -> AuthResponse {
+    client
+        .post(format!("{base_url}/api/v1/users/register"))
+        .json(&json!({ "username": username, "password": TEST_PASSWORD }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn at_rest_key_rotation_migrates_legacy_v1_and_plaintext_with_full_mirror_parity() {
+    use messenger_server::crypto::{
+        DataCipher, DataKeyRing, ENCRYPTED_ATTACHMENT_MAGIC, ENCRYPTED_BODY_PREFIX,
+    };
+    use messenger_server::models::{AttachmentMeta, sha256_hex};
+    use messenger_server::storage::ReencryptReport;
+    use messenger_server::storage::custom_db::MirrorWrite;
+    use sqlx::Row;
+
+    let isolated = create_isolated_pg_db().await;
+    let test_db_url = isolated.db_url;
+    let _db_guard = isolated.guard;
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let custom_db_path = tempdir.path().join("rotation_custom.db");
+
+    let legacy_cipher = DataCipher::from_bytes([0x11; 32]);
+    let new_cipher = DataCipher::from_bytes([0x22; 32]);
+
+    // Phase 1: Start unencrypted, write plaintext + spoofed prefix plaintext + unencrypted PNG,
+    // plus verify POST /api/v1/storage/reencrypt returns 503 when encryption is disabled.
+    let store_plain = open_store(&test_db_url, &custom_db_path).await;
+    store_plain.migrate().await.unwrap();
+    let state_plain = AppState::with_admin_token(store_plain.clone(), Some(ADMIN_TOKEN.into()));
+    let listener_plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_plain = listener_plain.local_addr().unwrap();
+    let base_plain = format!("http://{addr_plain}");
+    let task_plain = tokio::spawn(async move {
+        axum::serve(
+            listener_plain,
+            build_router(state_plain).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let alice = register_user(&client, &base_plain, "rot_alice").await;
+    let bob = register_user(&client, &base_plain, "rot_bob").await;
+
+    // Unencrypted server rejects /api/v1/storage/reencrypt with 503 (and 401 without admin token).
+    let unauth_resp = client
+        .post(format!("{base_plain}/api/v1/storage/reencrypt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let unencrypted_resp = client
+        .post(format!("{base_plain}/api/v1/storage/reencrypt"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unencrypted_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let conv: Conversation = client
+        .post(format!("{base_plain}/api/v1/conversations/direct"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "peer_username": "rot_bob" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let plain_text = "plain-before-encryption";
+    let spoofed_prefix_text = "enc:v2:k2_2026:not-actually-ciphertext";
+    let msg_plain: Message = client
+        .post(format!("{base_plain}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "conversation_id": conv.id, "body": plain_text }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msg_spoofed: Message = client
+        .post(format!("{base_plain}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "conversation_id": conv.id, "body": spoofed_prefix_text }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut png_plain = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_plain.extend_from_slice(b"PLAINTEXT-PNG-PAYLOAD");
+    let att_plain: AttachmentMeta = client
+        .post(format!("{base_plain}/api/v1/conversations/{}/images", conv.id))
+        .bearer_auth(&alice.token)
+        .header("Content-Type", "image/png")
+        .header("X-Filename", "plain.png")
+        .body(png_plain.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut png_v1 = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_v1.extend_from_slice(b"LEGACY-V1-PNG-PAYLOAD");
+    let att_v1: AttachmentMeta = client
+        .post(format!("{base_plain}/api/v1/conversations/{}/images", conv.id))
+        .bearer_auth(&alice.token)
+        .header("Content-Type", "image/png")
+        .header("X-Filename", "legacy.png")
+        .body(png_v1.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Seed two legacy v1 messages (linking att_plain and att_v1) + one legacy MENC\x01 attachment
+    // identically into both PostgreSQL and db-engine.
+    let v1_text_1 = "legacy-v1-secret-message-1";
+    let v1_text_2 = "legacy-v1-secret-message-2";
+    let msg_v1_1: Message = client
+        .post(format!("{base_plain}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "conversation_id": conv.id,
+            "body": "placeholder-1",
+            "attachment_id": att_plain.id,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msg_v1_2: Message = client
+        .post(format!("{base_plain}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "conversation_id": conv.id,
+            "body": "placeholder-2",
+            "attachment_id": att_v1.id,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let enc_v1_1 = legacy_cipher
+        .encrypt_message_body(msg_v1_1.id, conv.id, v1_text_1)
+        .unwrap();
+    let enc_v1_2 = legacy_cipher
+        .encrypt_message_body(msg_v1_2.id, conv.id, v1_text_2)
+        .unwrap();
+    assert!(enc_v1_1.starts_with(ENCRYPTED_BODY_PREFIX));
+    for (id, enc) in [(msg_v1_1.id, &enc_v1_1), (msg_v1_2.id, &enc_v1_2)] {
+        sqlx::query("UPDATE messages SET body = $2 WHERE id = $1")
+            .bind(id)
+            .bind(enc)
+            .execute(store_plain.postgres().pool())
+            .await
+            .unwrap();
+        store_plain
+            .custom_db()
+            .write(MirrorWrite::ReencryptMessage {
+                message_id: id,
+                new_body: enc.clone(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let enc_att_v1 = legacy_cipher
+        .encrypt_attachment_bytes(att_v1.id, conv.id, &png_v1)
+        .unwrap();
+    assert!(enc_att_v1.starts_with(ENCRYPTED_ATTACHMENT_MAGIC));
+    sqlx::query("UPDATE attachments SET data = $2 WHERE id = $1")
+        .bind(att_v1.id)
+        .bind(&enc_att_v1)
+        .execute(store_plain.postgres().pool())
+        .await
+        .unwrap();
+    store_plain
+        .custom_db()
+        .write(MirrorWrite::ReencryptAttachment {
+            attachment_id: att_v1.id,
+            new_data: enc_att_v1,
+        })
+        .await
+        .unwrap();
+
+    task_plain.abort();
+    store_plain.shutdown().await;
+
+    // Phase 2: Reopen with dual-key ring ("k2_2026" active, "v1" read-only legacy).
+    let dual_ring = DataKeyRing::from_entries(vec![
+        ("k2_2026".into(), new_cipher.clone()),
+        ("v1".into(), legacy_cipher),
+    ])
+    .unwrap();
+    let store_dual = open_store(&test_db_url, &custom_db_path)
+        .await
+        .with_key_ring(Some(dual_ring));
+    let state_dual = AppState::with_admin_token(store_dual.clone(), Some(ADMIN_TOKEN.into()));
+    let listener_dual = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_dual = listener_dual.local_addr().unwrap();
+    let base_dual = format!("http://{addr_dual}");
+    let task_dual = tokio::spawn(async move {
+        axum::serve(
+            listener_dual,
+            build_router(state_dual).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // All historical rows (plaintext, raw:v1: escaped, legacy enc:v1:, legacy MENC\x01) read cleanly.
+    let history_before: MessagesListResponse = client
+        .get(format!("{base_dual}/api/v1/conversations/{}/messages", conv.id))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history_before.messages.len(), 4);
+    assert_eq!(history_before.messages[0].body, plain_text);
+    assert_eq!(history_before.messages[1].body, spoofed_prefix_text);
+    assert_eq!(history_before.messages[2].body, v1_text_1);
+    assert_eq!(history_before.messages[3].body, v1_text_2);
+
+    // New writes immediately use enc:v2:k2_2026: and MENC\x02\x07k2_2026.
+    let fresh_text = "fresh-v2-k2-message";
+    let msg_k2: Message = client
+        .post(format!("{base_dual}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "conversation_id": conv.id, "body": fresh_text }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let raw_k2_body: String = sqlx::query("SELECT body FROM messages WHERE id = $1")
+        .bind(msg_k2.id)
+        .fetch_one(store_dual.postgres().pool())
+        .await
+        .unwrap()
+        .get("body");
+    assert!(raw_k2_body.starts_with("enc:v2:k2_2026:"));
+
+    // Validation: bad token -> 401, unknown JSON field -> 400.
+    assert_eq!(
+        client
+            .post(format!("{base_dual}/api/v1/storage/reencrypt"))
+            .bearer_auth("wrong-admin-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base_dual}/api/v1/storage/reencrypt"))
+            .bearer_auth(ADMIN_TOKEN)
+            .json(&json!({ "unknown_field": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Dry-run progress check (0, 0) reports 4 legacy messages + 2 legacy attachments remaining.
+    let dry_run: ReencryptReport = client
+        .post(format!("{base_dual}/api/v1/storage/reencrypt"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "max_messages": 0, "max_attachments": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dry_run.active_key_id, "k2_2026");
+    assert_eq!(dry_run.messages_reencrypted, 0);
+    assert_eq!(dry_run.attachments_reencrypted, 0);
+    assert_eq!(dry_run.remaining_messages, 4);
+    assert_eq!(dry_run.remaining_attachments, 2);
+    assert!(!dry_run.done);
+
+    // Rotate in small batches (2 messages, 1 attachment per request).
+    let batch1: ReencryptReport = client
+        .post(format!("{base_dual}/api/v1/storage/reencrypt"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "max_messages": 2, "max_attachments": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(batch1.messages_reencrypted, 2);
+    assert_eq!(batch1.attachments_reencrypted, 1);
+    assert_eq!(batch1.remaining_messages, 2);
+    assert_eq!(batch1.remaining_attachments, 1);
+    assert!(!batch1.done);
+
+    // Second call with empty body uses defaults and finishes all remaining rows.
+    let batch2: ReencryptReport = client
+        .post(format!("{base_dual}/api/v1/storage/reencrypt"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(batch2.messages_reencrypted, 2);
+    assert_eq!(batch2.attachments_reencrypted, 1);
+    assert_eq!(batch2.remaining_messages, 0);
+    assert_eq!(batch2.remaining_attachments, 0);
+    assert!(batch2.done);
+
+    // Full parity audit confirms PostgreSQL and db-engine hold identical re-encrypted rows.
+    let audit_dual: AuditReport = client
+        .post(format!("{base_dual}/api/v1/storage/audit"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        audit_dual.in_sync,
+        "post-reencrypt audit discrepancies: {:?}",
+        audit_dual.discrepancies
+    );
+    assert_eq!(audit_dual.messages_checked, 5);
+    assert_eq!(audit_dual.attachments_checked, 2);
+
+    task_dual.abort();
+    store_dual.shutdown().await;
+
+    // Phase 3: Drop retired "v1" key completely and reopen with ONLY "k2_2026".
+    let k2_only_ring = DataKeyRing::from_entries(vec![("k2_2026".into(), new_cipher)]).unwrap();
+    let store_k2 = open_store(&test_db_url, &custom_db_path)
+        .await
+        .with_key_ring(Some(k2_only_ring));
+    let state_k2 = AppState::with_admin_token(store_k2.clone(), Some(ADMIN_TOKEN.into()));
+    let listener_k2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_k2 = listener_k2.local_addr().unwrap();
+    let base_k2 = format!("http://{addr_k2}");
+    let task_k2 = tokio::spawn(async move {
+        axum::serve(
+            listener_k2,
+            build_router(state_k2).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // Every historical message and attachment must decrypt cleanly without "v1".
+    let history_after: MessagesListResponse = client
+        .get(format!("{base_k2}/api/v1/conversations/{}/messages", conv.id))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history_after.messages.len(), 5);
+    assert_eq!(history_after.messages[0].id, msg_plain.id);
+    assert_eq!(history_after.messages[0].body, plain_text);
+    assert_eq!(history_after.messages[1].id, msg_spoofed.id);
+    assert_eq!(history_after.messages[1].body, spoofed_prefix_text);
+    assert_eq!(history_after.messages[2].body, v1_text_1);
+    assert_eq!(history_after.messages[3].body, v1_text_2);
+    assert_eq!(history_after.messages[4].body, fresh_text);
+
+    for (att_id, expected_bytes) in [(att_plain.id, &png_plain), (att_v1.id, &png_v1)] {
+        let dl = client
+            .get(format!("{base_k2}/api/v1/attachments/{att_id}"))
+            .bearer_auth(&bob.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), StatusCode::OK);
+        assert_eq!(
+            dl.headers().get("x-content-sha256").unwrap().to_str().unwrap(),
+            sha256_hex(expected_bytes)
+        );
+        assert_eq!(dl.bytes().await.unwrap().as_ref(), expected_bytes.as_slice());
+    }
+
+    // Raw DB rows must all use k2_2026 prefix.
+    let all_pg_bodies: Vec<String> = sqlx::query_scalar("SELECT body FROM messages")
+        .fetch_all(store_k2.postgres().pool())
+        .await
+        .unwrap();
+    assert!(all_pg_bodies.iter().all(|b| b.starts_with("enc:v2:k2_2026:")));
+    let all_pg_atts: Vec<Vec<u8>> = sqlx::query_scalar("SELECT data FROM attachments")
+        .fetch_all(store_k2.postgres().pool())
+        .await
+        .unwrap();
+    assert!(all_pg_atts.iter().all(|d| d.starts_with(b"MENC\x02\x07k2_2026")));
+
+    let final_audit = store_k2.run_full_audit().await.unwrap();
+    assert!(
+        final_audit.in_sync,
+        "post-key-drop audit discrepancies: {:?}",
+        final_audit.discrepancies
+    );
+
+    task_k2.abort();
+    store_k2.shutdown().await;
+
+    // Post-rotation automatic db-engine compaction must scrub superseded plaintext and legacy v1 frames from disk.
+    let raw_db_bytes = std::fs::read(&custom_db_path).expect("read compacted db-engine file");
+    for forbidden in [
+        plain_text.as_bytes(),
+        b"PLAINTEXT-PNG-PAYLOAD".as_slice(),
+        b"LEGACY-V1-PNG-PAYLOAD".as_slice(),
+        enc_v1_1.as_bytes(),
+        enc_v1_2.as_bytes(),
+    ] {
+        assert!(
+            !raw_db_bytes.windows(forbidden.len()).any(|w| w == forbidden),
+            "superseded pre-rotation bytes must be compacted out of messenger_custom.db"
+        );
+    }
+}
+
+#[tokio::test]
+async fn offline_reencrypt_at_rest_cli_flag_rotates_and_preserves_mirror_parity() {
+    use messenger_server::crypto::{DataCipher, DataKeyRing};
+    use messenger_server::models::AttachmentMeta;
+
+    let isolated = create_isolated_pg_db().await;
+    let test_db_url = isolated.db_url;
+    let _db_guard = isolated.guard;
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let custom_db_path = tempdir.path().join("offline_rotate.db");
+
+    let k1_hex = "3333333333333333333333333333333333333333333333333333333333333333";
+    let k2_hex = "4444444444444444444444444444444444444444444444444444444444444444";
+    let k1_ring = DataKeyRing::from_entries(vec![(
+        "k1".into(),
+        DataCipher::from_encoded(k1_hex).unwrap(),
+    )])
+    .unwrap();
+
+    // Seed message + attachment encrypted under k1.
+    let store_k1 = open_store(&test_db_url, &custom_db_path)
+        .await
+        .with_key_ring(Some(k1_ring));
+    store_k1.migrate().await.unwrap();
+    let state_k1 = AppState::with_admin_token(store_k1.clone(), Some(ADMIN_TOKEN.into()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            build_router(state_k1).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let alice = register_user(&client, &base_url, "cli_rot_alice").await;
+    let _bob = register_user(&client, &base_url, "cli_rot_bob").await;
+    let conv: Conversation = client
+        .post(format!("{base_url}/api/v1/conversations/direct"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "peer_username": "cli_rot_bob" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msg: Message = client
+        .post(format!("{base_url}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "conversation_id": conv.id, "body": "offline-rotated-secret" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(b"OFFLINE-ROTATED-PNG");
+    let att: AttachmentMeta = client
+        .post(format!("{base_url}/api/v1/conversations/{}/images", conv.id))
+        .bearer_auth(&alice.token)
+        .header("Content-Type", "image/png")
+        .header("X-Filename", "offline.png")
+        .body(png.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    task.abort();
+    store_k1.shutdown().await;
+
+    let server_bin = env!("CARGO_BIN_EXE_messenger-server");
+
+    // Without encryption keys configured, --reencrypt-at-rest must fail cleanly.
+    let fail_output = tokio::process::Command::new(server_bin)
+        .arg("--reencrypt-at-rest")
+        .env_clear()
+        .env("DATABASE_URL", &test_db_url)
+        .env("CUSTOM_DB_PATH", &custom_db_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(!fail_output.status.success());
+
+    // Run offline rotation from k1 -> k2.
+    let ok_output = tokio::process::Command::new(server_bin)
+        .arg("--reencrypt-at-rest")
+        .env_clear()
+        .env("DATABASE_URL", &test_db_url)
+        .env("CUSTOM_DB_PATH", &custom_db_path)
+        .env("DATA_ENCRYPTION_KEYS", format!("k2:{k2_hex},k1:{k1_hex}"))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        ok_output.status.success(),
+        "offline --reencrypt-at-rest failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_output.stdout),
+        String::from_utf8_lossy(&ok_output.stderr)
+    );
+
+    // Reopen with ONLY k2 and verify full decryption + 1-to-1 mirror parity.
+    let k2_only = DataKeyRing::from_entries(vec![(
+        "k2".into(),
+        DataCipher::from_encoded(k2_hex).unwrap(),
+    )])
+    .unwrap();
+    let store_k2 = open_store(&test_db_url, &custom_db_path)
+        .await
+        .with_key_ring(Some(k2_only));
+    let decrypted_msg = store_k2.get_message(msg.id).await.unwrap().unwrap();
+    assert_eq!(decrypted_msg.body, "offline-rotated-secret");
+    let decrypted_att = store_k2.get_attachment(att.id).await.unwrap().unwrap();
+    assert_eq!(decrypted_att.data, png);
+
+    let raw_body: String = sqlx::query_scalar("SELECT body FROM messages WHERE id = $1")
+        .bind(msg.id)
+        .fetch_one(store_k2.postgres().pool())
+        .await
+        .unwrap();
+    assert!(raw_body.starts_with("enc:v2:k2:"));
+    let raw_att: Vec<u8> = sqlx::query_scalar("SELECT data FROM attachments WHERE id = $1")
+        .bind(att.id)
+        .fetch_one(store_k2.postgres().pool())
+        .await
+        .unwrap();
+    assert!(raw_att.starts_with(b"MENC\x02\x02k2"));
+
+    let audit = store_k2.run_full_audit().await.unwrap();
+    assert!(
+        audit.in_sync,
+        "offline reencrypt audit discrepancies: {:?}",
+        audit.discrepancies
+    );
+    store_k2.shutdown().await;
+}
+
+#[tokio::test]
+async fn migrate_v8_escapes_pre_v2_plaintext_prefixes_across_postgres_and_custom_db() {
+    use messenger_server::crypto::{DataCipher, DataKeyRing};
+    use messenger_server::models::{ConversationKind, User, UserCredentials, utc_now_micros};
+    use messenger_server::storage::custom_db::CustomDbStore;
+
+    let isolated = create_isolated_pg_db().await;
+    let test_db_url = isolated.db_url;
+    let _db_guard = isolated.guard;
+
+    // Apply ONLY pre-v8 migrations (0001..=0007) to simulate an existing production DB
+    // created before PR #32.
+    let mig_dir = tempfile::tempdir().expect("temp mig dir");
+    for file in [
+        "0001_initial.sql",
+        "0002_read_cursors.sql",
+        "0003_attachments.sql",
+        "0004_auth_passwords.sql",
+        "0005_group_chats.sql",
+        "0006_group_history_visibility.sql",
+        "0007_session_management.sql",
+    ] {
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("migrations")
+                .join(file),
+            mig_dir.path().join(file),
+        )
+        .expect("copy pre-v8 migration");
+    }
+
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&test_db_url)
+        .await
+        .expect("connect test db");
+    sqlx::migrate::Migrator::new(mig_dir.path())
+        .await
+        .expect("load pre-v8 migrator")
+        .run(&pool)
+        .await
+        .expect("run pre-v8 migrations");
+
+    let now = utc_now_micros();
+    let alice_id = Uuid::new_v4();
+    let bob_id = Uuid::new_v4();
+    let conv_id = Uuid::new_v4();
+    let pw_hash = messenger_server::crypto::hash_password(TEST_PASSWORD).unwrap();
+    let mut members = vec![alice_id, bob_id];
+    members.sort();
+    let direct_key = format!("{}:{}", members[0], members[1]);
+
+    // Seed users + conversation in PostgreSQL.
+    for (uid, uname) in [(alice_id, "v8_alice"), (bob_id, "v8_bob")] {
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(uid)
+        .bind(uname)
+        .bind(&pw_hash)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO conversations (id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at)
+         VALUES ($1, 'direct', $2, NULL, NULL, FALSE, 6, $3)",
+    )
+    .bind(conv_id)
+    .bind(&direct_key)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for uid in [alice_id, bob_id] {
+        sqlx::query(
+            "INSERT INTO conversation_members (conversation_id, user_id, joined_at, last_read_seq, visible_from_seq)
+             VALUES ($1, $2, $3, 0, 0)",
+        )
+        .bind(conv_id)
+        .bind(uid)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Seed 6 pre-v8 messages:
+    //  1) unescaped `enc:v2:` user text (collides with v2!) -> MUST become `raw:v1:enc:v2:...`
+    //  2) unescaped `enc:v3:` future namespace -> MUST become `raw:v1:enc:v3:...`
+    //  3) unescaped `raw:v2:` future namespace -> MUST become `raw:v1:raw:v2:...`
+    //  4) already escaped `raw:v1:enc:v1:user` -> MUST NOT be double-escaped
+    //  5) genuine legacy `enc:v1:` ciphertext -> MUST NOT be escaped
+    //  6) ordinary plaintext -> MUST NOT be touched
+    let legacy_cipher = DataCipher::from_bytes([0x77; 32]);
+    let msg_ids: [Uuid; 6] = std::array::from_fn(|_| Uuid::new_v4());
+    let valid_v1_ct = legacy_cipher
+        .encrypt_message_body(msg_ids[4], conv_id, "real-v1-secret")
+        .unwrap();
+    let pre_v8_bodies = [
+        "enc:v2:k1:literal-user-text".to_string(),
+        "enc:v3:future-format-text".to_string(),
+        "raw:v2:future-raw-text".to_string(),
+        "raw:v1:enc:v1:already-escaped".to_string(),
+        valid_v1_ct.clone(),
+        "ordinary message".to_string(),
+    ];
+
+    let mut seeded_msgs = Vec::new();
+    for (idx, (&mid, body)) in msg_ids.iter().zip(pre_v8_bodies.iter()).enumerate() {
+        let seq = (idx + 1) as i64;
+        let created_at = now + time::Duration::seconds(seq);
+        sqlx::query(
+            "INSERT INTO messages (id, conversation_id, seq, sender_id, recipient_id, content_type, body, attachment_id, created_at, delivered_at)
+             VALUES ($1, $2, $3, $4, $5, 'text/plain', $6, NULL, $7, NULL)",
+        )
+        .bind(mid)
+        .bind(conv_id)
+        .bind(seq)
+        .bind(alice_id)
+        .bind(Some(bob_id))
+        .bind(body)
+        .bind(created_at)
+        .execute(&pool)
+        .await
+        .unwrap();
+        seeded_msgs.push(Message {
+            id: mid,
+            conversation_id: conv_id,
+            seq,
+            sender_id: alice_id,
+            recipient_id: Some(bob_id),
+            content_type: "text/plain".into(),
+            body: body.clone(),
+            attachment: None,
+            created_at,
+            delivered_at: None,
+        });
+    }
+    pool.close().await;
+
+    // Seed identical pre-v8 custom db (with v4/v7 already migrated, but NOT v8).
+    let db_dir = tempfile::tempdir().expect("temp db dir");
+    let custom_db_path = db_dir.path().join("pre_v8_custom.db");
+    {
+        let custom = CustomDbStore::open(&custom_db_path).unwrap();
+        for (uid, uname) in [(alice_id, "v8_alice"), (bob_id, "v8_bob")] {
+            custom
+                .put_user_credentials(UserCredentials {
+                    user: User {
+                        id: uid,
+                        username: uname.into(),
+                        created_at: now,
+                    },
+                    password_hash: Some(pw_hash.clone()),
+                })
+                .await
+                .unwrap();
+        }
+        custom
+            .put_conversation(Conversation {
+                id: conv_id,
+                kind: ConversationKind::Direct,
+                direct_key: Some(direct_key),
+                name: None,
+                creator_id: None,
+                share_history_with_new_members: false,
+                members,
+                last_seq: 6,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        for msg in &seeded_msgs {
+            custom.put_message(msg.clone()).await.unwrap();
+        }
+        custom.purge_sessions_for_migration_v4().await.unwrap();
+        custom.sync_sessions_for_migration_v7(vec![]).await.unwrap();
+        custom.shutdown().await;
+    }
+
+    // Upgrade via MirroredStore::migrate() with key_ring disabled first.
+    let store_plain = open_store(&test_db_url, &custom_db_path).await;
+    assert!(!store_plain.custom_db().is_body_v8_migrated().await.unwrap());
+    store_plain.migrate().await.unwrap();
+    assert!(store_plain.custom_db().is_body_v8_migrated().await.unwrap());
+
+    // Verify exact raw stored values in both PG and db-engine.
+    let expected_raw = [
+        "raw:v1:enc:v2:k1:literal-user-text",
+        "raw:v1:enc:v3:future-format-text",
+        "raw:v1:raw:v2:future-raw-text",
+        "raw:v1:enc:v1:already-escaped",
+        valid_v1_ct.as_str(),
+        "ordinary message",
+    ];
+    for (&mid, &exp_raw) in msg_ids.iter().zip(expected_raw.iter()) {
+        let pg_raw: String = sqlx::query_scalar("SELECT body FROM messages WHERE id = $1")
+            .bind(mid)
+            .fetch_one(store_plain.postgres().pool())
+            .await
+            .unwrap();
+        let custom_raw = store_plain
+            .custom_db()
+            .get_message(mid)
+            .await
+            .unwrap()
+            .unwrap()
+            .body;
+        assert_eq!(pg_raw, exp_raw);
+        assert_eq!(custom_raw, exp_raw);
+    }
+
+    // Pre-v8 `enc:v2:`, `enc:v3:`, `raw:v2:`, `raw:v1:`, and ordinary plaintext rows
+    // all read cleanly with ZERO errors even when encryption is disabled!
+    assert_eq!(
+        store_plain.get_message(msg_ids[0]).await.unwrap().unwrap().body,
+        "enc:v2:k1:literal-user-text"
+    );
+    assert_eq!(
+        store_plain.get_message(msg_ids[1]).await.unwrap().unwrap().body,
+        "enc:v3:future-format-text"
+    );
+    assert_eq!(
+        store_plain.get_message(msg_ids[2]).await.unwrap().unwrap().body,
+        "raw:v2:future-raw-text"
+    );
+    assert_eq!(
+        store_plain.get_message(msg_ids[3]).await.unwrap().unwrap().body,
+        "enc:v1:already-escaped"
+    );
+    assert_eq!(
+        store_plain.get_message(msg_ids[5]).await.unwrap().unwrap().body,
+        "ordinary message"
+    );
+
+    // Calling migrate() again is idempotent.
+    store_plain.migrate().await.unwrap();
+    store_plain.shutdown().await;
+
+    // Reopen with dual key ring (k2 active, v1 legacy): all 6 rows read cleanly, rotate cleanly,
+    // and pass run_full_audit() with zero discrepancies!
+    let new_cipher = DataCipher::from_bytes([0x88; 32]);
+    let ring = DataKeyRing::from_entries(vec![
+        ("k2".into(), new_cipher),
+        ("v1".into(), legacy_cipher),
+    ])
+    .unwrap();
+    let store_enc = open_store(&test_db_url, &custom_db_path)
+        .await
+        .with_key_ring(Some(ring));
+
+    let msgs = store_enc
+        .list_messages_for_user(conv_id, bob_id, 0, 20)
+        .await
+        .unwrap();
+    let actual_bodies: Vec<&str> = msgs.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(
+        actual_bodies,
+        vec![
+            "enc:v2:k1:literal-user-text",
+            "enc:v3:future-format-text",
+            "raw:v2:future-raw-text",
+            "enc:v1:already-escaped",
+            "real-v1-secret",
+            "ordinary message",
+        ]
+    );
+
+    let report = store_enc.reencrypt_at_rest_batch(100, 10).await.unwrap();
+    assert!(report.done);
+    assert_eq!(report.messages_reencrypted, 6);
+
+    let audit = store_enc.run_full_audit().await.unwrap();
+    assert!(
+        audit.in_sync,
+        "post-v8 upgrade and rotation audit discrepancies: {:?}",
+        audit.discrepancies
+    );
+    store_enc.shutdown().await;
+}
+
+#[tokio::test]
+async fn reencrypt_integrity_cas_audit_message_decrypt_and_readonly_probe() {
+    use messenger_server::crypto::{DataCipher, DataKeyRing};
+    use messenger_server::models::AttachmentMeta;
+
+    let isolated = create_isolated_pg_db().await;
+    let test_db_url = isolated.db_url;
+    let _db_guard = isolated.guard;
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let custom_db_path = tempdir.path().join("edge_cases.db");
+
+    let k1_cipher = DataCipher::from_bytes([0xA1; 32]);
+    let k2_cipher = DataCipher::from_bytes([0xB2; 32]);
+    let k1_ring = DataKeyRing::from_entries(vec![("k1".into(), k1_cipher.clone())]).unwrap();
+
+    let store_k1 = open_store(&test_db_url, &custom_db_path)
+        .await
+        .with_key_ring(Some(k1_ring));
+    store_k1.migrate().await.unwrap();
+    let state_k1 = AppState::with_admin_token(store_k1.clone(), Some(ADMIN_TOKEN.into()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            build_router(state_k1).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let alice = register_user(&client, &base_url, "edge_alice").await;
+    let _bob = register_user(&client, &base_url, "edge_bob").await;
+    let conv: Conversation = client
+        .post(format!("{base_url}/api/v1/conversations/direct"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "peer_username": "edge_bob" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let msg: Message = client
+        .post(format!("{base_url}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "conversation_id": conv.id, "body": "edge-secret-text" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(b"EDGE-CASE-PNG-BYTES");
+    let att: AttachmentMeta = client
+        .post(format!("{base_url}/api/v1/conversations/{}/images", conv.id))
+        .bearer_auth(&alice.token)
+        .header("Content-Type", "image/png")
+        .header("X-Filename", "edge.png")
+        .body(png.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    task.abort();
+
+    // 1. Direct CAS guard checks (kills M14): mismatched expected body / sha256 MUST return Ok(false)
+    //    and leave PostgreSQL untouched.
+    let orig_pg_body: String = sqlx::query_scalar("SELECT body FROM messages WHERE id = $1")
+        .bind(msg.id)
+        .fetch_one(store_k1.postgres().pool())
+        .await
+        .unwrap();
+    let orig_pg_att: Vec<u8> = sqlx::query_scalar("SELECT data FROM attachments WHERE id = $1")
+        .bind(att.id)
+        .fetch_one(store_k1.postgres().pool())
+        .await
+        .unwrap();
+
+    let msg_cas_updated = store_k1
+        .postgres()
+        .update_message_body_if_matches(msg.id, "stale-non-matching-body", "should-not-write")
+        .await
+        .unwrap();
+    assert!(!msg_cas_updated, "message CAS guard must reject stale expected body");
+    let after_cas_body: String = sqlx::query_scalar("SELECT body FROM messages WHERE id = $1")
+        .bind(msg.id)
+        .fetch_one(store_k1.postgres().pool())
+        .await
+        .unwrap();
+    assert_eq!(after_cas_body, orig_pg_body);
+
+    let att_cas_updated = store_k1
+        .postgres()
+        .update_attachment_data_if_sha256_matches(att.id, &[0xFF; 32], b"should-not-write")
+        .await
+        .unwrap();
+    assert!(!att_cas_updated, "attachment CAS guard must reject stale expected sha256");
+    let after_cas_att: Vec<u8> = sqlx::query_scalar("SELECT data FROM attachments WHERE id = $1")
+        .bind(att.id)
+        .fetch_one(store_k1.postgres().pool())
+        .await
+        .unwrap();
+    assert_eq!(after_cas_att, orig_pg_att);
+
+    // 2. Read-only (0, 0) probe returns done=true without triggering compaction.
+    let compactions_before = store_k1.custom_db().compactions();
+    let probe = store_k1.reencrypt_at_rest_batch(0, 0).await.unwrap();
+    assert!(probe.done);
+    assert_eq!(probe.remaining_messages, 0);
+    assert_eq!(probe.remaining_attachments, 0);
+    assert_eq!(store_k1.custom_db().compactions(), compactions_before);
+
+    // 3. Prematurely retiring k1 (opening with ONLY k2) causes run_full_audit() to report
+    //    in_sync = false with a redacted message discrepancy (Finding #3).
+    let k2_only_store = store_k1
+        .clone()
+        .with_key_ring(Some(DataKeyRing::from_entries(vec![("k2".into(), k2_cipher.clone())]).unwrap()));
+    let bad_audit = k2_only_store.run_full_audit().await.unwrap();
+    assert!(
+        !bad_audit.in_sync,
+        "audit must fail when stored message cannot be decrypted under active key ring"
+    );
+    let msg_disc = bad_audit
+        .discrepancies
+        .iter()
+        .find(|d| d.entity_type == "message" && d.entity_id == msg.id.to_string())
+        .expect("expected message decryption discrepancy in audit report");
+    assert!(msg_disc.issue.contains("failed at-rest decryption"));
+    let serialized_disc = serde_json::to_string(msg_disc).unwrap();
+    assert!(!serialized_disc.contains(&orig_pg_body));
+    assert!(!serialized_disc.contains("edge-secret-text"));
+
+    // 4. Corrupt attachment sha256 metadata -> reencrypt_at_rest_batch MUST fail closed (kills M13)
+    //    without overwriting PostgreSQL or db-engine bytes.
+    sqlx::query("UPDATE attachments SET sha256 = $2 WHERE id = $1")
+        .bind(att.id)
+        .bind("0000000000000000000000000000000000000000000000000000000000000000")
+        .execute(store_k1.postgres().pool())
+        .await
+        .unwrap();
+
+    let dual_store = store_k1.clone().with_key_ring(Some(
+        DataKeyRing::from_entries(vec![
+            ("k2".into(), k2_cipher),
+            ("k1".into(), k1_cipher),
+        ])
+        .unwrap(),
+    ));
+    let corrupt_report = dual_store
+        .reencrypt_at_rest_batch(0, 10)
+        .await
+        .expect("corrupted attachment sha256 should be quarantined without aborting batch");
+    assert_eq!(corrupt_report.attachments_reencrypted, 0);
+    assert_eq!(corrupt_report.skipped_attachments, 1);
+    assert!(!corrupt_report.done, "done must stay false while corrupt rows are skipped");
+    let unchanged_pg_att: Vec<u8> = sqlx::query_scalar("SELECT data FROM attachments WHERE id = $1")
+        .bind(att.id)
+        .fetch_one(dual_store.postgres().pool())
+        .await
+        .unwrap();
+    assert_eq!(unchanged_pg_att, orig_pg_att);
+    let unchanged_custom_att = dual_store
+        .custom_db()
+        .get_attachment(att.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged_custom_att.data, orig_pg_att);
+
+    store_k1.shutdown().await;
+}
+
+#[tokio::test]
+async fn reencrypt_heals_custom_db_mirror_drift_and_probe_detects_lag() {
+    use messenger_server::crypto::{DataCipher, DataKeyRing};
+    use messenger_server::models::AttachmentMeta;
+
+    let isolated = create_isolated_pg_db().await;
+    let test_db_url = isolated.db_url;
+    let _db_guard = isolated.guard;
+    let db_dir = tempfile::tempdir().expect("temp db dir");
+    let custom_db_path = db_dir.path().join("drift_heal.db");
+
+    let k1_cipher = DataCipher::from_bytes([0x61; 32]);
+    let k2_cipher = DataCipher::from_bytes([0x72; 32]);
+
+    let ring_k1 = DataKeyRing::from_entries(vec![("k1".into(), k1_cipher.clone())]).unwrap();
+    let store_k1 = open_store(&test_db_url, &custom_db_path)
+        .await
+        .with_key_ring(Some(ring_k1));
+    store_k1.migrate().await.unwrap();
+
+    let state_k1 = AppState::with_admin_token(store_k1.clone(), Some(ADMIN_TOKEN.into()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            build_router(state_k1).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let alice = register_user(&client, &base_url, "drift_alice").await;
+    let _bob = register_user(&client, &base_url, "drift_bob").await;
+
+    let conv: Conversation = client
+        .post(format!("{base_url}/api/v1/conversations/direct"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "peer_username": "drift_bob" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let msg: Message = client
+        .post(format!("{base_url}/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "conversation_id": conv.id, "body": "drift-heal-secret-msg" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(b"DRIFT-HEAL-PNG-BYTES");
+    let att: AttachmentMeta = client
+        .post(format!("{base_url}/api/v1/conversations/{}/images", conv.id))
+        .bearer_auth(&alice.token)
+        .header("Content-Type", "image/png")
+        .header("X-Filename", "drift.png")
+        .body(png.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    task.abort();
+
+    // Simulate a crash between PostgreSQL CAS commit and db-engine mirror write:
+    // rotate both rows ONLY in PostgreSQL under k2, leaving db-engine on k1.
+    let ring_k2_k1 = DataKeyRing::from_entries(vec![
+        ("k2".into(), k2_cipher.clone()),
+        ("k1".into(), k1_cipher),
+    ])
+    .unwrap();
+    let k2_msg_body = ring_k2_k1
+        .encrypt_message_body(msg.id, conv.id, "drift-heal-secret-msg")
+        .unwrap();
+    let k2_att_bytes = ring_k2_k1
+        .encrypt_attachment_bytes(att.id, conv.id, &png)
+        .unwrap();
+    sqlx::query("UPDATE messages SET body = $2 WHERE id = $1")
+        .bind(msg.id)
+        .bind(&k2_msg_body)
+        .execute(store_k1.postgres().pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE attachments SET data = $2 WHERE id = $1")
+        .bind(att.id)
+        .bind(&k2_att_bytes)
+        .execute(store_k1.postgres().pool())
+        .await
+        .unwrap();
+
+    let dual_store = store_k1.clone().with_key_ring(Some(ring_k2_k1));
+
+    // PostgreSQL has 0 unrotated rows, but db-engine still lags by 1 message + 1 attachment.
+    // The (0, 0) probe MUST detect the custom_db lag and report done == false.
+    let probe_before = dual_store.reencrypt_at_rest_batch(0, 0).await.unwrap();
+    assert!(!probe_before.done, "probe must not report done while custom_db lags");
+    assert_eq!(probe_before.remaining_messages, 1);
+    assert_eq!(probe_before.remaining_attachments, 1);
+
+    // Running a batch heals both rows in db-engine, compacts, and restores full parity.
+    let compactions_before = dual_store.custom_db().compactions();
+    let heal_report = dual_store.reencrypt_at_rest_batch(10, 10).await.unwrap();
+    assert_eq!(heal_report.messages_reencrypted, 1);
+    assert_eq!(heal_report.attachments_reencrypted, 1);
+    assert_eq!(heal_report.healed_messages, 1);
+    assert_eq!(heal_report.healed_attachments, 1);
+    assert_eq!(heal_report.remaining_messages, 0);
+    assert_eq!(heal_report.remaining_attachments, 0);
+    assert!(heal_report.done);
+    let compactions_after_heal = dual_store.custom_db().compactions();
+    assert!(
+        compactions_after_heal > compactions_before,
+        "healing final custom_db lag must trigger compaction"
+    );
+
+    // Calling reencrypt again when already done MUST NOT trigger another compaction.
+    let noop_report = dual_store.reencrypt_at_rest_batch(10, 10).await.unwrap();
+    assert!(noop_report.done);
+    assert_eq!(noop_report.messages_reencrypted, 0);
+    assert_eq!(noop_report.attachments_reencrypted, 0);
+    assert_eq!(
+        dual_store.custom_db().compactions(),
+        compactions_after_heal,
+        "no-op reencrypt after done must not trigger redundant compaction"
+    );
+
+    let audit = dual_store.run_full_audit().await.unwrap();
+    assert!(
+        audit.in_sync,
+        "audit must be 100% in sync after custom_db drift heal: {:?}",
+        audit.discrepancies
+    );
+
+    // Retiring k1 now succeeds cleanly with both stores decryptable under k2 only.
+    let k2_only = dual_store
+        .clone()
+        .with_key_ring(Some(DataKeyRing::from_entries(vec![("k2".into(), k2_cipher)]).unwrap()));
+    let audit_k2 = k2_only.run_full_audit().await.unwrap();
+    assert!(audit_k2.in_sync, "k2-only audit failed: {:?}", audit_k2.discrepancies);
+    let decrypted_att = k2_only.get_attachment(att.id).await.unwrap().unwrap();
+    assert_eq!(decrypted_att.data, png);
+
+    store_k1.shutdown().await;
+}
