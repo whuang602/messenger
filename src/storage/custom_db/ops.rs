@@ -1055,13 +1055,89 @@ pub(crate) fn list_unrotated_attachment_ids(
     Ok(ids)
 }
 
-/// Deletes an orphaned `msg:*` record (and its conversation index key if present) that
-/// no longer exists in authoritative PostgreSQL.
+/// Deletes an orphaned `msg:*` record and all of its secondary index entries
+/// (`conv_msg`, `conv_latest_msg`, `conv_unread_seqs`, `user_undelivered`) in a single
+/// atomic `WriteBatch` when the row no longer exists in authoritative PostgreSQL.
 pub(crate) fn delete_orphan_message(engine: &Engine, message_id: Uuid) -> StorageResult<()> {
     let key = msg_key(message_id);
     let mut batch = WriteBatch::new();
     if let Some(msg) = get_json::<Message>(engine, &key)? {
-        batch.delete(conv_msg_key(msg.conversation_id, msg.seq).into_bytes());
+        let cm_key = conv_msg_key(msg.conversation_id, msg.seq);
+        if get_uuid(engine, &cm_key)? == Some(message_id) {
+            batch.delete(cm_key.into_bytes());
+        }
+
+        // Update or clear `conv_latest_msg:{conv}` if it pointed to this orphan.
+        // Note: `conv_msg:{conv}:{seq}` uses unpadded decimal `seq`, so we compare
+        // numerically across all remaining keys rather than relying on byte order.
+        let latest_key = conv_latest_msg_key(msg.conversation_id);
+        if get_uuid(engine, &latest_key)? == Some(message_id) {
+            let prefix = format!("conv_msg:{}:", msg.conversation_id);
+            let remaining_keys = engine.keys_with_prefix(prefix.as_bytes());
+            let mut best: Option<(i64, Uuid)> = None;
+            for k_bytes in remaining_keys {
+                let Ok(k_str) = std::str::from_utf8(&k_bytes) else {
+                    continue;
+                };
+                let Some(seq) = k_str
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+                if seq == msg.seq {
+                    continue;
+                }
+                if best.is_some_and(|(best_seq, _)| seq <= best_seq) {
+                    continue;
+                }
+                if let Some(candidate_id) = get_uuid(engine, k_str)?
+                    && candidate_id != message_id
+                {
+                    best = Some((seq, candidate_id));
+                }
+            }
+            if let Some((_, prev_id)) = best {
+                batch.set(latest_key.into_bytes(), prev_id.to_string().into_bytes());
+            } else {
+                batch.delete(latest_key.into_bytes());
+            }
+        }
+
+        // Remove `msg.seq` from `conv_unread_seqs:{conv}:{member}` for any affected members.
+        let mut affected_members: Vec<Uuid> =
+            if let Some(conv) = get_json::<Conversation>(engine, &conv_key(msg.conversation_id))? {
+                conv.members
+            } else {
+                Vec::new()
+            };
+        if let Some(rid) = msg.recipient_id
+            && !affected_members.contains(&rid)
+        {
+            affected_members.push(rid);
+        }
+        for member_id in affected_members {
+            let unread_key = conv_unread_seqs_key(msg.conversation_id, member_id);
+            if let Some(mut seqs) = get_json::<Vec<i64>>(engine, &unread_key)?
+                && let Ok(pos) = seqs.binary_search(&msg.seq)
+            {
+                seqs.remove(pos);
+                if seqs.is_empty() {
+                    batch.delete(unread_key.into_bytes());
+                } else {
+                    batch_put_json(&mut batch, &unread_key, &seqs)?;
+                }
+            }
+        }
+
+        if let Some(recipient_id) = msg.recipient_id {
+            batch_remove_item(
+                engine,
+                &mut batch,
+                &user_undelivered_key(recipient_id),
+                &message_id,
+            )?;
+        }
     }
     batch.delete(key.into_bytes());
     commit_batch(engine, &batch)

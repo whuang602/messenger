@@ -1001,6 +1001,24 @@ EOF
   assert_contains "$out_legacy_key" "ENC=legacy_key_only|ENCS=|" \
     "start_server still exports legacy DATA_ENCRYPTION_KEY when DATA_ENCRYPTION_KEYS is unset"
 
+  local out_ws_keys
+  out_ws_keys="$(
+    export BOOTSTRAP_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$BOOTSTRAP"
+    # shellcheck disable=SC2034
+    REPO_ROOT="${dir}/repo"
+    # shellcheck disable=SC2034
+    MESSENGER_BIND_ADDR="127.0.0.1:8080"
+    # shellcheck disable=SC2034
+    DATA_ENCRYPTION_KEY="legacy_key_preserved"
+    # shellcheck disable=SC2034
+    DATA_ENCRYPTION_KEYS="   "
+    start_server
+  )"
+  assert_contains "$out_ws_keys" "ENC=legacy_key_preserved|ENCS=|" \
+    "start_server preserves DATA_ENCRYPTION_KEY when DATA_ENCRYPTION_KEYS is whitespace-only"
+
   # Standard host summary (BOOTSTRAP_IN_DISTROBOX=0) remains backwards-compatible (not wrapped in distrobox)
   local out_std
   out_std="$(

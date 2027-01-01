@@ -1208,6 +1208,12 @@ export_runtime_env_vars() {
   export MESSENGER_BIND_ADDR
   export CUSTOM_DB_PATH
 
+  local trimmed_enc_keys="${DATA_ENCRYPTION_KEYS:-}"
+  trimmed_enc_keys="${trimmed_enc_keys//[[:space:]]/}"
+  if [[ -n "${DATA_ENCRYPTION_KEYS:-}" && -z "$trimmed_enc_keys" ]]; then
+    unset DATA_ENCRYPTION_KEYS
+  fi
+
   local var
   for var in \
     PORT \
@@ -1230,7 +1236,7 @@ export_runtime_env_vars() {
     PG_MAX_CONNECTIONS \
     MAX_DISCREPANCY_LOG
   do
-    if [[ "$var" == "DATA_ENCRYPTION_KEY" && -n "${DATA_ENCRYPTION_KEYS:-}" ]]; then
+    if [[ "$var" == "DATA_ENCRYPTION_KEY" && -n "$trimmed_enc_keys" ]]; then
       unset DATA_ENCRYPTION_KEY
       continue
     fi
