@@ -271,13 +271,11 @@ pub enum MirrorWrite {
         identity: UserIdentity,
         revoked_devices: Vec<UserDevice>,
         evicted_device_ids: Vec<Uuid>,
-        evicted_envelopes: Vec<(Uuid, i32, Uuid)>,
         delete_backup: bool,
     },
     PutUserDevice {
         device: UserDevice,
         evicted_device_ids: Vec<Uuid>,
-        evicted_envelopes: Vec<(Uuid, i32, Uuid)>,
     },
     PutConversationE2eeEpoch {
         conversation: Conversation,
@@ -397,25 +395,21 @@ impl std::fmt::Debug for MirrorWrite {
                 identity,
                 revoked_devices,
                 evicted_device_ids,
-                evicted_envelopes,
                 delete_backup,
             } => f
                 .debug_struct("PutUserIdentity")
                 .field("user_id", &identity.user_id)
                 .field("revoked_devices_count", &revoked_devices.len())
                 .field("evicted_devices_count", &evicted_device_ids.len())
-                .field("evicted_envelopes_count", &evicted_envelopes.len())
                 .field("delete_backup", delete_backup)
                 .finish(),
             MirrorWrite::PutUserDevice {
                 device,
                 evicted_device_ids,
-                evicted_envelopes,
             } => f
                 .debug_struct("PutUserDevice")
                 .field("device", device)
                 .field("evicted_devices_count", &evicted_device_ids.len())
-                .field("evicted_envelopes_count", &evicted_envelopes.len())
                 .finish(),
             MirrorWrite::PutConversationE2eeEpoch {
                 conversation,
@@ -517,21 +511,18 @@ impl MirrorWrite {
                 identity,
                 revoked_devices,
                 evicted_device_ids,
-                evicted_envelopes,
                 delete_backup,
             } => ops::put_user_identity(
                 engine,
                 &identity,
                 &revoked_devices,
                 &evicted_device_ids,
-                &evicted_envelopes,
                 delete_backup,
             ),
             MirrorWrite::PutUserDevice {
                 device,
                 evicted_device_ids,
-                evicted_envelopes,
-            } => ops::put_user_device(engine, &device, &evicted_device_ids, &evicted_envelopes),
+            } => ops::put_user_device(engine, &device, &evicted_device_ids),
             MirrorWrite::PutConversationE2eeEpoch {
                 conversation,
                 envelopes,
@@ -1294,7 +1285,6 @@ impl CustomDbStore {
             identity,
             revoked_devices,
             evicted_device_ids: Vec::new(),
-            evicted_envelopes: Vec::new(),
             delete_backup,
         })
         .await
@@ -1313,7 +1303,6 @@ impl CustomDbStore {
         self.write(MirrorWrite::PutUserDevice {
             device,
             evicted_device_ids: Vec::new(),
-            evicted_envelopes: Vec::new(),
         })
         .await
     }
@@ -1791,5 +1780,112 @@ mod tests {
         let reopened =
             CustomDbStore::open(&db_path).expect("reopen immediately after shutdown must succeed");
         reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn delayed_device_eviction_does_not_clobber_cross_user_reused_device_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("cross_user_evict.db");
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let reused_dev_id = Uuid::new_v4();
+        let alice_new_dev_id = Uuid::new_v4();
+        let conv_id = Uuid::new_v4();
+        let now = crate::models::utc_now_micros();
+
+        // 1. Alice initially owns `reused_dev_id`.
+        store
+            .put_user_device(UserDevice {
+                device_id: reused_dev_id,
+                user_id: alice,
+                label: "Alice Old".into(),
+                sign_pub: "alice-sign".into(),
+                dh_pub: "alice-dh".into(),
+                root_signature: "alice-sig".into(),
+                created_at: now,
+                revoked_at: Some(now),
+            })
+            .await
+            .expect("put alice old device");
+
+        // 2. Bob registers the same `reused_dev_id` and receives an envelope BEFORE
+        //    Alice's delayed mirror eviction write lands.
+        let bob_dev = UserDevice {
+            device_id: reused_dev_id,
+            user_id: bob,
+            label: "Bob Live".into(),
+            sign_pub: "bob-sign".into(),
+            dh_pub: "bob-dh".into(),
+            root_signature: "bob-sig".into(),
+            created_at: now,
+            revoked_at: None,
+        };
+        store
+            .put_user_device(bob_dev.clone())
+            .await
+            .expect("put bob reused device");
+        store
+            .write(MirrorWrite::PutConversationE2eeEnvelopes(vec![
+                ConversationKeyEnvelope {
+                    conversation_id: conv_id,
+                    epoch: 1,
+                    target_device_id: reused_dev_id,
+                    sender_device_id: reused_dev_id,
+                    ephemeral_pub: "eph".into(),
+                    wrapped_key: "wrapped".into(),
+                    signature: "sig".into(),
+                    created_at: now,
+                },
+            ]))
+            .await
+            .expect("put bob envelope");
+
+        // 3. Alice's delayed PutUserDevice arrives evicting `reused_dev_id`.
+        store
+            .write(MirrorWrite::PutUserDevice {
+                device: UserDevice {
+                    device_id: alice_new_dev_id,
+                    user_id: alice,
+                    label: "Alice New".into(),
+                    sign_pub: "alice-new-sign".into(),
+                    dh_pub: "alice-new-dh".into(),
+                    root_signature: "alice-new-sig".into(),
+                    created_at: now,
+                    revoked_at: None,
+                },
+                evicted_device_ids: vec![reused_dev_id],
+            })
+            .await
+            .expect("put alice new device with delayed eviction");
+
+        // Alice's old device record is gone, while Bob's index, device, and envelope remain intact!
+        let alice_devices = store
+            .list_user_devices(alice, true)
+            .await
+            .expect("list alice devices");
+        assert_eq!(alice_devices.len(), 1);
+        assert_eq!(alice_devices[0].device_id, alice_new_dev_id);
+
+        let looked_up = store
+            .get_user_device(reused_dev_id)
+            .await
+            .expect("get reused device")
+            .expect("bob's live device must remain resolvable via e2ee_dev_by_id");
+        assert_eq!(looked_up.user_id, bob);
+        assert_eq!(looked_up.label, "Bob Live");
+
+        let bob_envelopes = store
+            .list_conversation_e2ee_envelopes_for_device(conv_id, bob, reused_dev_id, 0, 10)
+            .await
+            .expect("list bob envelopes");
+        assert_eq!(
+            bob_envelopes.len(),
+            1,
+            "bob's live envelope must not be deleted by alice's PutUserDevice eviction"
+        );
+
+        store.shutdown().await;
     }
 }
