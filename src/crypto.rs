@@ -3,8 +3,9 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use aes_gcm::aead::{Aead, Generate, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::aead::inout::InOutBuf;
+use aes_gcm::aead::{AeadInOut, Generate, KeyInit};
+use aes_gcm::{Aes256Gcm, Key, Nonce, Tag};
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -14,7 +15,7 @@ use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::models::sha256_hex;
 
@@ -260,24 +261,24 @@ impl DataCipher {
     ) -> Result<String, String> {
         let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::try_generate()
             .map_err(|_| "OS cryptographic RNG unavailable for message nonce".to_string())?;
-        let aad = format!("msg:v1:{message_id}:{conversation_id}");
-        let ciphertext = self
+        let mut aad_buf = [0u8; 128];
+        let aad = format_aad_v1(b"msg:v1:", message_id, conversation_id, &mut aad_buf);
+        let pt = plaintext.as_bytes();
+        let mut combined = vec![0u8; AES_GCM_NONCE_LEN + pt.len() + 16];
+        combined[..AES_GCM_NONCE_LEN].copy_from_slice(&nonce);
+        let ct_end = AES_GCM_NONCE_LEN + pt.len();
+        let inout = InOutBuf::new(pt, &mut combined[AES_GCM_NONCE_LEN..ct_end])
+            .expect("matching plaintext/ciphertext slice lengths");
+        let tag = self
             .cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: plaintext.as_bytes(),
-                    aad: aad.as_bytes(),
-                },
-            )
+            .encrypt_inout_detached(&nonce, aad, inout)
             .map_err(|_| "AES-256-GCM encryption failed for message body".to_string())?;
-        let mut combined = Vec::with_capacity(AES_GCM_NONCE_LEN + ciphertext.len());
-        combined.extend_from_slice(&nonce);
-        combined.extend_from_slice(&ciphertext);
-        Ok(format!(
-            "{ENCRYPTED_BODY_PREFIX}{}",
-            BASE64_STD.encode(combined)
-        ))
+        combined[ct_end..].copy_from_slice(&tag);
+        let b64_len = base64::encoded_len(combined.len(), true).unwrap_or(0);
+        let mut out = String::with_capacity(ENCRYPTED_BODY_PREFIX.len() + b64_len);
+        out.push_str(ENCRYPTED_BODY_PREFIX);
+        BASE64_STD.encode_string(&combined, &mut out);
+        Ok(out)
     }
 
     /// Decrypts a stored v1 message body. Escaped `raw:v1:` and legacy unencrypted strings pass through.
@@ -300,30 +301,35 @@ impl DataCipher {
             }
             return Ok(stored.to_string());
         };
-        let combined = BASE64_STD
+        let mut combined = BASE64_STD
             .decode(encoded)
             .map_err(|_| "corrupted encrypted message body (invalid base64)".to_string())?;
         if combined.len() < AES_GCM_NONCE_LEN + 16 {
             return Err("corrupted encrypted message body (truncated)".into());
         }
-        let (nonce_bytes, ciphertext) = combined.split_at(AES_GCM_NONCE_LEN);
-        let nonce = Nonce::try_from(nonce_bytes)
+        let nonce = Nonce::try_from(&combined[..AES_GCM_NONCE_LEN])
             .map_err(|_| "corrupted encrypted message body (invalid nonce)".to_string())?;
-        let aad = format!("msg:v1:{message_id}:{conversation_id}");
-        let plaintext = self
-            .cipher
-            .decrypt(
+        let ct_end = combined.len() - 16;
+        let tag = Tag::try_from(&combined[ct_end..])
+            .map_err(|_| "corrupted encrypted message body (invalid tag)".to_string())?;
+        let mut aad_buf = [0u8; 128];
+        let aad = format_aad_v1(b"msg:v1:", message_id, conversation_id, &mut aad_buf);
+        self.cipher
+            .decrypt_inout_detached(
                 &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: aad.as_bytes(),
-                },
+                aad,
+                InOutBuf::from(&mut combined[AES_GCM_NONCE_LEN..ct_end]),
+                &tag,
             )
             .map_err(|_| {
                 "failed to decrypt message body (wrong DATA_ENCRYPTION_KEY or tampered data)"
                     .to_string()
             })?;
-        String::from_utf8(plaintext)
+        let pt_len = ct_end - AES_GCM_NONCE_LEN;
+        combined.copy_within(AES_GCM_NONCE_LEN..ct_end, 0);
+        combined[pt_len..ct_end].zeroize();
+        combined.truncate(pt_len);
+        String::from_utf8(combined)
             .map_err(|_| "decrypted message body is not valid UTF-8".to_string())
     }
 
@@ -336,23 +342,20 @@ impl DataCipher {
     ) -> Result<Vec<u8>, String> {
         let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::try_generate()
             .map_err(|_| "OS cryptographic RNG unavailable for attachment nonce".to_string())?;
-        let aad = format!("att:v1:{attachment_id}:{conversation_id}");
-        let ciphertext = self
+        let mut aad_buf = [0u8; 128];
+        let aad = format_aad_v1(b"att:v1:", attachment_id, conversation_id, &mut aad_buf);
+        let header_len = ENCRYPTED_ATTACHMENT_MAGIC.len() + AES_GCM_NONCE_LEN;
+        let ct_end = header_len + raw.len();
+        let mut out = vec![0u8; ct_end + 16];
+        out[..ENCRYPTED_ATTACHMENT_MAGIC.len()].copy_from_slice(ENCRYPTED_ATTACHMENT_MAGIC);
+        out[ENCRYPTED_ATTACHMENT_MAGIC.len()..header_len].copy_from_slice(&nonce);
+        let inout = InOutBuf::new(raw, &mut out[header_len..ct_end])
+            .expect("matching attachment plaintext/ciphertext slice lengths");
+        let tag = self
             .cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: raw,
-                    aad: aad.as_bytes(),
-                },
-            )
+            .encrypt_inout_detached(&nonce, aad, inout)
             .map_err(|_| "AES-256-GCM encryption failed for attachment".to_string())?;
-        let mut out = Vec::with_capacity(
-            ENCRYPTED_ATTACHMENT_MAGIC.len() + AES_GCM_NONCE_LEN + ciphertext.len(),
-        );
-        out.extend_from_slice(ENCRYPTED_ATTACHMENT_MAGIC);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ciphertext);
+        out[ct_end..].copy_from_slice(&tag);
         Ok(out)
     }
 
@@ -364,37 +367,56 @@ impl DataCipher {
         conversation_id: Uuid,
         stored: &[u8],
     ) -> Result<Vec<u8>, String> {
+        self.decrypt_attachment_bytes_in_place(attachment_id, conversation_id, stored.to_vec())
+    }
+
+    /// Decrypts an owned stored v1 attachment buffer in place without allocating a second
+    /// multi-MiB copy.
+    pub fn decrypt_attachment_bytes_in_place(
+        &self,
+        attachment_id: Uuid,
+        conversation_id: Uuid,
+        mut stored: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
         if stored.starts_with(ENCRYPTED_ATTACHMENT_V2_MAGIC) {
             return Err(
                 "v2 encrypted attachment payload requires DataKeyRing::decrypt_attachment_bytes"
                     .into(),
             );
         }
-        let Some(rest) = stored.strip_prefix(ENCRYPTED_ATTACHMENT_MAGIC) else {
+        if !stored.starts_with(ENCRYPTED_ATTACHMENT_MAGIC) {
             if stored.starts_with(b"MENC") {
                 return Err("unrecognized reserved MENC header in attachment payload".into());
             }
-            return Ok(stored.to_vec());
-        };
-        if rest.len() < AES_GCM_NONCE_LEN + 16 {
+            return Ok(stored);
+        }
+        let header_len = ENCRYPTED_ATTACHMENT_MAGIC.len() + AES_GCM_NONCE_LEN;
+        if stored.len() < header_len + 16 {
             return Err("corrupted encrypted attachment payload (truncated)".into());
         }
-        let (nonce_bytes, ciphertext) = rest.split_at(AES_GCM_NONCE_LEN);
-        let nonce = Nonce::try_from(nonce_bytes)
+        let nonce = Nonce::try_from(&stored[ENCRYPTED_ATTACHMENT_MAGIC.len()..header_len])
             .map_err(|_| "corrupted encrypted attachment payload (invalid nonce)".to_string())?;
-        let aad = format!("att:v1:{attachment_id}:{conversation_id}");
+        let ct_end = stored.len() - 16;
+        let tag = Tag::try_from(&stored[ct_end..])
+            .map_err(|_| "corrupted encrypted attachment payload (invalid tag)".to_string())?;
+        let mut aad_buf = [0u8; 128];
+        let aad = format_aad_v1(b"att:v1:", attachment_id, conversation_id, &mut aad_buf);
         self.cipher
-            .decrypt(
+            .decrypt_inout_detached(
                 &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: aad.as_bytes(),
-                },
+                aad,
+                InOutBuf::from(&mut stored[header_len..ct_end]),
+                &tag,
             )
             .map_err(|_| {
                 "failed to decrypt attachment (wrong DATA_ENCRYPTION_KEY or tampered data)"
                     .to_string()
-            })
+            })?;
+        let pt_len = ct_end - header_len;
+        stored.copy_within(header_len..ct_end, 0);
+        stored[pt_len..ct_end].zeroize();
+        stored.truncate(pt_len);
+        Ok(stored)
     }
 
     fn encrypt_message_body_v2(
@@ -406,24 +428,26 @@ impl DataCipher {
     ) -> Result<String, String> {
         let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::try_generate()
             .map_err(|_| "OS cryptographic RNG unavailable for message nonce".to_string())?;
-        let aad = format!("msg:v2:{kid}:{message_id}:{conversation_id}");
-        let ciphertext = self
+        let mut aad_buf = [0u8; 128];
+        let aad = format_aad_v2(b"msg:v2:", kid, message_id, conversation_id, &mut aad_buf);
+        let pt = plaintext.as_bytes();
+        let mut combined = vec![0u8; AES_GCM_NONCE_LEN + pt.len() + 16];
+        combined[..AES_GCM_NONCE_LEN].copy_from_slice(&nonce);
+        let ct_end = AES_GCM_NONCE_LEN + pt.len();
+        let inout = InOutBuf::new(pt, &mut combined[AES_GCM_NONCE_LEN..ct_end])
+            .expect("matching plaintext/ciphertext slice lengths");
+        let tag = self
             .cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: plaintext.as_bytes(),
-                    aad: aad.as_bytes(),
-                },
-            )
+            .encrypt_inout_detached(&nonce, aad, inout)
             .map_err(|_| "AES-256-GCM encryption failed for message body".to_string())?;
-        let mut combined = Vec::with_capacity(AES_GCM_NONCE_LEN + ciphertext.len());
-        combined.extend_from_slice(&nonce);
-        combined.extend_from_slice(&ciphertext);
-        Ok(format!(
-            "{ENCRYPTED_BODY_V2_PREFIX}{kid}:{}",
-            BASE64_STD.encode(combined)
-        ))
+        combined[ct_end..].copy_from_slice(&tag);
+        let b64_len = base64::encoded_len(combined.len(), true).unwrap_or(0);
+        let mut out = String::with_capacity(ENCRYPTED_BODY_V2_PREFIX.len() + kid.len() + 1 + b64_len);
+        out.push_str(ENCRYPTED_BODY_V2_PREFIX);
+        out.push_str(kid);
+        out.push(':');
+        BASE64_STD.encode_string(&combined, &mut out);
+        Ok(out)
     }
 
     fn decrypt_message_body_v2_payload(
@@ -433,31 +457,36 @@ impl DataCipher {
         conversation_id: Uuid,
         encoded: &str,
     ) -> Result<String, String> {
-        let combined = BASE64_STD
+        let mut combined = BASE64_STD
             .decode(encoded)
             .map_err(|_| "corrupted v2 encrypted message body (invalid base64)".to_string())?;
         if combined.len() < AES_GCM_NONCE_LEN + 16 {
             return Err("corrupted v2 encrypted message body (truncated)".into());
         }
-        let (nonce_bytes, ciphertext) = combined.split_at(AES_GCM_NONCE_LEN);
-        let nonce = Nonce::try_from(nonce_bytes)
+        let nonce = Nonce::try_from(&combined[..AES_GCM_NONCE_LEN])
             .map_err(|_| "corrupted v2 encrypted message body (invalid nonce)".to_string())?;
-        let aad = format!("msg:v2:{kid}:{message_id}:{conversation_id}");
-        let plaintext = self
-            .cipher
-            .decrypt(
+        let ct_end = combined.len() - 16;
+        let tag = Tag::try_from(&combined[ct_end..])
+            .map_err(|_| "corrupted v2 encrypted message body (invalid tag)".to_string())?;
+        let mut aad_buf = [0u8; 128];
+        let aad = format_aad_v2(b"msg:v2:", kid, message_id, conversation_id, &mut aad_buf);
+        self.cipher
+            .decrypt_inout_detached(
                 &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: aad.as_bytes(),
-                },
+                aad,
+                InOutBuf::from(&mut combined[AES_GCM_NONCE_LEN..ct_end]),
+                &tag,
             )
             .map_err(|_| {
                 format!(
                     "failed to decrypt v2 message body for key id '{kid}' (wrong key or tampered data)"
                 )
             })?;
-        String::from_utf8(plaintext)
+        let pt_len = ct_end - AES_GCM_NONCE_LEN;
+        combined.copy_within(AES_GCM_NONCE_LEN..ct_end, 0);
+        combined[pt_len..ct_end].zeroize();
+        combined.truncate(pt_len);
+        String::from_utf8(combined)
             .map_err(|_| "decrypted message body is not valid UTF-8".to_string())
     }
 
@@ -473,60 +502,120 @@ impl DataCipher {
             .map_err(|_| "encryption key id exceeds 255 bytes".to_string())?;
         let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::try_generate()
             .map_err(|_| "OS cryptographic RNG unavailable for attachment nonce".to_string())?;
-        let aad = format!("att:v2:{kid}:{attachment_id}:{conversation_id}");
-        let ciphertext = self
+        let mut aad_buf = [0u8; 128];
+        let aad = format_aad_v2(b"att:v2:", kid, attachment_id, conversation_id, &mut aad_buf);
+        let header_len =
+            ENCRYPTED_ATTACHMENT_V2_MAGIC.len() + 1 + kid_bytes.len() + AES_GCM_NONCE_LEN;
+        let ct_end = header_len + raw.len();
+        let mut out = vec![0u8; ct_end + 16];
+        let mut pos = 0;
+        out[pos..pos + ENCRYPTED_ATTACHMENT_V2_MAGIC.len()]
+            .copy_from_slice(ENCRYPTED_ATTACHMENT_V2_MAGIC);
+        pos += ENCRYPTED_ATTACHMENT_V2_MAGIC.len();
+        out[pos] = kid_len;
+        pos += 1;
+        out[pos..pos + kid_bytes.len()].copy_from_slice(kid_bytes);
+        pos += kid_bytes.len();
+        out[pos..pos + AES_GCM_NONCE_LEN].copy_from_slice(&nonce);
+        let inout = InOutBuf::new(raw, &mut out[header_len..ct_end])
+            .expect("matching attachment plaintext/ciphertext slice lengths");
+        let tag = self
             .cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: raw,
-                    aad: aad.as_bytes(),
-                },
-            )
+            .encrypt_inout_detached(&nonce, aad, inout)
             .map_err(|_| "AES-256-GCM encryption failed for attachment".to_string())?;
-        let mut out = Vec::with_capacity(
-            ENCRYPTED_ATTACHMENT_V2_MAGIC.len()
-                + 1
-                + kid_bytes.len()
-                + AES_GCM_NONCE_LEN
-                + ciphertext.len(),
-        );
-        out.extend_from_slice(ENCRYPTED_ATTACHMENT_V2_MAGIC);
-        out.push(kid_len);
-        out.extend_from_slice(kid_bytes);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ciphertext);
+        out[ct_end..].copy_from_slice(&tag);
         Ok(out)
     }
 
-    fn decrypt_attachment_bytes_v2_payload(
+    fn decrypt_attachment_bytes_v2_in_place(
         &self,
         kid: &str,
         attachment_id: Uuid,
         conversation_id: Uuid,
-        rest_after_kid: &[u8],
+        nonce_offset: usize,
+        mut stored: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
-        if rest_after_kid.len() < AES_GCM_NONCE_LEN + 16 {
+        let ct_start = nonce_offset + AES_GCM_NONCE_LEN;
+        if stored.len() < ct_start + 16 {
             return Err("corrupted v2 encrypted attachment payload (truncated)".into());
         }
-        let (nonce_bytes, ciphertext) = rest_after_kid.split_at(AES_GCM_NONCE_LEN);
-        let nonce = Nonce::try_from(nonce_bytes)
+        let nonce = Nonce::try_from(&stored[nonce_offset..ct_start])
             .map_err(|_| "corrupted v2 encrypted attachment payload (invalid nonce)".to_string())?;
-        let aad = format!("att:v2:{kid}:{attachment_id}:{conversation_id}");
+        let ct_end = stored.len() - 16;
+        let tag = Tag::try_from(&stored[ct_end..])
+            .map_err(|_| "corrupted v2 encrypted attachment payload (invalid tag)".to_string())?;
+        let mut aad_buf = [0u8; 128];
+        let aad = format_aad_v2(b"att:v2:", kid, attachment_id, conversation_id, &mut aad_buf);
         self.cipher
-            .decrypt(
+            .decrypt_inout_detached(
                 &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: aad.as_bytes(),
-                },
+                aad,
+                InOutBuf::from(&mut stored[ct_start..ct_end]),
+                &tag,
             )
             .map_err(|_| {
                 format!(
                     "failed to decrypt v2 attachment for key id '{kid}' (wrong key or tampered data)"
                 )
-            })
+            })?;
+        let pt_len = ct_end - ct_start;
+        stored.copy_within(ct_start..ct_end, 0);
+        stored[pt_len..ct_end].zeroize();
+        stored.truncate(pt_len);
+        Ok(stored)
     }
+}
+
+#[inline]
+fn format_aad_v1<'a>(
+    prefix: &[u8],
+    id1: Uuid,
+    id2: Uuid,
+    buf: &'a mut [u8; 128],
+) -> &'a [u8] {
+    let mut pos = 0;
+    buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+    pos += prefix.len();
+    let _ = id1.as_hyphenated().encode_lower(&mut buf[pos..pos + 36]);
+    pos += 36;
+    buf[pos] = b':';
+    pos += 1;
+    let _ = id2.as_hyphenated().encode_lower(&mut buf[pos..pos + 36]);
+    pos += 36;
+    &buf[..pos]
+}
+
+#[inline]
+fn format_aad_v2<'a>(
+    prefix: &[u8],
+    kid: &str,
+    id1: Uuid,
+    id2: Uuid,
+    buf: &'a mut [u8; 128],
+) -> &'a [u8] {
+    let mut pos = 0;
+    buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+    pos += prefix.len();
+    let kb = kid.as_bytes();
+    buf[pos..pos + kb.len()].copy_from_slice(kb);
+    pos += kb.len();
+    buf[pos] = b':';
+    pos += 1;
+    let _ = id1.as_hyphenated().encode_lower(&mut buf[pos..pos + 36]);
+    pos += 36;
+    buf[pos] = b':';
+    pos += 1;
+    let _ = id2.as_hyphenated().encode_lower(&mut buf[pos..pos + 36]);
+    pos += 36;
+    &buf[..pos]
+}
+
+struct DataKeyRingInner {
+    active_kid: String,
+    active_cipher: DataCipher,
+    active_message_prefix: String,
+    active_attachment_prefix: Vec<u8>,
+    keys: HashMap<String, DataCipher>,
 }
 
 /// Key-versioned AES-256-GCM key ring for zero-downtime at-rest key rotation.
@@ -537,20 +626,42 @@ impl DataCipher {
 /// rows when key ID `"v1"` is present in the ring).
 #[derive(Clone)]
 pub struct DataKeyRing {
-    active_kid: String,
-    keys: HashMap<String, DataCipher>,
+    inner: Arc<DataKeyRingInner>,
 }
 
 impl fmt::Debug for DataKeyRing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DataKeyRing")
-            .field("active_kid", &self.active_kid)
+            .field("active_kid", &self.inner.active_kid)
             .field("key_ids", &self.key_ids())
             .finish()
     }
 }
 
 impl DataKeyRing {
+    fn build_inner(active_kid: String, keys: HashMap<String, DataCipher>) -> Self {
+        let active_cipher = keys
+            .get(&active_kid)
+            .expect("active_kid always exists in DataKeyRing")
+            .clone();
+        let active_message_prefix = format!("{ENCRYPTED_BODY_V2_PREFIX}{active_kid}:");
+        let kid_bytes = active_kid.as_bytes();
+        let mut active_attachment_prefix =
+            Vec::with_capacity(ENCRYPTED_ATTACHMENT_V2_MAGIC.len() + 1 + kid_bytes.len());
+        active_attachment_prefix.extend_from_slice(ENCRYPTED_ATTACHMENT_V2_MAGIC);
+        active_attachment_prefix.push(kid_bytes.len() as u8);
+        active_attachment_prefix.extend_from_slice(kid_bytes);
+        Self {
+            inner: Arc::new(DataKeyRingInner {
+                active_kid,
+                active_cipher,
+                active_message_prefix,
+                active_attachment_prefix,
+                keys,
+            }),
+        }
+    }
+
     /// Builds a key ring from an ordered `(kid, cipher)` list. The first entry becomes the
     /// active write key; duplicate or invalid key IDs are rejected.
     pub fn from_entries(entries: Vec<(String, DataCipher)>) -> Result<Self, String> {
@@ -569,20 +680,17 @@ impl DataKeyRing {
             }
             keys.insert(kid, cipher);
         }
-        Ok(Self {
-            active_kid: active_kid.expect("non-empty entries checked above"),
+        Ok(Self::build_inner(
+            active_kid.expect("non-empty entries checked above"),
             keys,
-        })
+        ))
     }
 
     /// Wraps a single legacy `DataCipher` (`DATA_ENCRYPTION_KEY`) under key ID `"v1"`.
     pub fn from_legacy_cipher(cipher: DataCipher) -> Self {
         let mut keys = HashMap::with_capacity(1);
         keys.insert(LEGACY_KEY_ID.to_string(), cipher);
-        Self {
-            active_kid: LEGACY_KEY_ID.to_string(),
-            keys,
-        }
+        Self::build_inner(LEGACY_KEY_ID.to_string(), keys)
     }
 
     /// Parses `DATA_ENCRYPTION_KEYS="k2:<64-hex-or-b64>,k1:<64-hex-or-b64>"`.
@@ -627,44 +735,39 @@ impl DataKeyRing {
 
     /// Returns the active write key ID.
     pub fn active_kid(&self) -> &str {
-        &self.active_kid
+        &self.inner.active_kid
     }
 
     /// Returns all configured key IDs sorted deterministically.
     pub fn key_ids(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = self.keys.keys().map(String::as_str).collect();
+        let mut ids: Vec<&str> = self.inner.keys.keys().map(String::as_str).collect();
         ids.sort_unstable();
         ids
     }
 
     /// Returns `true` if `kid` is present in this key ring.
     pub fn contains_key_id(&self, kid: &str) -> bool {
-        self.keys.contains_key(kid)
+        self.inner.keys.contains_key(kid)
     }
 
     /// Exact stored message prefix written by the active key (`enc:v2:<active_kid>:`).
     pub fn active_message_prefix(&self) -> String {
-        format!("{ENCRYPTED_BODY_V2_PREFIX}{}:", self.active_kid)
+        self.inner.active_message_prefix.clone()
     }
 
     /// Exact stored attachment header prefix written by the active key (`MENC\x02<len><active_kid>`).
     pub fn active_attachment_prefix(&self) -> Vec<u8> {
-        let kid_bytes = self.active_kid.as_bytes();
-        let mut prefix = Vec::with_capacity(ENCRYPTED_ATTACHMENT_V2_MAGIC.len() + 1 + kid_bytes.len());
-        prefix.extend_from_slice(ENCRYPTED_ATTACHMENT_V2_MAGIC);
-        prefix.push(kid_bytes.len() as u8);
-        prefix.extend_from_slice(kid_bytes);
-        prefix
+        self.inner.active_attachment_prefix.clone()
     }
 
     /// Returns `true` when `stored` already uses the active v2 key prefix.
     pub fn is_message_on_active_key(&self, stored: &str) -> bool {
-        stored.starts_with(&self.active_message_prefix())
+        stored.starts_with(&self.inner.active_message_prefix)
     }
 
     /// Returns `true` when `stored` already uses the active v2 attachment header prefix.
     pub fn is_attachment_on_active_key(&self, stored: &[u8]) -> bool {
-        stored.starts_with(&self.active_attachment_prefix())
+        stored.starts_with(&self.inner.active_attachment_prefix)
     }
 
     /// Encrypts a message body under `active_kid` using format `enc:v2:<kid>:<b64>`
@@ -675,11 +778,12 @@ impl DataKeyRing {
         conversation_id: Uuid,
         plaintext: &str,
     ) -> Result<String, String> {
-        let cipher = self
-            .keys
-            .get(&self.active_kid)
-            .expect("active_kid always exists in DataKeyRing");
-        cipher.encrypt_message_body_v2(&self.active_kid, message_id, conversation_id, plaintext)
+        self.inner.active_cipher.encrypt_message_body_v2(
+            &self.inner.active_kid,
+            message_id,
+            conversation_id,
+            plaintext,
+        )
     }
 
     /// Decrypts a stored message body (`raw:v1:`, `enc:v2:<kid>:`, legacy `enc:v1:`, or plaintext).
@@ -697,15 +801,19 @@ impl DataKeyRing {
                 return Err("corrupted v2 encrypted message body (missing key id)".into());
             };
             validate_key_id(kid)?;
-            let cipher = self.keys.get(kid).ok_or_else(|| {
-                format!(
-                    "unknown encryption key id '{kid}' for message body; include it in DATA_ENCRYPTION_KEYS"
-                )
-            })?;
+            let cipher = if kid == self.inner.active_kid {
+                &self.inner.active_cipher
+            } else {
+                self.inner.keys.get(kid).ok_or_else(|| {
+                    format!(
+                        "unknown encryption key id '{kid}' for message body; include it in DATA_ENCRYPTION_KEYS"
+                    )
+                })?
+            };
             return cipher.decrypt_message_body_v2_payload(kid, message_id, conversation_id, encoded);
         }
         if stored.starts_with(ENCRYPTED_BODY_PREFIX) {
-            let cipher = self.keys.get(LEGACY_KEY_ID).ok_or_else(|| {
+            let cipher = self.inner.keys.get(LEGACY_KEY_ID).ok_or_else(|| {
                 format!(
                     "stored message uses legacy v1 encryption; include key id '{LEGACY_KEY_ID}' in DATA_ENCRYPTION_KEYS or set DATA_ENCRYPTION_KEY"
                 )
@@ -726,11 +834,12 @@ impl DataKeyRing {
         conversation_id: Uuid,
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let cipher = self
-            .keys
-            .get(&self.active_kid)
-            .expect("active_kid always exists in DataKeyRing");
-        cipher.encrypt_attachment_bytes_v2(&self.active_kid, attachment_id, conversation_id, raw)
+        self.inner.active_cipher.encrypt_attachment_bytes_v2(
+            &self.inner.active_kid,
+            attachment_id,
+            conversation_id,
+            raw,
+        )
     }
 
     /// Decrypts stored attachment bytes (`MENC\x02...`, legacy `MENC\x01...`, or raw plaintext).
@@ -740,41 +849,70 @@ impl DataKeyRing {
         conversation_id: Uuid,
         stored: &[u8],
     ) -> Result<Vec<u8>, String> {
-        if let Some(rest) = stored.strip_prefix(ENCRYPTED_ATTACHMENT_V2_MAGIC) {
-            if rest.is_empty() {
-                return Err("corrupted v2 encrypted attachment payload (missing key id length)".into());
+        self.decrypt_attachment_bytes_in_place(attachment_id, conversation_id, stored.to_vec())
+    }
+
+    /// Decrypts an owned stored attachment buffer (`MENC\x02...`, legacy `MENC\x01...`, or
+    /// raw plaintext) in place without allocating a second multi-MiB buffer.
+    pub fn decrypt_attachment_bytes_in_place(
+        &self,
+        attachment_id: Uuid,
+        conversation_id: Uuid,
+        stored: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        if stored.starts_with(ENCRYPTED_ATTACHMENT_V2_MAGIC) {
+            let magic_len = ENCRYPTED_ATTACHMENT_V2_MAGIC.len();
+            if stored.len() <= magic_len {
+                return Err(
+                    "corrupted v2 encrypted attachment payload (missing key id length)".into(),
+                );
             }
-            let kid_len = usize::from(rest[0]);
-            if kid_len == 0 || kid_len > MAX_KEY_ID_LEN || rest.len() < 1 + kid_len {
-                return Err("corrupted v2 encrypted attachment payload (invalid key id header)".into());
+            let kid_len = usize::from(stored[magic_len]);
+            let header_end = magic_len + 1 + kid_len;
+            if kid_len == 0 || kid_len > MAX_KEY_ID_LEN || stored.len() < header_end {
+                return Err(
+                    "corrupted v2 encrypted attachment payload (invalid key id header)".into(),
+                );
             }
-            let kid = std::str::from_utf8(&rest[1..1 + kid_len])
-                .map_err(|_| "corrupted v2 encrypted attachment payload (non-UTF-8 key id)".to_string())?;
-            validate_key_id(kid)?;
-            let cipher = self.keys.get(kid).ok_or_else(|| {
-                format!(
-                    "unknown encryption key id '{kid}' for attachment; include it in DATA_ENCRYPTION_KEYS"
-                )
+            let mut kid_buf = [0u8; MAX_KEY_ID_LEN];
+            kid_buf[..kid_len].copy_from_slice(&stored[magic_len + 1..header_end]);
+            let kid = std::str::from_utf8(&kid_buf[..kid_len]).map_err(|_| {
+                "corrupted v2 encrypted attachment payload (non-UTF-8 key id)".to_string()
             })?;
-            return cipher.decrypt_attachment_bytes_v2_payload(
+            validate_key_id(kid)?;
+            let cipher = if kid == self.inner.active_kid {
+                &self.inner.active_cipher
+            } else {
+                self.inner.keys.get(kid).ok_or_else(|| {
+                    format!(
+                        "unknown encryption key id '{kid}' for attachment; include it in DATA_ENCRYPTION_KEYS"
+                    )
+                })?
+            };
+            return cipher.decrypt_attachment_bytes_v2_in_place(
                 kid,
                 attachment_id,
                 conversation_id,
-                &rest[1 + kid_len..],
+                header_end,
+                stored,
             );
         }
         if stored.starts_with(ENCRYPTED_ATTACHMENT_MAGIC) {
-            let cipher = self.keys.get(LEGACY_KEY_ID).ok_or_else(|| {
+            let cipher = self.inner.keys.get(LEGACY_KEY_ID).ok_or_else(|| {
                 format!(
                     "stored attachment uses legacy v1 encryption; include key id '{LEGACY_KEY_ID}' in DATA_ENCRYPTION_KEYS or set DATA_ENCRYPTION_KEY"
                 )
             })?;
-            return cipher.decrypt_attachment_bytes(attachment_id, conversation_id, stored);
+            return cipher.decrypt_attachment_bytes_in_place(
+                attachment_id,
+                conversation_id,
+                stored,
+            );
         }
         if stored.starts_with(b"MENC") {
             return Err("unrecognized reserved MENC header in attachment payload".into());
         }
-        Ok(stored.to_vec())
+        Ok(stored)
     }
 }
 
@@ -810,8 +948,19 @@ pub fn decrypt_attachment_bytes_opt(
     conversation_id: Uuid,
     stored: &[u8],
 ) -> Result<Vec<u8>, String> {
+    decrypt_attachment_bytes_opt_owned(key_ring, attachment_id, conversation_id, stored.to_vec())
+}
+
+/// Owned-buffer variant of [`decrypt_attachment_bytes_opt`] that decrypts in place without
+/// allocating a second multi-MiB buffer.
+pub fn decrypt_attachment_bytes_opt_owned(
+    key_ring: Option<&DataKeyRing>,
+    attachment_id: Uuid,
+    conversation_id: Uuid,
+    stored: Vec<u8>,
+) -> Result<Vec<u8>, String> {
     if let Some(ring) = key_ring {
-        ring.decrypt_attachment_bytes(attachment_id, conversation_id, stored)
+        ring.decrypt_attachment_bytes_in_place(attachment_id, conversation_id, stored)
     } else if stored.starts_with(ENCRYPTED_ATTACHMENT_MAGIC)
         || stored.starts_with(ENCRYPTED_ATTACHMENT_V2_MAGIC)
     {
@@ -819,7 +968,7 @@ pub fn decrypt_attachment_bytes_opt(
     } else if stored.starts_with(b"MENC") {
         Err("unrecognized reserved MENC header in attachment payload".into())
     } else {
-        Ok(stored.to_vec())
+        Ok(stored)
     }
 }
 

@@ -23,7 +23,7 @@ use crate::models::{
     Attachment, AttachmentMeta, Conversation, ConversationSummary, MemberVisibility, Message,
     ReadCursor, Session, User, UserCredentials,
 };
-use crate::storage::{StorageError, StorageResult};
+use crate::storage::{AttachmentAccess, StorageError, StorageResult};
 
 use keys::*;
 
@@ -131,7 +131,16 @@ impl Drop for ActiveReaderGuard {
     }
 }
 
+/// Maximum number of queued `MirrorWrite` operations coalesced into a single
+/// `db-engine` `WriteBatch` (and single `sync_data()` fsync) by opportunistic group commit.
+const MAX_GROUP_COMMIT_OPS: usize = 64;
+/// Byte ceiling for coalescing queued `MirrorWrite` operations into one group commit
+/// so multi-MiB attachments commit promptly without stalling small writes.
+const MAX_GROUP_COMMIT_BYTES: usize = 1024 * 1024;
+
 enum Command {
+    /// A mirrored write eligible for opportunistic group-commit batching.
+    Write(Box<MirrorWrite>, oneshot::Sender<Timed<()>>),
     /// Run a write closure against the engine. The closure sends its own reply.
     Job(Job),
     /// Run an online compaction on the write worker and return its report.
@@ -248,6 +257,7 @@ pub enum MirrorWrite {
         message_id: Uuid,
         delivered_at: OffsetDateTime,
     },
+    MarkDeliveredBatch(Vec<(Uuid, OffsetDateTime)>),
     PutReadCursor(ReadCursor),
     PutAttachment(Attachment),
     ReencryptMessage {
@@ -334,6 +344,10 @@ impl std::fmt::Debug for MirrorWrite {
                 .field("message_id", message_id)
                 .field("delivered_at", delivered_at)
                 .finish(),
+            MirrorWrite::MarkDeliveredBatch(updates) => f
+                .debug_struct("MarkDeliveredBatch")
+                .field("count", &updates.len())
+                .finish(),
             MirrorWrite::PutReadCursor(cursor) => {
                 f.debug_tuple("PutReadCursor").field(cursor).finish()
             }
@@ -371,60 +385,117 @@ impl std::fmt::Debug for MirrorWrite {
 }
 
 impl MirrorWrite {
-    fn apply(self, engine: &Engine) -> StorageResult<()> {
+    fn is_group_eligible(&self) -> bool {
+        !matches!(
+            self,
+            MirrorWrite::DeleteOrphanMessage { .. } | MirrorWrite::DeleteOrphanAttachment { .. }
+        )
+    }
+
+    fn estimated_bytes(&self) -> usize {
         match self {
-            MirrorWrite::PutUser(user) => ops::put_user(engine, &user),
-            MirrorWrite::PutUserCredentials(creds) => ops::put_user_credentials(engine, &creds),
+            MirrorWrite::PutAttachment(att) => att.data.len() + 256,
+            MirrorWrite::ReencryptAttachment { new_data, .. } => new_data.len() + 64,
+            MirrorWrite::PutMessage(msg) => msg.body.len() + 512,
+            MirrorWrite::ReencryptMessage { new_body, .. } => new_body.len() + 256,
+            MirrorWrite::MarkDeliveredBatch(updates) => updates.len().saturating_mul(256).max(256),
+            _ => 512,
+        }
+    }
+
+    fn apply_to_op(self, op: &mut OpBatch<'_, '_>) -> StorageResult<Option<StorageError>> {
+        match self {
+            MirrorWrite::PutUser(user) => ops::put_user(op, &user).map(|()| None),
+            MirrorWrite::PutUserCredentials(creds) => {
+                ops::put_user_credentials(op, &creds).map(|()| None)
+            }
             MirrorWrite::ChangePassword {
                 user_id,
                 password_hash,
                 deleted_tokens,
                 new_session,
             } => ops::change_password(
-                engine,
+                op,
                 user_id,
                 &password_hash,
                 &deleted_tokens,
                 new_session.as_ref(),
-            ),
-            MirrorWrite::PutSession(session) => ops::put_session(engine, &session),
-            MirrorWrite::DeleteSession(token) => ops::delete_session(engine, &token),
-            MirrorWrite::DeleteSessions(tokens) => ops::delete_sessions(engine, &tokens),
+            )
+            .map(|()| None),
+            MirrorWrite::PutSession(session) => ops::put_session(op, &session).map(|()| None),
+            MirrorWrite::DeleteSession(token) => ops::delete_session(op, &token).map(|()| None),
+            MirrorWrite::DeleteSessions(tokens) => ops::delete_sessions(op, &tokens).map(|()| None),
             MirrorWrite::TouchSession {
                 token,
                 last_seen_at,
-            } => ops::touch_session(engine, &token, last_seen_at).map(|_| ()),
-            MirrorWrite::PutConversation(conv) => ops::put_conversation(engine, conv),
+            } => ops::touch_session(op, &token, last_seen_at).map(|_| None),
+            MirrorWrite::PutConversation(conv) => ops::put_conversation(op, conv).map(|()| None),
             MirrorWrite::AddConversationMember {
                 conversation,
                 added_user_id,
                 visible_from_seq,
-            } => ops::add_conversation_member(engine, conversation, added_user_id, visible_from_seq),
-            MirrorWrite::PutMemberVisibility(vis) => ops::put_member_visibility(engine, vis),
+            } => ops::add_conversation_member(op, conversation, added_user_id, visible_from_seq)
+                .map(|()| None),
+            MirrorWrite::PutMemberVisibility(vis) => {
+                ops::put_member_visibility(op, vis).map(|()| None)
+            }
             MirrorWrite::RemoveConversationMember {
                 conversation,
                 removed_user_id,
-            } => ops::remove_conversation_member(engine, conversation, removed_user_id),
-            MirrorWrite::PutMessage(msg) => ops::put_message(engine, msg),
+            } => ops::remove_conversation_member(op, conversation, removed_user_id).map(|()| None),
+            MirrorWrite::PutMessage(msg) => ops::put_message(op, msg).map(|()| None),
             MirrorWrite::MarkDelivered {
                 message_id,
                 delivered_at,
-            } => ops::mark_message_delivered(engine, message_id, delivered_at).map(|_| ()),
-            MirrorWrite::PutReadCursor(cursor) => ops::put_read_cursor(engine, cursor),
-            MirrorWrite::PutAttachment(att) => ops::put_attachment(engine, &att),
+            } => ops::mark_message_delivered(op, message_id, delivered_at).map(|_| None),
+            MirrorWrite::MarkDeliveredBatch(updates) => {
+                let missing = ops::mark_messages_delivered_batch(op, &updates)?;
+                if missing.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(StorageError::NotFound(format!(
+                        "{} message(s) not found in custom db (first: '{}')",
+                        missing.len(),
+                        missing[0]
+                    ))))
+                }
+            }
+            MirrorWrite::PutReadCursor(cursor) => ops::put_read_cursor(op, cursor).map(|()| None),
+            MirrorWrite::PutAttachment(att) => ops::put_attachment(op, att).map(|()| None),
             MirrorWrite::ReencryptMessage {
                 message_id,
                 new_body,
-            } => ops::update_message_body(engine, message_id, &new_body),
+            } => ops::update_message_body(op, message_id, &new_body).map(|()| None),
             MirrorWrite::ReencryptAttachment {
                 attachment_id,
                 new_data,
-            } => ops::update_attachment_data(engine, attachment_id, new_data),
+            } => ops::update_attachment_data(op, attachment_id, new_data).map(|()| None),
+            MirrorWrite::DeleteOrphanMessage { .. }
+            | MirrorWrite::DeleteOrphanAttachment { .. } => {
+                unreachable!("non-group-eligible writes must be executed via apply_direct")
+            }
+        }
+    }
+
+    fn apply_direct(self, engine: &Engine) -> StorageResult<()> {
+        match self {
             MirrorWrite::DeleteOrphanMessage { message_id } => {
                 ops::delete_orphan_message(engine, message_id)
             }
             MirrorWrite::DeleteOrphanAttachment { attachment_id } => {
                 ops::delete_orphan_attachment(engine, attachment_id)
+            }
+            other => {
+                let mut group = GroupCommitBatch::new(engine);
+                let mut op = group.begin_op();
+                let partial_err = other.apply_to_op(&mut op)?;
+                let local = op.into_local();
+                group.absorb(local);
+                group.commit()?;
+                match partial_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -540,6 +611,7 @@ impl CustomDbStore {
         }
 
         let engine = Engine::open_with_options(&path, opts).map_err(|e| map_open_error(&path, e))?;
+        ops::migrate_legacy_unread_index_if_needed(&engine)?;
 
         let initial_stats = engine.stats();
         if initial_stats.recovered_bytes > 0 {
@@ -707,7 +779,8 @@ impl CustomDbStore {
     /// write is enqueued synchronously before this function returns, so dropping
     /// the caller's future afterwards can no longer lose it.
     pub fn submit_write(&self, write: MirrorWrite) -> PendingWrite {
-        let (cmd, rx) = make_job(move |engine| write.apply(engine));
+        let (reply_tx, rx) = oneshot::channel();
+        let cmd = Command::Write(Box::new(write), reply_tx);
         let state = match self.inner.tx.try_send(cmd) {
             Ok(()) => PendingState::Enqueued(rx),
             Err(mpsc::error::TrySendError::Full(cmd)) => PendingState::Waiting {
@@ -1033,9 +1106,11 @@ impl CustomDbStore {
         message_id: Uuid,
         delivered_at: OffsetDateTime,
     ) -> StorageResult<Option<Message>> {
-        self.exec_write(move |engine| ops::mark_message_delivered(engine, message_id, delivered_at))
-            .await
-            .map(Some)
+        self.exec_write(move |engine| {
+            ops::mark_message_delivered_direct(engine, message_id, delivered_at)
+        })
+        .await
+        .map(Some)
     }
 
     pub async fn put_read_cursor(&self, cursor: ReadCursor) -> StorageResult<()> {
@@ -1332,8 +1407,115 @@ fn worker_loop(
 ) {
     let mut shutdown_reply = None;
     let mut auto_compact = AutoCompactState::default();
-    while let Some(cmd) = rx.blocking_recv() {
+    let mut pending_cmd: Option<Command> = None;
+    loop {
+        let cmd = match pending_cmd.take() {
+            Some(c) => c,
+            None => match rx.blocking_recv() {
+                Some(c) => c,
+                None => break,
+            },
+        };
         match cmd {
+            Command::Write(first_write, first_reply) => {
+                if !first_write.is_group_eligible() {
+                    let started = Instant::now();
+                    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        (*first_write).apply_direct(&engine)
+                    }));
+                    let elapsed = started.elapsed();
+                    match res {
+                        Ok(r) => {
+                            let ok = r.is_ok();
+                            let _ = first_reply.send((r, elapsed));
+                            if ok {
+                                maybe_auto_compact(&engine, &compactions, &mut auto_compact);
+                            }
+                        }
+                        Err(_) => {
+                            tracing::error!("db-engine direct write panicked; worker continues");
+                        }
+                    }
+                    continue;
+                }
+
+                // Opportunistic Group Commit: coalesce any additional queued writes
+                // already waiting in the channel (0 µs wait when empty) into ONE single
+                // atomic `WriteBatch` and ONE single `sync_data()` fsync, preserving
+                // strict FIFO order against Jobs, Compactions, Barriers, and Shutdown.
+                let mut total_bytes = first_write.estimated_bytes();
+                let mut group = Vec::with_capacity(8);
+                group.push((first_write, first_reply));
+                while group.len() < MAX_GROUP_COMMIT_OPS && total_bytes < MAX_GROUP_COMMIT_BYTES {
+                    match rx.try_recv() {
+                        Ok(Command::Write(w, r)) if w.is_group_eligible() => {
+                            total_bytes = total_bytes.saturating_add(w.estimated_bytes());
+                            group.push((w, r));
+                        }
+                        Ok(other) => {
+                            pending_cmd = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                let started = Instant::now();
+                let mut batch = GroupCommitBatch::new(&engine);
+                let mut ready_replies = Vec::with_capacity(group.len());
+                for (write, reply) in group {
+                    let op_started = Instant::now();
+                    let mut op = batch.begin_op();
+                    let staged = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        (*write).apply_to_op(&mut op)
+                    }));
+                    match staged {
+                        Ok(Ok(partial_err)) => {
+                            let local = op.into_local();
+                            batch.absorb(local);
+                            let outcome = match partial_err {
+                                Some(err) => Err(err),
+                                None => Ok(()),
+                            };
+                            ready_replies.push((reply, outcome));
+                        }
+                        Ok(Err(err)) => {
+                            let _ = reply.send((Err(err), op_started.elapsed()));
+                        }
+                        Err(_) => {
+                            tracing::error!("db-engine write op panicked; worker continues");
+                        }
+                    }
+                }
+
+                if !ready_replies.is_empty() {
+                    let commit_res = if batch.is_empty() {
+                        Ok(())
+                    } else {
+                        std::panic::catch_unwind(AssertUnwindSafe(|| batch.commit()))
+                            .unwrap_or_else(|_| {
+                                tracing::error!("db-engine group commit panicked; worker continues");
+                                Err(StorageError::Join("db-engine group commit panicked".into()))
+                            })
+                    };
+                    let elapsed = started.elapsed();
+                    match commit_res {
+                        Ok(()) => {
+                            for (reply, outcome) in ready_replies {
+                                let _ = reply.send((outcome, elapsed));
+                            }
+                            maybe_auto_compact(&engine, &compactions, &mut auto_compact);
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            for (reply, _) in ready_replies {
+                                let _ =
+                                    reply.send((Err(StorageError::CustomDb(msg.clone())), elapsed));
+                            }
+                        }
+                    }
+                }
+            }
             Command::Job(job) => {
                 // A panicking job drops its reply sender (surfacing as a Join error
                 // to the caller) but must not take the whole mirror down.

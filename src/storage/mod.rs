@@ -7,8 +7,6 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::models::Message;
-
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("already exists: {0}")]
@@ -113,12 +111,49 @@ impl std::str::FromStr for MirrorMode {
 }
 
 /// Result of marking a message delivered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryUpdate {
-    /// The authoritative message row after the update.
-    pub message: Message,
+    /// Authoritative delivery timestamp after the update.
+    pub delivered_at: Option<OffsetDateTime>,
     /// `true` only when `delivered_at` transitioned from `NULL` to `Some` in this call.
     pub newly_delivered: bool,
+}
+
+/// Lightweight receipt for a message whose `delivered_at` transitioned from `NULL`
+/// inside a batch delivery update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveredReceipt {
+    pub message_id: Uuid,
+    pub conversation_id: Uuid,
+    pub sender_id: Uuid,
+    pub delivered_at: OffsetDateTime,
+}
+
+/// Parameters for creating a message inside an existing conversation while validating
+/// membership, direct/group recipient rules, and optional attachment ownership in a
+/// single PostgreSQL round-trip.
+#[derive(Debug, Clone)]
+pub struct ValidatedMessageInput {
+    pub id: Uuid,
+    pub conversation_id: Uuid,
+    pub sender_id: Uuid,
+    pub explicit_recipient_id: Option<Uuid>,
+    pub explicit_content_type: Option<String>,
+    pub body: String,
+    pub attachment_id: Option<Uuid>,
+    pub created_at: OffsetDateTime,
+}
+
+/// Result of a single-query authorized attachment lookup with optional `If-None-Match`
+/// short-circuiting so unauthorized or 304 requests never fetch the binary payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentAccess {
+    NotFound,
+    NotMember,
+    BeforeJoin,
+    UnlinkedForbidden,
+    NotModified(crate::models::AttachmentMeta),
+    Authorized(crate::models::Attachment),
 }
 
 /// Result of advancing a member's conversation read cursor.
@@ -213,19 +248,6 @@ pub struct AuditReport {
     #[serde(default)]
     pub attachments_checked: usize,
     pub discrepancies: Vec<AuditDiscrepancy>,
-}
-
-/// Parameters for creating a new message in storage.
-#[derive(Debug, Clone)]
-pub struct NewMessage {
-    pub id: Uuid,
-    pub conversation_id: Uuid,
-    pub sender_id: Uuid,
-    pub recipient_id: Option<Uuid>,
-    pub content_type: String,
-    pub body: String,
-    pub attachment_id: Option<Uuid>,
-    pub created_at: OffsetDateTime,
 }
 
 /// Parameters for atomically updating a user's password hash and rotating or revoking sessions.

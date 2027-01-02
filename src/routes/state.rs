@@ -1,9 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderName;
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -33,6 +32,7 @@ const ARGON2_PERMIT_WAIT: Duration = Duration::from_secs(2);
 /// Single-use WebSocket ticket lifetime and capacities.
 pub(super) const WS_TICKET_TTL: Duration = Duration::from_secs(30);
 const WS_TICKET_MAP_CAP: usize = 10_000;
+const WS_TICKET_SWEEP_THRESHOLD: usize = 128;
 const MAX_WS_TICKETS_PER_USER: usize = 16;
 
 /// Cookie name used for browser `HttpOnly; SameSite=Strict` session authentication.
@@ -73,9 +73,9 @@ pub struct AppState {
     argon2_login_permits: Arc<Semaphore>,
     pub(super) login_limiter: Arc<Mutex<LoginRateLimiter>>,
     pub(super) registration_limiter: Arc<Mutex<RegistrationRateLimiter>>,
-    pub(super) group_creations: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
-    pub(super) message_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
-    pub(super) attachment_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
+    pub(super) group_creations: Arc<Mutex<HashMap<Uuid, VecDeque<Instant>>>>,
+    pub(super) message_rate_limits: Arc<Mutex<HashMap<Uuid, VecDeque<Instant>>>>,
+    pub(super) attachment_rate_limits: Arc<Mutex<HashMap<Uuid, VecDeque<Instant>>>>,
     ws_tickets: Arc<Mutex<HashMap<String, WsTicketEntry>>>,
 }
 
@@ -326,9 +326,9 @@ impl AppState {
         raw_token: &str,
     ) -> Result<(User, Uuid, String, Option<OffsetDateTime>, OffsetDateTime), AppError> {
         let token_hash = crypto::hash_session_token(raw_token);
-        let mut session = self
+        let (mut session, user) = self
             .store
-            .get_session(&token_hash)
+            .get_session_with_user(&token_hash)
             .await?
             .ok_or_else(|| AppError::Unauthorized("invalid or expired token".into()))?;
 
@@ -338,12 +338,6 @@ impl AppState {
                 .await;
             return Err(AppError::Unauthorized("invalid or expired token".into()));
         }
-
-        let user = self
-            .store
-            .get_user_by_id(session.user_id)
-            .await?
-            .ok_or_else(|| AppError::Unauthorized("session user not found".into()))?;
 
         if let Some(new_last_seen) = self
             .maybe_touch_session(session.user_id, &session.token, session.last_seen_at, now)
@@ -474,11 +468,16 @@ impl AppState {
             .ws_tickets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, entry| entry.expires_at > now);
+        if guard.len() >= WS_TICKET_SWEEP_THRESHOLD {
+            guard.retain(|_, entry| entry.expires_at > now);
+        }
 
         // Enforce per-user ticket quota so one user cannot evict other users' tickets.
         loop {
-            let user_ticket_count = guard.values().filter(|e| e.user.id == user_id).count();
+            let user_ticket_count = guard
+                .values()
+                .filter(|e| e.user.id == user_id && e.expires_at > now)
+                .count();
             if user_ticket_count < MAX_WS_TICKETS_PER_USER {
                 break;
             }
@@ -493,6 +492,9 @@ impl AppState {
             guard.remove(&oldest_user_key);
         }
 
+        if guard.len() >= WS_TICKET_MAP_CAP {
+            guard.retain(|_, entry| entry.expires_at > now);
+        }
         if guard.len() >= WS_TICKET_MAP_CAP {
             // Evict oldest entry if global cap is reached.
             if let Some(oldest_key) = guard
@@ -540,8 +542,11 @@ impl AppState {
                 .ws_tickets
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, e| e.expires_at > now_inst);
-            guard.remove(&ticket_hash)
+            let removed = guard.remove(&ticket_hash);
+            if guard.len() >= WS_TICKET_SWEEP_THRESHOLD {
+                guard.retain(|_, e| e.expires_at > now_inst);
+            }
+            removed
         }
         .ok_or_else(|| AppError::Unauthorized("invalid or expired websocket ticket".into()))?;
 
@@ -615,7 +620,7 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 pub(super) fn constant_time_token_eq(expected: &str, provided: &str) -> bool {
-    let expected_digest: [u8; 32] = Sha256::digest(expected.as_bytes()).into();
-    let provided_digest: [u8; 32] = Sha256::digest(provided.as_bytes()).into();
+    let expected_digest = crate::models::sha256_bytes(expected.as_bytes());
+    let provided_digest = crate::models::sha256_bytes(provided.as_bytes());
     constant_time_eq(&expected_digest, &provided_digest)
 }

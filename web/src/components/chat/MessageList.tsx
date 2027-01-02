@@ -1,17 +1,249 @@
-import { Fragment, type ReactNode, type RefObject } from 'react'
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import type { UiMessage, User } from '../../types'
 import {
-  formatDateDivider,
-  formatTimeShort,
-  isSameCalendarDay,
-  shouldGroupWithPrevious,
-  shouldShowMessageMeta,
+  MESSAGE_GROUP_WINDOW_MS,
+  formatDateDividerRef,
+  makeCalendarReference,
+  parseMessageTimestamp,
   usernameFor,
 } from '../../utils'
 import { UserAvatar } from '../ConversationAvatar'
-import { AttachmentImage, type FetchAttachmentFn } from './AttachmentImage'
+import {
+  AttachmentImage,
+  type FetchAttachmentFn,
+  type GetCachedAttachmentUrlFn,
+  type RetainAttachmentFn,
+} from './AttachmentImage'
+
+/** Below this count, render all rows directly without spacer/observer overhead. */
+const VIRTUALIZE_THRESHOLD = 40
+/** Initial bottom slice mounted immediately on conversation switch / pinned live appends. */
+const INITIAL_BOTTOM_WINDOW = 36
+/** Overscan buffer (px) above and below the scroll viewport for smooth scrolling. */
+const OVERSCAN_PX = 450
+const NEAR_BOTTOM_PX = 80
+const ROW_HEIGHT_CACHE_CAP = 2048
+
+let cachedWidthBucket = -1
+const rowHeightCache = new Map<string, number>()
+
+function syncRowHeightCacheWidth(widthBucket: number): void {
+  if (cachedWidthBucket !== widthBucket) {
+    rowHeightCache.clear()
+    cachedWidthBucket = widthBucket
+  }
+}
+
+function getCachedRowHeight(key: string): number | undefined {
+  return rowHeightCache.get(key)
+}
+
+function setCachedRowHeight(key: string, height: number): void {
+  if (rowHeightCache.has(key)) {
+    rowHeightCache.delete(key)
+  } else if (rowHeightCache.size >= ROW_HEIGHT_CACHE_CAP) {
+    const oldest = rowHeightCache.keys().next().value
+    if (oldest !== undefined) rowHeightCache.delete(oldest)
+  }
+  rowHeightCache.set(key, height)
+}
+
+interface RowDescriptor {
+  key: string
+  msg: UiMessage
+  showDateDivider: boolean
+  dateLabel: string
+  groupedPrev: boolean
+  groupedNext: boolean
+  showMeta: boolean
+  groupGap: boolean
+  timeLabel: string
+}
+
+function estimateRowHeight(r: RowDescriptor, showSenderHeader: boolean): number {
+  let h = 46
+  if (r.groupGap) h += 11
+  if (r.showDateDivider) h += 36
+  if (r.showMeta) h += 19
+  if (showSenderHeader) h += 22
+  if (r.msg.attachment) h += 220
+  if (r.msg.body.length > 70) {
+    h += Math.min(200, Math.floor(r.msg.body.length / 65) * 21)
+  }
+  return h
+}
+
+/** First row index `i` whose bottom offset `offsets[i + 1] > targetY`. */
+function findStartIndex(offsets: Float64Array, count: number, targetY: number): number {
+  if (count === 0 || targetY <= 0) return 0
+  let lo = 0
+  let hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (offsets[mid + 1] <= targetY) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+/** Last row index `i` whose top offset `offsets[i] < targetY`. */
+function findEndIndex(offsets: Float64Array, count: number, targetY: number): number {
+  if (count === 0) return 0
+  if (targetY >= offsets[count]) return count - 1
+  let lo = 0
+  let hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1
+    if (offsets[mid] < targetY) lo = mid
+    else hi = mid - 1
+  }
+  return lo
+}
+
+interface MessageRowProps {
+  msg: UiMessage
+  outgoing: boolean
+  isGroup: boolean
+  senderName: string
+  showDateDivider: boolean
+  dateLabel: string
+  groupedPrev: boolean
+  groupedNext: boolean
+  showMeta: boolean
+  groupGap: boolean
+  timeLabel: string
+  isRetrying: boolean
+  fetchAttachment: FetchAttachmentFn
+  getCachedAttachmentUrl?: GetCachedAttachmentUrlFn
+  retainAttachment?: RetainAttachmentFn
+  onImageLoad: () => void
+  onRetry: (msg: UiMessage) => Promise<void>
+  onDiscardMessage: (msgId: string) => void
+}
+
+const MessageRow = memo(function MessageRow({
+  msg,
+  outgoing,
+  isGroup,
+  senderName,
+  showDateDivider,
+  dateLabel,
+  groupedPrev,
+  groupedNext,
+  showMeta,
+  groupGap,
+  timeLabel,
+  isRetrying,
+  fetchAttachment,
+  getCachedAttachmentUrl,
+  retainAttachment,
+  onImageLoad,
+  onRetry,
+  onDiscardMessage,
+}: MessageRowProps) {
+  const failed = msg.local_status === 'failed'
+  const showSenderHeader = isGroup && !outgoing && !groupedPrev
+  const clusterClass =
+    groupedPrev && groupedNext ? 'cluster-mid' : groupedPrev ? 'cluster-end' : ''
+
+  let receipt: ReactNode = null
+  let receiptClass = 'msg-receipt'
+  if (outgoing) {
+    if (failed) {
+      receipt = msg.local_error ? `Failed: ${msg.local_error}` : 'Failed'
+      receiptClass += ' failed'
+    } else if (msg.local_status === 'sending') {
+      receipt = 'Sending…'
+    } else if (!isGroup && msg.delivered_at) {
+      receipt = 'Delivered'
+      receiptClass += ' delivered'
+    } else if (!isGroup) {
+      receipt = 'Sent'
+    }
+  }
+
+  let rowClass = outgoing ? 'msg-row outgoing' : 'msg-row incoming'
+  if (clusterClass) rowClass += ` ${clusterClass}`
+  if (groupGap) rowClass += ' group-gap'
+  if (groupedPrev) rowClass += ' grouped'
+  if (msg.local_status === 'sending') rowClass += ' sending'
+  if (failed) rowClass += ' failed'
+
+  return (
+    <Fragment>
+      {showDateDivider && dateLabel && (
+        <div className="date-divider" role="separator" aria-label={dateLabel}>
+          <span>{dateLabel}</span>
+        </div>
+      )}
+      <div className={rowClass}>
+        {showSenderHeader && (
+          <div className="msg-sender-header" aria-hidden="true">
+            <UserAvatar username={senderName} size="xs" />
+            <span className="msg-sender-name">{senderName}</span>
+          </div>
+        )}
+        <div
+          className={`msg-bubble${msg.attachment ? ' has-attachment' : ''}`}
+          title={timeLabel}
+        >
+          <span className="sr-only">{outgoing ? 'You: ' : `${senderName}: `}</span>
+          {msg.attachment && (
+            <AttachmentImage
+              attachment={msg.attachment}
+              fetchAttachment={fetchAttachment}
+              getCachedAttachmentUrl={getCachedAttachmentUrl}
+              retainAttachment={retainAttachment}
+              onImageLoad={onImageLoad}
+            />
+          )}
+          {msg.body && <div className="msg-text">{msg.body}</div>}
+          {!showMeta && timeLabel && <span className="sr-only"> ({timeLabel})</span>}
+        </div>
+        {showMeta && (
+          <div className="msg-meta">
+            <time dateTime={msg.created_at}>{timeLabel}</time>
+            {outgoing && receipt && <span className={receiptClass}>{receipt}</span>}
+            {outgoing && failed && (
+              <span className="msg-actions">
+                <button
+                  type="button"
+                  className="link-btn"
+                  disabled={isRetrying}
+                  onClick={() => void onRetry(msg)}
+                >
+                  {isRetrying ? 'Retrying…' : 'Retry'}
+                </button>
+                <button
+                  type="button"
+                  className="link-btn danger"
+                  disabled={isRetrying}
+                  onClick={() => onDiscardMessage(msg.id)}
+                >
+                  Discard
+                </button>
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+    </Fragment>
+  )
+})
 
 interface MessageListProps {
+  bottomAnchorKey: string
   meId: string
   isGroup: boolean
   peerName: string
@@ -28,16 +260,26 @@ interface MessageListProps {
   showJump: boolean
   scrollRef: RefObject<HTMLDivElement | null>
   onScroll: () => void
-  onScrollToBottom: () => void
+  onJumpToBottom: () => void
   onImageLoad: () => void
   onLoadOlderClick: () => Promise<void>
   onRefresh: () => Promise<void>
   fetchAttachment: FetchAttachmentFn
+  getCachedAttachmentUrl?: GetCachedAttachmentUrlFn
+  retainAttachment?: RetainAttachmentFn
   onRetry: (msg: UiMessage) => Promise<void>
   onDiscardMessage: (msgId: string) => void
 }
 
-export function MessageList({
+interface VirtualWindowState {
+  anchorKey: string
+  start: number
+  end: number
+  atBottom: boolean
+}
+
+export const MessageList = memo(function MessageList({
+  bottomAnchorKey,
   meId,
   isGroup,
   peerName,
@@ -54,14 +296,270 @@ export function MessageList({
   showJump,
   scrollRef,
   onScroll,
-  onScrollToBottom,
+  onJumpToBottom,
   onImageLoad,
   onLoadOlderClick,
   onRefresh,
   fetchAttachment,
+  getCachedAttachmentUrl,
+  retainAttachment,
   onRetry,
   onDiscardMessage,
 }: MessageListProps) {
+  const rows = useMemo<RowDescriptor[]>(() => {
+    const len = messages.length
+    if (len === 0) return []
+    const calRef = makeCalendarReference()
+    const parsed = new Array(len)
+    for (let i = 0; i < len; i += 1) {
+      parsed[i] = parseMessageTimestamp(messages[i].created_at)
+    }
+
+    const canGroup = (i: number, j: number): boolean => {
+      const a = messages[i]
+      const b = messages[j]
+      if (a.sender_id !== b.sender_id) return false
+      if (a.local_status === 'failed' || b.local_status === 'failed') return false
+      const ta = parsed[i]
+      const tb = parsed[j]
+      if (!ta.valid || !tb.valid) return false
+      if (ta.year !== tb.year || ta.month !== tb.month || ta.day !== tb.day) return false
+      const delta = tb.ms - ta.ms
+      return delta >= 0 && delta <= MESSAGE_GROUP_WINDOW_MS
+    }
+
+    const out: RowDescriptor[] = new Array(len)
+    for (let i = 0; i < len; i += 1) {
+      const msg = messages[i]
+      const currTs = parsed[i]
+      const prevTs = i > 0 ? parsed[i - 1] : null
+      const showDateDivider =
+        currTs.valid &&
+        (!prevTs ||
+          !prevTs.valid ||
+          prevTs.year !== currTs.year ||
+          prevTs.month !== currTs.month ||
+          prevTs.day !== currTs.day)
+      const dateLabel = showDateDivider ? formatDateDividerRef(msg.created_at, calRef) : ''
+      const groupedPrev = i > 0 ? canGroup(i - 1, i) : false
+      const groupedNext = i + 1 < len ? canGroup(i, i + 1) : false
+      const showMeta =
+        msg.local_status === 'sending' ||
+        msg.local_status === 'failed' ||
+        i + 1 === len ||
+        !groupedNext
+      const groupGap = !showDateDivider && i > 0 && !groupedPrev
+      out[i] = {
+        key: msg.client_msg_id ?? msg.id,
+        msg,
+        showDateDivider,
+        dateLabel,
+        groupedPrev,
+        groupedNext,
+        showMeta,
+        groupGap,
+        timeLabel: currTs.timeShort,
+      }
+    }
+    return out
+  }, [messages])
+
+  const [widthBucket, setWidthBucket] = useState(50)
+  const [windowRange, setWindowRange] = useState<VirtualWindowState>({
+    anchorKey: '',
+    start: 0,
+    end: 0,
+    atBottom: true,
+  })
+
+  const virtualized = rows.length > VIRTUALIZE_THRESHOLD
+  const isBottomAnchored =
+    !virtualized || windowRange.anchorKey !== bottomAnchorKey || windowRange.atBottom
+
+  // Compute rendered slice purely from state + props (zero ref reads during render).
+  // Quantizing the bottom-anchored start index to 16-row strides keeps mounted DOM rows
+  // bounded to 36–51 while avoiding unmount + spacer churn on 15 out of 16 live appends.
+  let startIdx = 0
+  let endIdx = rows.length - 1
+  if (virtualized) {
+    if (isBottomAnchored) {
+      endIdx = rows.length - 1
+      startIdx = Math.max(0, (rows.length - INITIAL_BOTTOM_WINDOW) & ~15)
+    } else {
+      startIdx = Math.max(0, Math.min(windowRange.start, rows.length - 1))
+      endIdx = Math.max(startIdx, Math.min(windowRange.end, rows.length - 1))
+    }
+  }
+
+  // Prefix-sum vertical layout table built only when virtualized (zero string allocations).
+  const layout = useMemo(() => {
+    const len = rows.length
+    if (!virtualized) {
+      return { offsets: new Float64Array(0), totalHeight: 0 }
+    }
+    syncRowHeightCacheWidth(widthBucket)
+    const offsets = new Float64Array(len + 1)
+    let acc = 0
+    for (let i = 0; i < len; i += 1) {
+      const r = rows[i]
+      offsets[i] = acc
+      const cached = getCachedRowHeight(r.key)
+      if (cached !== undefined) {
+        acc += cached
+      } else {
+        const outgoing = r.msg.sender_id === meId
+        const showSenderHeader = isGroup && !outgoing && !r.groupedPrev
+        acc += estimateRowHeight(r, showSenderHeader)
+      }
+    }
+    offsets[len] = acc
+    return { offsets, totalHeight: acc }
+  }, [rows, virtualized, meId, isGroup, widthBucket])
+
+  const offsetsRef = useRef(layout.offsets)
+  const rowCountRef = useRef(rows.length)
+  const listStartRef = useRef<HTMLDivElement | null>(null)
+  const scrollRafRef = useRef<number | null>(null)
+  const itemObserverRef = useRef<ResizeObserver | null>(null)
+
+  useEffect(() => {
+    offsetsRef.current = layout.offsets
+    rowCountRef.current = rows.length
+  }, [layout.offsets, rows.length])
+
+  // Track viewport width changes so cached row heights re-measure cleanly on resize/sidebar toggle.
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? el.clientWidth
+      if (w > 0) {
+        const nextBucket = Math.round(w / 16)
+        setWidthBucket((prev) => (prev === nextBucket ? prev : nextBucket))
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [scrollRef])
+
+  // Single shared ResizeObserver records exact heights into the LRU cache for off-screen spacers
+  // without triggering redundant React re-renders for already-mounted in-window rows.
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const scrollEl = scrollRef.current
+      const listStartEl = listStartRef.current
+      const offsets = offsetsRef.current
+      const listOrigin = listStartEl ? listStartEl.offsetTop : 96
+      const scrollTop = scrollEl ? scrollEl.scrollTop : 0
+      const pinnedBottom = scrollEl
+        ? scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < NEAR_BOTTOM_PX
+        : true
+
+      let deltaAboveViewport = 0
+      for (const entry of entries) {
+        const target = entry.target as HTMLElement
+        const vkey = target.dataset.vkey
+        if (!vkey) continue
+        const measured =
+          entry.borderBoxSize && entry.borderBoxSize.length > 0
+            ? entry.borderBoxSize[0].blockSize
+            : target.offsetHeight
+        if (!(measured > 0)) continue
+        const prev = getCachedRowHeight(vkey)
+        if (prev !== undefined && Math.abs(measured - prev) < 1) continue
+        const vidx = Number(target.dataset.vidx)
+        const baseline =
+          prev ??
+          (Number.isFinite(vidx) && vidx >= 0 && vidx + 1 < offsets.length
+            ? offsets[vidx + 1] - offsets[vidx]
+            : measured)
+        setCachedRowHeight(vkey, measured)
+        if (!pinnedBottom && Number.isFinite(vidx) && vidx >= 0 && vidx < offsets.length) {
+          const rowTop = listOrigin + offsets[vidx]
+          if (rowTop < scrollTop && Math.abs(measured - baseline) >= 1) {
+            deltaAboveViewport += measured - baseline
+          }
+        }
+      }
+
+      if (scrollEl && !pinnedBottom && deltaAboveViewport !== 0) {
+        scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + deltaAboveViewport)
+      }
+    })
+    itemObserverRef.current = ro
+    return () => {
+      ro.disconnect()
+      itemObserverRef.current = null
+    }
+  }, [scrollRef])
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current)
+        scrollRafRef.current = null
+      }
+    }
+  }, [bottomAnchorKey])
+
+  // Re-pin scrollTop after the bottom virtualized slice mounts so real DOM heights
+  // (rather than off-screen estimates) determine the final bottom scroll position.
+  useLayoutEffect(() => {
+    if (!virtualized || !isBottomAnchored) return
+    const el = scrollRef.current
+    if (el) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [virtualized, isBottomAnchored, bottomAnchorKey, startIdx, endIdx, rows.length, scrollRef])
+
+  // React 19 ref cleanup automatically unobserves each virtualized row on unmount (O(1)).
+  const handleVItemRef = useCallback((node: HTMLDivElement | null) => {
+    const ro = itemObserverRef.current
+    if (!node || !ro) return
+    ro.observe(node)
+    return () => {
+      ro.unobserve(node)
+    }
+  }, [])
+
+  const handleScrollCombined = useCallback(() => {
+    onScroll()
+    if (!virtualized) return
+    if (scrollRafRef.current !== null) return
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null
+      const el = scrollRef.current
+      const count = rowCountRef.current
+      if (!el || count <= VIRTUALIZE_THRESHOLD) return
+      const offsets = offsetsRef.current
+      const listOrigin = listStartRef.current ? listStartRef.current.offsetTop : 96
+      const relTop = el.scrollTop - listOrigin
+      const nextStart = findStartIndex(offsets, count, relTop - OVERSCAN_PX)
+      const nextEnd = findEndIndex(offsets, count, relTop + el.clientHeight + OVERSCAN_PX)
+      const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX
+      setWindowRange((prev) => {
+        const wasBottomAnchored = prev.anchorKey !== bottomAnchorKey || prev.atBottom
+        if (wasBottomAnchored && atBottom) return prev
+        if (
+          prev.anchorKey === bottomAnchorKey &&
+          prev.start === nextStart &&
+          prev.end === nextEnd &&
+          prev.atBottom === atBottom
+        ) {
+          return prev
+        }
+        return { anchorKey: bottomAnchorKey, start: nextStart, end: nextEnd, atBottom }
+      })
+    })
+  }, [bottomAnchorKey, onScroll, scrollRef, virtualized])
+
+  const topSpacerPx = virtualized ? layout.offsets[startIdx] : 0
+  const bottomSpacerPx = virtualized
+    ? Math.max(0, layout.totalHeight - layout.offsets[endIdx + 1])
+    : 0
+  const visibleRows = virtualized ? rows.slice(startIdx, endIdx + 1) : rows
+
   return (
     <div className="messages-region">
       <div className="sr-only" aria-live="polite" aria-atomic="true">
@@ -71,12 +569,12 @@ export function MessageList({
       <div
         className="messages-scroll"
         ref={scrollRef}
-        onScroll={onScroll}
+        onScroll={handleScrollCombined}
         role="region"
         aria-label={isGroup ? `Messages in ${peerName}` : `Messages with ${peerName}`}
         tabIndex={0}
       >
-        <div className="messages-inner">
+        <div className="messages-inner" data-total-messages={rows.length}>
           {hasMore && (
             <div className="load-older-wrap">
               <button
@@ -124,124 +622,68 @@ export function MessageList({
                 </p>
               </div>
             )
-          ) : (
-            messages.map((msg, idx) => {
-              const outgoing = msg.sender_id === meId
-              const prev = idx > 0 ? (messages[idx - 1] ?? null) : null
-              const next = idx + 1 < messages.length ? (messages[idx + 1] ?? null) : null
-              const currDate = new Date(msg.created_at)
-              const prevDate = prev ? new Date(prev.created_at) : null
-              const showDateDivider =
-                !Number.isNaN(currDate.getTime()) &&
-                (!prevDate ||
-                  Number.isNaN(prevDate.getTime()) ||
-                  !isSameCalendarDay(prevDate, currDate))
-              const dateLabel = showDateDivider ? formatDateDivider(msg.created_at) : ''
-
-              const groupedPrev = shouldGroupWithPrevious(prev, msg)
-              const groupedNext = next ? shouldGroupWithPrevious(msg, next) : false
-              const showMeta = shouldShowMessageMeta(msg, next)
-              const groupGap = !showDateDivider && prev !== null && !groupedPrev
-              const failed = msg.local_status === 'failed'
-              const senderName = usernameFor(msg.sender_id, usersById)
-              const showSenderHeader = isGroup && !outgoing && !groupedPrev
-
-              const clusterClass =
-                groupedPrev && groupedNext ? 'cluster-mid' : groupedPrev ? 'cluster-end' : ''
-
-              let receipt: ReactNode = null
-              let receiptClass = 'msg-receipt'
-              if (outgoing) {
-                if (failed) {
-                  receipt = msg.local_error ? `Failed: ${msg.local_error}` : 'Failed'
-                  receiptClass += ' failed'
-                } else if (msg.local_status === 'sending') {
-                  receipt = 'Sending…'
-                } else if (!isGroup && msg.delivered_at) {
-                  receipt = 'Delivered'
-                  receiptClass += ' delivered'
-                } else if (!isGroup) {
-                  receipt = 'Sent'
-                }
-              }
-
-              const timeLabel = formatTimeShort(msg.created_at)
-
-              return (
-                <Fragment key={msg.client_msg_id ?? msg.id}>
-                  {showDateDivider && dateLabel && (
-                    <div className="date-divider" role="separator" aria-label={dateLabel}>
-                      <span>{dateLabel}</span>
-                    </div>
-                  )}
+          ) : virtualized ? (
+            <Fragment>
+              <div ref={listStartRef} style={{ height: topSpacerPx }} aria-hidden="true" />
+              {visibleRows.map((r, offset) => {
+                const idx = startIdx + offset
+                return (
                   <div
-                    className={[
-                      'msg-row',
-                      outgoing ? 'outgoing' : 'incoming',
-                      clusterClass,
-                      groupGap ? 'group-gap' : '',
-                      groupedPrev ? 'grouped' : '',
-                      msg.local_status === 'sending' ? 'sending' : '',
-                      failed ? 'failed' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' ')}
+                    key={r.key}
+                    ref={handleVItemRef}
+                    className="msg-vitem"
+                    data-vkey={r.key}
+                    data-vidx={idx}
                   >
-                    {showSenderHeader && (
-                      <div className="msg-sender-header" aria-hidden="true">
-                        <UserAvatar username={senderName} size="xs" />
-                        <span className="msg-sender-name">{senderName}</span>
-                      </div>
-                    )}
-                    <div
-                      className={`msg-bubble${msg.attachment ? ' has-attachment' : ''}`}
-                      title={timeLabel}
-                    >
-                      <span className="sr-only">
-                        {outgoing ? 'You: ' : `${senderName}: `}
-                      </span>
-                      {msg.attachment && (
-                        <AttachmentImage
-                          attachment={msg.attachment}
-                          fetchAttachment={fetchAttachment}
-                          onImageLoad={onImageLoad}
-                        />
-                      )}
-                      {msg.body && <div className="msg-text">{msg.body}</div>}
-                      {!showMeta && timeLabel && (
-                        <span className="sr-only"> ({timeLabel})</span>
-                      )}
-                    </div>
-                    {showMeta && (
-                      <div className="msg-meta">
-                        <time dateTime={msg.created_at}>{timeLabel}</time>
-                        {outgoing && receipt && <span className={receiptClass}>{receipt}</span>}
-                        {outgoing && failed && (
-                          <span className="msg-actions">
-                            <button
-                              type="button"
-                              className="link-btn"
-                              disabled={retryingId === msg.id}
-                              onClick={() => void onRetry(msg)}
-                            >
-                              {retryingId === msg.id ? 'Retrying…' : 'Retry'}
-                            </button>
-                            <button
-                              type="button"
-                              className="link-btn danger"
-                              disabled={retryingId === msg.id}
-                              onClick={() => onDiscardMessage(msg.id)}
-                            >
-                              Discard
-                            </button>
-                          </span>
-                        )}
-                      </div>
-                    )}
+                    <MessageRow
+                      msg={r.msg}
+                      outgoing={r.msg.sender_id === meId}
+                      isGroup={isGroup}
+                      senderName={usernameFor(r.msg.sender_id, usersById)}
+                      showDateDivider={r.showDateDivider}
+                      dateLabel={r.dateLabel}
+                      groupedPrev={r.groupedPrev}
+                      groupedNext={r.groupedNext}
+                      showMeta={r.showMeta}
+                      groupGap={r.groupGap}
+                      timeLabel={r.timeLabel}
+                      isRetrying={retryingId === r.msg.id}
+                      fetchAttachment={fetchAttachment}
+                      getCachedAttachmentUrl={getCachedAttachmentUrl}
+                      retainAttachment={retainAttachment}
+                      onImageLoad={onImageLoad}
+                      onRetry={onRetry}
+                      onDiscardMessage={onDiscardMessage}
+                    />
                   </div>
-                </Fragment>
-              )
-            })
+                )
+              })}
+              {bottomSpacerPx > 0 && <div style={{ height: bottomSpacerPx }} aria-hidden="true" />}
+            </Fragment>
+          ) : (
+            visibleRows.map((r) => (
+              <MessageRow
+                key={r.key}
+                msg={r.msg}
+                outgoing={r.msg.sender_id === meId}
+                isGroup={isGroup}
+                senderName={usernameFor(r.msg.sender_id, usersById)}
+                showDateDivider={r.showDateDivider}
+                dateLabel={r.dateLabel}
+                groupedPrev={r.groupedPrev}
+                groupedNext={r.groupedNext}
+                showMeta={r.showMeta}
+                groupGap={r.groupGap}
+                timeLabel={r.timeLabel}
+                isRetrying={retryingId === r.msg.id}
+                fetchAttachment={fetchAttachment}
+                getCachedAttachmentUrl={getCachedAttachmentUrl}
+                retainAttachment={retainAttachment}
+                onImageLoad={onImageLoad}
+                onRetry={onRetry}
+                onDiscardMessage={onDiscardMessage}
+              />
+            ))
           )}
         </div>
       </div>
@@ -251,11 +693,11 @@ export function MessageList({
           id="jump-to-new-btn"
           type="button"
           className="jump-new-btn"
-          onClick={onScrollToBottom}
+          onClick={onJumpToBottom}
         >
           New messages ↓
         </button>
       )}
     </div>
   )
-}
+})

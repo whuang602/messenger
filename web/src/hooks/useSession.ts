@@ -182,6 +182,9 @@ export function useSession({
   const updateSessionUser = useCallback((user: User) => {
     setSession((prev) => {
       if (!prev || prev.user.id !== user.id) return prev
+      if (prev.user.username === user.username && prev.user.created_at === user.created_at) {
+        return prev
+      }
       const next: ActiveSession = { ...prev, user }
       sessionRef.current = next
       return next

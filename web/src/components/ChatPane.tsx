@@ -1,8 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react'
 import type { Conversation, UiMessage, User } from '../types'
 import { formatUserError, groupNameFor, isGroupConversation, peerNameFor } from '../utils'
 import { BrandGlyph } from './Icons'
-import type { FetchAttachmentFn } from './chat/AttachmentImage'
+import type {
+  FetchAttachmentFn,
+  GetCachedAttachmentUrlFn,
+  RetainAttachmentFn,
+} from './chat/AttachmentImage'
 import { ChatHeader, ExpandSidebarButton } from './chat/ChatHeader'
 import { MessageComposer } from './chat/MessageComposer'
 import { MessageList } from './chat/MessageList'
@@ -12,6 +16,7 @@ const NEAR_BOTTOM_PX = 80
 interface ChatPaneProps {
   me: User
   conversation: Conversation | null
+  convVisitKey: string
   usersById: Record<string, User>
   messages: UiMessage[]
   draft: string
@@ -23,7 +28,7 @@ interface ChatPaneProps {
   groupInfoOpen: boolean
   sidebarCollapsed: boolean
   onToggleSidebar: () => void
-  onDraftChange: (value: string) => void
+  onDraftChange: (convId: string, value: string) => void
   onBackMobile: () => void
   onOpenGroupInfo: () => void
   onLoadOlder: () => Promise<void>
@@ -31,13 +36,16 @@ interface ChatPaneProps {
   onSendMessage: (body: string) => Promise<void>
   onSendImage: (file: File, caption: string) => Promise<void>
   fetchAttachment: FetchAttachmentFn
+  getCachedAttachmentUrl?: GetCachedAttachmentUrlFn
+  retainAttachment?: RetainAttachmentFn
   onRetryMessage: (msg: UiMessage) => Promise<void>
   onDiscardMessage: (msgId: string) => void
 }
 
-export function ChatPane({
+export const ChatPane = memo(function ChatPane({
   me,
   conversation,
+  convVisitKey,
   usersById,
   messages,
   draft,
@@ -57,6 +65,8 @@ export function ChatPane({
   onSendMessage,
   onSendImage,
   fetchAttachment,
+  getCachedAttachmentUrl,
+  retainAttachment,
   onRetryMessage,
   onDiscardMessage,
 }: ChatPaneProps) {
@@ -64,6 +74,7 @@ export function ChatPane({
   const [olderError, setOlderError] = useState<string | null>(null)
   const [retryingId, setRetryingId] = useState<string | null>(null)
   const [showJump, setShowJump] = useState(false)
+  const [forceBottomNonce, setForceBottomNonce] = useState(0)
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const prevTailIdRef = useRef<string | null>(null)
@@ -71,40 +82,76 @@ export function ChatPane({
   const isNearBottomRef = useRef(true)
 
   const convId = conversation?.id ?? null
+  const bottomAnchorKey = `${convVisitKey}:${forceBottomNonce}`
 
-  function scrollToBottom() {
+  const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
     el.scrollTop = el.scrollHeight
     isNearBottomRef.current = true
     setShowJump(false)
-  }
+  }, [])
 
-  function handleScroll() {
+  const handleJumpToBottom = useCallback(() => {
+    scrollToBottom()
+    setForceBottomNonce((n) => n + 1)
+  }, [scrollToBottom])
+
+  const handleSendMessageWithScroll = useCallback(
+    async (body: string) => {
+      if (!isNearBottomRef.current) {
+        isNearBottomRef.current = true
+        setShowJump(false)
+        setForceBottomNonce((n) => n + 1)
+      }
+      await onSendMessage(body)
+    },
+    [onSendMessage],
+  )
+
+  const handleSendImageWithScroll = useCallback(
+    async (file: File, caption: string) => {
+      if (!isNearBottomRef.current) {
+        isNearBottomRef.current = true
+        setShowJump(false)
+        setForceBottomNonce((n) => n + 1)
+      }
+      await onSendImage(file, caption)
+    },
+    [onSendImage],
+  )
+
+  const handleScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
     const near = distance < NEAR_BOTTOM_PX
     isNearBottomRef.current = near
     if (near) setShowJump(false)
-  }
+  }, [])
 
-  // Smart auto-scroll: follow new messages only when the reader is already at
-  // the bottom or just sent the message themselves; otherwise offer a jump button.
-  useEffect(() => {
+  const handleImageLoad = useCallback(() => {
+    if (isNearBottomRef.current) scrollToBottom()
+  }, [scrollToBottom])
+
+  // Smart auto-scroll before paint (single layout pass) and per-conversation state reset without unmounting.
+  useLayoutEffect(() => {
     const el = scrollRef.current
-    if (!el) return
     const tail = messages.length > 0 ? messages[messages.length - 1] : null
     const tailId = tail ? tail.id : null
     const convChanged = prevConvIdRef.current !== convId
     prevConvIdRef.current = convId
     if (convChanged) {
       prevTailIdRef.current = tailId
-      el.scrollTop = el.scrollHeight
+      setSendError(null)
+      setOlderError(null)
+      setRetryingId(null)
       isNearBottomRef.current = true
       setShowJump(false)
+      if (el) el.scrollTop = el.scrollHeight
       return
     }
+    if (!el) return
     if (tailId === prevTailIdRef.current) return
     const firstLoad = prevTailIdRef.current === null
     prevTailIdRef.current = tailId
@@ -118,7 +165,7 @@ export function ChatPane({
     }
   }, [messages, convId, me.id])
 
-  async function handleLoadOlderClick() {
+  const handleLoadOlderClick = useCallback(async () => {
     const el = scrollRef.current
     const prevHeight = el?.scrollHeight ?? 0
     const prevTop = el?.scrollTop ?? 0
@@ -135,19 +182,22 @@ export function ChatPane({
         el.scrollTop = Math.max(0, prevTop + delta)
       })
     }
-  }
+  }, [onLoadOlder])
 
-  async function handleRetry(msg: UiMessage) {
-    setRetryingId(msg.id)
-    setSendError(null)
-    try {
-      await onRetryMessage(msg)
-    } catch (err) {
-      setSendError(formatUserError(err, 'Failed to resend message.'))
-    } finally {
-      setRetryingId(null)
-    }
-  }
+  const handleRetry = useCallback(
+    async (msg: UiMessage) => {
+      setRetryingId(msg.id)
+      setSendError(null)
+      try {
+        await onRetryMessage(msg)
+      } catch (err) {
+        setSendError(formatUserError(err, 'Failed to resend message.'))
+      } finally {
+        setRetryingId(null)
+      }
+    },
+    [onRetryMessage],
+  )
 
   if (!conversation) {
     return (
@@ -196,6 +246,7 @@ export function ChatPane({
       />
 
       <MessageList
+        bottomAnchorKey={bottomAnchorKey}
         meId={me.id}
         isGroup={isGroup}
         peerName={peerName}
@@ -212,13 +263,13 @@ export function ChatPane({
         showJump={showJump}
         scrollRef={scrollRef}
         onScroll={handleScroll}
-        onScrollToBottom={scrollToBottom}
-        onImageLoad={() => {
-          if (isNearBottomRef.current) scrollToBottom()
-        }}
+        onJumpToBottom={handleJumpToBottom}
+        onImageLoad={handleImageLoad}
         onLoadOlderClick={handleLoadOlderClick}
         onRefresh={onRefresh}
         fetchAttachment={fetchAttachment}
+        getCachedAttachmentUrl={getCachedAttachmentUrl}
+        retainAttachment={retainAttachment}
         onRetry={handleRetry}
         onDiscardMessage={onDiscardMessage}
       />
@@ -230,9 +281,9 @@ export function ChatPane({
         sendError={sendError}
         onSendErrorChange={setSendError}
         onDraftChange={onDraftChange}
-        onSendMessage={onSendMessage}
-        onSendImage={onSendImage}
+        onSendMessage={handleSendMessageWithScroll}
+        onSendImage={handleSendImageWithScroll}
       />
     </main>
   )
-}
+})

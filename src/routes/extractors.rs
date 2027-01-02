@@ -184,6 +184,9 @@ pub fn verify_cookie_csrf(
     //    deployments explicitly opted into via ALLOWED_ORIGINS).
     if let Some(allowlist) = allowed_origins {
         for allowed in allowlist {
+            if allowed == &origin {
+                return Ok(());
+            }
             if let Ok(norm) = crate::config::parse_and_normalize_origin(allowed)
                 && origin == norm
             {

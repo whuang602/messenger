@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import type { Conversation, User } from '../types'
 import { avatarTone, groupNameFor, initialsFor, isGroupConversation, peerNameFor, usernameFor } from '../utils'
 
@@ -7,15 +8,19 @@ interface UserAvatarProps {
   className?: string
 }
 
-export function UserAvatar({ username, size = 'sm', className }: UserAvatarProps) {
+export const UserAvatar = memo(function UserAvatar({
+  username,
+  size = 'sm',
+  className,
+}: UserAvatarProps) {
   const tone = avatarTone(username)
-  const classes = ['avatar', `avatar-${size}`, className ?? ''].filter(Boolean).join(' ')
+  const classes = className ? `avatar avatar-${size} ${className}` : `avatar avatar-${size}`
   return (
     <span className={classes} style={{ background: tone.bg, color: tone.fg }} aria-hidden="true">
       {initialsFor(username)}
     </span>
   )
-}
+})
 
 interface ConversationAvatarProps {
   conversation: Conversation
@@ -24,7 +29,7 @@ interface ConversationAvatarProps {
   size?: 'md' | 'lg'
 }
 
-export function ConversationAvatar({
+export const ConversationAvatar = memo(function ConversationAvatar({
   conversation,
   meId,
   usersById,
@@ -39,14 +44,26 @@ export function ConversationAvatar({
 
   // Prefer two other members for an overlapping group avatar stack;
   // if fewer than 2 others exist, include self or fall back to a crisp group glyph.
-  const orderedMembers = [
-    ...conversation.members.filter((id) => id !== meId),
-    ...conversation.members.filter((id) => id === meId),
-  ]
+  let firstId: string | undefined
+  let secondId: string | undefined
+  let hasSelf = false
+  for (const id of conversation.members) {
+    if (id === meId) {
+      hasSelf = true
+      continue
+    }
+    if (firstId === undefined) firstId = id
+    else if (secondId === undefined) {
+      secondId = id
+      break
+    }
+  }
+  if (firstId === undefined && hasSelf) firstId = meId
+  else if (secondId === undefined && hasSelf) secondId = meId
 
-  if (orderedMembers.length >= 2) {
-    const first = usernameFor(orderedMembers[0], usersById)
-    const second = usernameFor(orderedMembers[1], usersById)
+  if (firstId !== undefined && secondId !== undefined) {
+    const first = usernameFor(firstId, usersById)
+    const second = usernameFor(secondId, usersById)
     const tone1 = avatarTone(first)
     const tone2 = avatarTone(second)
     return (
@@ -78,4 +95,11 @@ export function ConversationAvatar({
       {initialsFor(title)}
     </span>
   )
-}
+}, (prev, next) =>
+  prev.meId === next.meId &&
+  prev.usersById === next.usersById &&
+  prev.size === next.size &&
+  prev.conversation.id === next.conversation.id &&
+  prev.conversation.kind === next.conversation.kind &&
+  prev.conversation.name === next.conversation.name &&
+  prev.conversation.members === next.conversation.members)

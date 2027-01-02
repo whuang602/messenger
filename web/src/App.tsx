@@ -1,11 +1,7 @@
-import { useEffect, useRef } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useRef } from 'react'
 import { AuthView } from './components/AuthView'
 import { ChatPane } from './components/ChatPane'
-import { GroupInfoDrawer } from './components/GroupInfoDrawer'
-import { GroupModal } from './components/GroupModal'
 import { BrandGlyph } from './components/Icons'
-import { ParityDrawer } from './components/ParityDrawer'
-import { SecurityModal } from './components/SecurityModal'
 import { Sidebar } from './components/Sidebar'
 import { useAppearance } from './hooks/useAppearance'
 import { useConversations } from './hooks/useConversations'
@@ -15,8 +11,24 @@ import { useMobileNavigation } from './hooks/useMobileNavigation'
 import type { MobileNavigationCallbacks } from './hooks/useMobileNavigation'
 import { useSession } from './hooks/useSession'
 import { useWebSocketSync } from './hooks/useWebSocketSync'
+import type { UiMessage } from './types'
 import { hasOlderMessages, isGroupConversation } from './utils'
 import type { MessengerSocket } from './ws'
+
+const GroupInfoDrawer = lazy(() =>
+  import('./components/GroupInfoDrawer').then((m) => ({ default: m.GroupInfoDrawer })),
+)
+const GroupModal = lazy(() =>
+  import('./components/GroupModal').then((m) => ({ default: m.GroupModal })),
+)
+const ParityDrawer = lazy(() =>
+  import('./components/ParityDrawer').then((m) => ({ default: m.ParityDrawer })),
+)
+const SecurityModal = lazy(() =>
+  import('./components/SecurityModal').then((m) => ({ default: m.SecurityModal })),
+)
+
+const EMPTY_MESSAGES: UiMessage[] = []
 
 export function App() {
   const appearance = useAppearance()
@@ -29,8 +41,10 @@ export function App() {
     onClearLiveAnnouncement: () => {},
   })
   const messagesBridgeRef = useRef<ConversationsMessagesBridge>({
-    getMessages: () => [],
+    getMessages: () => EMPTY_MESSAGES,
+    isConversationUpToDate: () => false,
     setLoadingHistory: () => {},
+    trimConversationMemory: () => {},
     clearConversationMessages: () => {},
   })
 
@@ -63,10 +77,14 @@ export function App() {
   } = convs
   const {
     messagesByConvRef,
+    isConversationUpToDate,
     setLoadingHistory,
+    trimConversationMemory,
     clearConversationMessages,
+    syncConversation,
     resetMessages,
   } = msgs
+  const { sessionRef } = session
   const { resetNavigation } = nav
 
   useEffect(() => {
@@ -80,18 +98,22 @@ export function App() {
       onClearLiveAnnouncement: clearLiveAnnouncement,
     }
     messagesBridgeRef.current = {
-      getMessages: (convId: string) => messagesByConvRef.current[convId] ?? [],
+      getMessages: (convId: string) => messagesByConvRef.current[convId] ?? EMPTY_MESSAGES,
+      isConversationUpToDate,
       setLoadingHistory,
+      trimConversationMemory,
       clearConversationMessages,
     }
   }, [
     clearConversationMessages,
     clearLiveAnnouncement,
     conversationsRef,
+    isConversationUpToDate,
     markVisibleConversationRead,
     messagesByConvRef,
     selectedConvRef,
     setLoadingHistory,
+    trimConversationMemory,
   ])
 
   const ws = useWebSocketSync({
@@ -111,6 +133,14 @@ export function App() {
       resetNavigation()
     }
   }, [resetConversations, resetMessages, resetNavigation, resetWebSocket])
+
+  const handleRefreshSelected = useCallback(async () => {
+    const convId = selectedConvRef.current
+    const current = sessionRef.current
+    if (convId && current) {
+      await syncConversation(convId, current.token)
+    }
+  }, [selectedConvRef, sessionRef, syncConversation])
 
   if (!session.session && session.hydrating) {
     return (
@@ -142,7 +172,9 @@ export function App() {
 
   const activeSession = session.session
   const selectedConv = convs.selectedConv
-  const selectedMessages = selectedConv ? (msgs.messagesByConv[selectedConv.id] ?? []) : []
+  const selectedMessages = selectedConv
+    ? (msgs.messagesByConv[selectedConv.id] ?? EMPTY_MESSAGES)
+    : EMPTY_MESSAGES
 
   return (
     <div
@@ -163,7 +195,7 @@ export function App() {
           usersById={convs.usersById}
           conversations={convs.conversations}
           selectedConvId={convs.selectedConvId}
-          messagesByConv={msgs.messagesByConv}
+          latestMessageByConv={msgs.latestMessageByConv}
           draftsByConv={convs.draftsByConv}
           unreadByConv={convs.unreadByConv}
           themeMode={appearance.themeMode}
@@ -183,9 +215,9 @@ export function App() {
         />
 
         <ChatPane
-          key={selectedConv?.id ?? 'none'}
           me={activeSession.user}
           conversation={selectedConv}
+          convVisitKey={convs.convVisitKey}
           usersById={convs.usersById}
           messages={selectedMessages}
           draft={selectedConv ? (convs.draftsByConv[selectedConv.id] ?? '') : ''}
@@ -201,20 +233,16 @@ export function App() {
           groupInfoOpen={nav.groupInfoOpen}
           sidebarCollapsed={nav.sidebarCollapsed}
           onToggleSidebar={nav.toggleSidebarCollapsed}
-          onDraftChange={(val) => {
-            if (selectedConv) convs.handleDraftChange(selectedConv.id, val)
-          }}
+          onDraftChange={convs.handleDraftChange}
           onBackMobile={nav.handleBackMobile}
           onOpenGroupInfo={nav.handleOpenGroupInfo}
           onLoadOlder={msgs.handleLoadOlder}
-          onRefresh={async () => {
-            if (selectedConv) {
-              await msgs.syncConversation(selectedConv.id, activeSession.token)
-            }
-          }}
+          onRefresh={handleRefreshSelected}
           onSendMessage={msgs.handleSendMessage}
           onSendImage={msgs.handleSendImage}
           fetchAttachment={msgs.handleFetchAttachment}
+          getCachedAttachmentUrl={msgs.getCachedAttachmentUrl}
+          retainAttachment={msgs.retainAttachment}
           onRetryMessage={msgs.handleRetryMessage}
           onDiscardMessage={msgs.handleDiscardMessage}
         />
@@ -234,6 +262,7 @@ export function App() {
         </div>
       )}
 
+      <Suspense fallback={null}>
       {nav.groupModalOpen && (
         <GroupModal
           me={activeSession.user}
@@ -271,13 +300,16 @@ export function App() {
         />
       )}
 
-      <ParityDrawer
-        key={`${activeSession.serverUrl}:${activeSession.user.id}`}
-        open={nav.parityOpen}
-        api={session.api}
-        serverUrl={session.serverUrl}
-        onClose={nav.handleCloseParity}
-      />
+      {nav.parityOpen && (
+        <ParityDrawer
+          key={`${activeSession.serverUrl}:${activeSession.user.id}`}
+          open={nav.parityOpen}
+          api={session.api}
+          serverUrl={session.serverUrl}
+          onClose={nav.handleCloseParity}
+        />
+      )}
+      </Suspense>
     </div>
   )
 }

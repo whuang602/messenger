@@ -968,7 +968,7 @@ async fn group_chat_encryption_at_rest_and_startup_backfill_parity() {
 
 #[tokio::test]
 async fn group_chat_concurrent_owner_leave_toctou_and_last_member_clears_creator() {
-    use messenger_server::storage::{NewMessage, StorageError};
+    use messenger_server::storage::{StorageError, ValidatedMessageInput};
 
     let server = TestServer::start().await;
     let alice = server.register("alice").await;
@@ -1028,12 +1028,12 @@ async fn group_chat_concurrent_owner_leave_toctou_and_last_member_clears_creator
     assert!(matches!(
         server
             .store
-            .create_message(&NewMessage {
+            .create_message(ValidatedMessageInput {
                 id: Uuid::new_v4(),
                 conversation_id: group.id,
                 sender_id: alice.user.id,
-                recipient_id: None,
-                content_type: "text/plain".into(),
+                explicit_recipient_id: None,
+                explicit_content_type: Some("text/plain".into()),
                 body: "post-leave bypass".into(),
                 attachment_id: None,
                 created_at: messenger_server::models::utc_now_micros(),
@@ -1206,7 +1206,7 @@ async fn group_chat_concurrent_owner_leave_toctou_and_last_member_clears_creator
 
 #[tokio::test]
 async fn group_chat_concurrent_membership_churn_audit_parity() {
-    use messenger_server::storage::{MirrorMode, NewMessage};
+    use messenger_server::storage::{MirrorMode, ValidatedMessageInput};
 
     let server = TestServer::start().await;
     let owner = server.register("churn_owner").await;
@@ -1399,12 +1399,12 @@ async fn group_chat_concurrent_membership_churn_audit_parity() {
         let sender = owner.user.id;
         async_handles.push(tokio::spawn(async move {
             let _ = s
-                .create_message(&NewMessage {
+                .create_message(ValidatedMessageInput {
                     id: Uuid::new_v4(),
                     conversation_id: cid,
                     sender_id: sender,
-                    recipient_id: None,
-                    content_type: "text/plain".into(),
+                    explicit_recipient_id: None,
+                    explicit_content_type: Some("text/plain".into()),
                     body: format!("async msg {i}"),
                     attachment_id: None,
                     created_at: messenger_server::models::utc_now_micros(),

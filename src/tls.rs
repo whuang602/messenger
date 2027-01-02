@@ -77,6 +77,7 @@ where
             drop(stream);
             continue;
         };
+        let _ = stream.set_nodelay(true);
 
         let acceptor = acceptor.clone();
         let service = app.clone();

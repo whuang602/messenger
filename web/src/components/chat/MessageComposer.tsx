@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useRef,
   useState,
@@ -13,6 +14,9 @@ import { ACCEPTED_IMAGE_TYPES } from './AttachmentImage'
 
 const MAX_MESSAGE_BYTES = 16 * 1024
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+const DRAFT_FLUSH_DELAY_MS = 200
+const MIN_COMPOSER_HEIGHT = 34
+const MAX_COMPOSER_HEIGHT = 148
 
 interface MessageComposerProps {
   convId: string
@@ -20,12 +24,12 @@ interface MessageComposerProps {
   draft: string
   sendError: string | null
   onSendErrorChange: (error: string | null) => void
-  onDraftChange: (value: string) => void
+  onDraftChange: (convId: string, value: string) => void
   onSendMessage: (body: string) => Promise<void>
   onSendImage: (file: File, caption: string) => Promise<void>
 }
 
-export function MessageComposer({
+export const MessageComposer = memo(function MessageComposer({
   convId,
   displayTitle,
   draft,
@@ -35,6 +39,7 @@ export function MessageComposer({
   onSendMessage,
   onSendImage,
 }: MessageComposerProps) {
+  const [localDraft, setLocalDraft] = useState(draft)
   const [attachMenuOpen, setAttachMenuOpen] = useState(false)
   const [pendingAttachment, setPendingAttachment] = useState<{
     file: File
@@ -48,8 +53,37 @@ export function MessageComposer({
   const plusBtnRef = useRef<HTMLButtonElement | null>(null)
   const pendingPreviewUrlRef = useRef<string | null>(null)
 
-  const byteLen = utf8ByteLength(draft)
-  const overLimit = byteLen > MAX_MESSAGE_BYTES
+  const activeConvIdRef = useRef(convId)
+  const localDraftRef = useRef(localDraft)
+  const onDraftChangeRef = useRef(onDraftChange)
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const isMultiLineRef = useRef(false)
+  const prevLenRef = useRef(draft.length)
+  const resizeRafRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    onDraftChangeRef.current = onDraftChange
+  }, [onDraftChange])
+
+  function clearFlushTimer() {
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current)
+      flushTimerRef.current = null
+    }
+  }
+
+  function flushDraftNow(targetConvId: string, value: string) {
+    clearFlushTimer()
+    onDraftChangeRef.current(targetConvId, value)
+  }
+
+  function scheduleDraftFlush(targetConvId: string, value: string) {
+    clearFlushTimer()
+    flushTimerRef.current = setTimeout(() => {
+      flushTimerRef.current = null
+      onDraftChangeRef.current(targetConvId, value)
+    }, DRAFT_FLUSH_DELAY_MS)
+  }
 
   function setPendingFile(file: File | null) {
     if (pendingPreviewUrlRef.current) {
@@ -65,8 +99,39 @@ export function MessageComposer({
     setPendingAttachment({ file, previewUrl })
   }
 
+  // Handle conversation switches without tearing down the composer DOM subtree.
+  useEffect(() => {
+    if (activeConvIdRef.current !== convId) {
+      const prevConvId = activeConvIdRef.current
+      if (flushTimerRef.current !== null) {
+        flushDraftNow(prevConvId, localDraftRef.current)
+      }
+      activeConvIdRef.current = convId
+      localDraftRef.current = draft
+      setLocalDraft(draft)
+      setAttachMenuOpen(false)
+      setPendingFile(null)
+      isMultiLineRef.current = false
+      prevLenRef.current = draft.length
+      const ta = textareaRef.current
+      if (ta) {
+        ta.style.height = `${MIN_COMPOSER_HEIGHT}px`
+      }
+    }
+  }, [convId, draft])
+
+  // Flush any pending draft and revoke preview URLs on unmount.
   useEffect(() => {
     return () => {
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+        onDraftChangeRef.current(activeConvIdRef.current, localDraftRef.current)
+      }
+      if (resizeRafRef.current !== null) {
+        cancelAnimationFrame(resizeRafRef.current)
+        resizeRafRef.current = null
+      }
       if (pendingPreviewUrlRef.current) {
         URL.revokeObjectURL(pendingPreviewUrlRef.current)
         pendingPreviewUrlRef.current = null
@@ -89,13 +154,61 @@ export function MessageComposer({
     }
   }, [convId])
 
-  // Auto-resize composer textarea cleanly while keeping single-line height symmetric (34px).
+  // Zero-reflow auto-resize: avoids `height = 'auto'; scrollHeight` thrashing on single-line keystrokes.
   useEffect(() => {
     const ta = textareaRef.current
     if (!ta) return
-    ta.style.height = 'auto'
-    ta.style.height = `${Math.min(Math.max(ta.scrollHeight, 34), 148)}px`
-  }, [draft])
+    const len = localDraft.length
+    const shrank = len < prevLenRef.current
+    prevLenRef.current = len
+
+    if (len === 0) {
+      if (isMultiLineRef.current) {
+        ta.style.height = `${MIN_COMPOSER_HEIGHT}px`
+        isMultiLineRef.current = false
+      }
+      return
+    }
+
+    const hasNewline = localDraft.includes('\n')
+    // Short single-line text never overflows even on 320px viewports: skip layout read completely.
+    if (!isMultiLineRef.current && !hasNewline && len <= 28) {
+      return
+    }
+
+    if (resizeRafRef.current !== null) {
+      cancelAnimationFrame(resizeRafRef.current)
+    }
+    resizeRafRef.current = requestAnimationFrame(() => {
+      resizeRafRef.current = null
+      const el = textareaRef.current
+      if (!el) return
+      if (!isMultiLineRef.current) {
+        // Measure without resetting `height = 'auto'` first — if it hasn't wrapped, zero style writes!
+        const sh = el.scrollHeight
+        if (sh > MIN_COMPOSER_HEIGHT) {
+          el.style.height = `${Math.min(sh, MAX_COMPOSER_HEIGHT)}px`
+          isMultiLineRef.current = true
+        }
+      } else if (shrank || !hasNewline) {
+        el.style.height = 'auto'
+        const clamped = Math.min(Math.max(el.scrollHeight, MIN_COMPOSER_HEIGHT), MAX_COMPOSER_HEIGHT)
+        el.style.height = `${clamped}px`
+        isMultiLineRef.current = clamped > MIN_COMPOSER_HEIGHT
+      } else {
+        const sh = el.scrollHeight
+        const target = Math.min(Math.max(sh, MIN_COMPOSER_HEIGHT), MAX_COMPOSER_HEIGHT)
+        const currentPx = Number.parseFloat(el.style.height) || MIN_COMPOSER_HEIGHT
+        if (target > currentPx) {
+          el.style.height = `${target}px`
+        }
+      }
+    })
+  }, [localDraft])
+
+  const byteLen = localDraft.length > 4000 ? utf8ByteLength(localDraft) : localDraft.length
+  const exactByteLen = byteLen > 12000 ? utf8ByteLength(localDraft) : byteLen
+  const overLimit = exactByteLen > MAX_MESSAGE_BYTES
 
   function selectImageFile(file: File | null) {
     if (!file) return
@@ -136,14 +249,22 @@ export function MessageComposer({
     }
   }
 
+  function updateLocalDraft(nextVal: string) {
+    localDraftRef.current = nextVal
+    setLocalDraft(nextVal)
+    scheduleDraftFlush(activeConvIdRef.current, nextVal)
+    if (sendError) onSendErrorChange(null)
+  }
+
   async function submitDraft() {
     if (uploadingImage) return
-    const body = draft
+    const targetConvId = activeConvIdRef.current
+    const body = localDraftRef.current
     if (body.includes('\0')) {
       onSendErrorChange('Messages cannot contain NUL (\\0) characters. Remove them and try again.')
       return
     }
-    if (overLimit) {
+    if (utf8ByteLength(body) > MAX_MESSAGE_BYTES) {
       onSendErrorChange(`Message exceeds maximum ${MAX_MESSAGE_BYTES} bytes.`)
       return
     }
@@ -155,8 +276,16 @@ export function MessageComposer({
       setUploadingImage(true)
       try {
         await onSendImage(fileToSend, caption)
-        setPendingFile(null)
-        if (caption) onDraftChange('')
+        if (activeConvIdRef.current === targetConvId) {
+          setPendingFile(null)
+          if (caption) {
+            localDraftRef.current = ''
+            setLocalDraft('')
+          }
+        }
+        if (caption) {
+          flushDraftNow(targetConvId, '')
+        }
       } catch (err) {
         onSendErrorChange(formatUserError(err, 'Failed to send image.'))
       } finally {
@@ -167,11 +296,17 @@ export function MessageComposer({
 
     if (!body.trim()) return
     onSendErrorChange(null)
-    onDraftChange('')
+    localDraftRef.current = ''
+    setLocalDraft('')
+    flushDraftNow(targetConvId, '')
     try {
       await onSendMessage(body)
     } catch (err) {
-      onDraftChange(body)
+      if (activeConvIdRef.current === targetConvId) {
+        localDraftRef.current = body
+        setLocalDraft(body)
+      }
+      flushDraftNow(targetConvId, body)
       onSendErrorChange(formatUserError(err, 'Failed to send message.'))
     }
   }
@@ -319,13 +454,15 @@ export function MessageComposer({
                   ? `Add a caption for ${displayTitle}…`
                   : `Message ${displayTitle}`
               }
-              value={draft}
+              value={localDraft}
               enterKeyHint="send"
               aria-label={`Message ${displayTitle}`}
               aria-invalid={overLimit ? true : undefined}
-              onChange={(e) => {
-                onDraftChange(e.target.value)
-                if (sendError) onSendErrorChange(null)
+              onChange={(e) => updateLocalDraft(e.target.value)}
+              onBlur={() => {
+                if (flushTimerRef.current !== null) {
+                  flushDraftNow(activeConvIdRef.current, localDraftRef.current)
+                }
               }}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
@@ -335,7 +472,7 @@ export function MessageComposer({
               type="submit"
               className="composer-send"
               aria-label={uploadingImage ? 'Sending image' : 'Send message'}
-              disabled={uploadingImage || (!draft.trim() && !pendingAttachment) || overLimit}
+              disabled={uploadingImage || (!localDraft.trim() && !pendingAttachment) || overLimit}
             >
               <svg
                 width="16"
@@ -355,14 +492,14 @@ export function MessageComposer({
           </form>
         </div>
 
-        {byteLen > 12000 && (
+        {exactByteLen > 12000 && (
           <div className="composer-limit-row">
             <span className={`mono ${overLimit ? 'over-limit' : ''}`}>
-              {byteLen} / {MAX_MESSAGE_BYTES} B
+              {exactByteLen} / {MAX_MESSAGE_BYTES} B
             </span>
           </div>
         )}
       </div>
     </div>
   )
-}
+})

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type RefObject } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import type {
   AccentId,
   ResolvedTheme,
@@ -7,13 +7,16 @@ import type {
 } from '../hooks/useAppearance'
 import type { Conversation, SocketStatus, UiMessage, User } from '../types'
 import {
+  compareIsoDesc,
   formatConversationPreview,
-  formatRelativeDate,
+  formatRelativeDateRef,
   formatUserError,
   groupNameFor,
   isGroupConversation,
+  makeCalendarReference,
   matchesConversationQuery,
   peerNameFor,
+  type CalendarReference,
 } from '../utils'
 import { ConversationAvatar, UserAvatar } from './ConversationAvatar'
 import { RefreshIcon, SidebarPanelIcon } from './Icons'
@@ -25,6 +28,69 @@ const IS_APPLE =
 const SEARCH_SHORTCUT = IS_APPLE ? '⌘K' : 'Ctrl+K'
 const COLLAPSE_SHORTCUT = IS_APPLE ? '⌘\\' : 'Ctrl+\\'
 
+interface ConversationRowProps {
+  conv: Conversation
+  meId: string
+  usersById: Record<string, User>
+  lastMsg: UiMessage | null
+  draft: string | undefined
+  unread: number
+  active: boolean
+  calRef: CalendarReference
+  onSelectConversation: (convId: string) => void
+}
+
+const ConversationRow = memo(function ConversationRow({
+  conv,
+  meId,
+  usersById,
+  lastMsg,
+  draft,
+  unread,
+  active,
+  calRef,
+  onSelectConversation,
+}: ConversationRowProps) {
+  const isGroup = isGroupConversation(conv)
+  const title = isGroup ? groupNameFor(conv) : peerNameFor(conv, meId, usersById)
+  const preview = formatConversationPreview(draft, lastMsg, meId, conv.last_seq, {
+    kind: conv.kind,
+    usersById,
+  })
+  const timeLabel = formatRelativeDateRef(lastMsg?.created_at ?? conv.created_at, calRef)
+
+  return (
+    <button
+      type="button"
+      data-conv-id={conv.id}
+      data-conv-kind={conv.kind}
+      className={`conv-item ${active ? 'active' : ''}`}
+      aria-current={active ? 'true' : undefined}
+      onClick={() => onSelectConversation(conv.id)}
+    >
+      <ConversationAvatar conversation={conv} meId={meId} usersById={usersById} size="md" />
+      <span className="conv-body">
+        <span className="conv-top">
+          <span className="conv-name">{title}</span>
+          <span className="conv-time">{timeLabel}</span>
+        </span>
+        <span className="conv-bottom">
+          <span className="conv-preview">
+            {preview.isDraft && <span className="conv-draft-tag">Draft:</span>}
+            {preview.text}
+          </span>
+          {unread > 0 && (
+            <span className="unread-badge">
+              {unread}
+              <span className="sr-only"> unread</span>
+            </span>
+          )}
+        </span>
+      </span>
+    </button>
+  )
+})
+
 interface SidebarProps {
   me: User
   socketStatus: SocketStatus
@@ -32,7 +98,7 @@ interface SidebarProps {
   usersById: Record<string, User>
   conversations: Conversation[]
   selectedConvId: string | null
-  messagesByConv: Record<string, UiMessage[]>
+  latestMessageByConv: Record<string, UiMessage>
   draftsByConv: Record<string, string>
   unreadByConv: Record<string, number>
   themeMode: ThemeMode
@@ -51,14 +117,14 @@ interface SidebarProps {
   onLogout: () => void | Promise<void>
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   me,
   socketStatus,
   users,
   usersById,
   conversations,
   selectedConvId,
-  messagesByConv,
+  latestMessageByConv,
   draftsByConv,
   unreadByConv,
   themeMode,
@@ -93,21 +159,40 @@ export function Sidebar({
 
   const sortedConversations = useMemo(() => {
     return [...conversations].sort((a, b) => {
-      const aLast = messagesByConv[a.id]?.at(-1) ?? a.last_message ?? null
-      const bLast = messagesByConv[b.id]?.at(-1) ?? b.last_message ?? null
+      const aLast = latestMessageByConv[a.id] ?? a.last_message ?? null
+      const bLast = latestMessageByConv[b.id] ?? b.last_message ?? null
       const aTs = aLast?.created_at ?? a.created_at
       const bTs = bLast?.created_at ?? b.created_at
-      return bTs.localeCompare(aTs)
+      return compareIsoDesc(aTs, bTs)
     })
-  }, [conversations, messagesByConv])
+  }, [conversations, latestMessageByConv])
 
   const filteredConversations = useMemo(() => {
     if (!convQuery.trim()) return sortedConversations
     return sortedConversations.filter((conv) => {
-      const last = messagesByConv[conv.id]?.at(-1) ?? conv.last_message ?? null
-      return matchesConversationQuery(conv, convQuery, me.id, usersById, last, draftsByConv[conv.id])
+      const last = latestMessageByConv[conv.id] ?? conv.last_message ?? null
+      return matchesConversationQuery(
+        conv,
+        convQuery,
+        me.id,
+        usersById,
+        last,
+        draftsByConv[conv.id],
+      )
     })
-  }, [sortedConversations, convQuery, me.id, usersById, messagesByConv, draftsByConv])
+  }, [sortedConversations, convQuery, me.id, usersById, latestMessageByConv, draftsByConv])
+
+  // Keep today/yesterday calendar bounds pure during render and refresh on calendar day rollover.
+  const [calRef, setCalRef] = useState<CalendarReference>(() => makeCalendarReference())
+  useEffect(() => {
+    const id = setInterval(() => {
+      const next = makeCalendarReference()
+      setCalRef((prev) =>
+        prev.year === next.year && prev.month === next.month && prev.day === next.day ? prev : next,
+      )
+    }, 60_000)
+    return () => clearInterval(id)
+  }, [])
 
   const statusLabel =
     socketStatus === 'connected'
@@ -139,14 +224,14 @@ export function Sidebar({
     }
   }
 
-  async function handleLogoutClick() {
+  const handleLogoutClick = useCallback(async () => {
     setLoggingOut(true)
     try {
       await onLogout()
     } finally {
       setLoggingOut(false)
     }
-  }
+  }, [onLogout])
 
   function closeDirectory() {
     setShowDirectory(false)
@@ -398,60 +483,20 @@ export function Sidebar({
               </button>
             </div>
           ) : (
-            filteredConversations.map((conv) => {
-              const isGroup = isGroupConversation(conv)
-              const title = isGroup ? groupNameFor(conv) : peerNameFor(conv, me.id, usersById)
-              const msgs = messagesByConv[conv.id] ?? []
-              const last = msgs.length > 0 ? msgs[msgs.length - 1] : (conv.last_message ?? null)
-              const unread = unreadByConv[conv.id] ?? 0
-              const active = conv.id === selectedConvId
-              const preview = formatConversationPreview(
-                draftsByConv[conv.id],
-                last,
-                me.id,
-                conv.last_seq,
-                { kind: conv.kind, usersById },
-              )
-
-              return (
-                <button
-                  key={conv.id}
-                  type="button"
-                  data-conv-id={conv.id}
-                  data-conv-kind={conv.kind}
-                  className={`conv-item ${active ? 'active' : ''}`}
-                  aria-current={active ? 'true' : undefined}
-                  onClick={() => onSelectConversation(conv.id)}
-                >
-                  <ConversationAvatar
-                    conversation={conv}
-                    meId={me.id}
-                    usersById={usersById}
-                    size="md"
-                  />
-                  <span className="conv-body">
-                    <span className="conv-top">
-                      <span className="conv-name">{title}</span>
-                      <span className="conv-time">
-                        {formatRelativeDate(last?.created_at ?? conv.created_at)}
-                      </span>
-                    </span>
-                    <span className="conv-bottom">
-                      <span className="conv-preview">
-                        {preview.isDraft && <span className="conv-draft-tag">Draft:</span>}
-                        {preview.text}
-                      </span>
-                      {unread > 0 && (
-                        <span className="unread-badge">
-                          {unread}
-                          <span className="sr-only"> unread</span>
-                        </span>
-                      )}
-                    </span>
-                  </span>
-                </button>
-              )
-            })
+            filteredConversations.map((conv) => (
+              <ConversationRow
+                key={conv.id}
+                conv={conv}
+                meId={me.id}
+                usersById={usersById}
+                lastMsg={latestMessageByConv[conv.id] ?? conv.last_message ?? null}
+                draft={draftsByConv[conv.id]}
+                unread={unreadByConv[conv.id] ?? 0}
+                active={conv.id === selectedConvId}
+                calRef={calRef}
+                onSelectConversation={onSelectConversation}
+              />
+            ))
           )}
         </nav>
 
@@ -487,4 +532,4 @@ export function Sidebar({
       </div>
     </aside>
   )
-}
+})

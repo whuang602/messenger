@@ -16,7 +16,9 @@ import type { SessionController } from './useSession'
 
 export interface ConversationsMessagesBridge {
   getMessages: (convId: string) => UiMessage[]
+  isConversationUpToDate: (convId: string) => boolean
   setLoadingHistory: (convId: string, loading: boolean) => void
+  trimConversationMemory: (convId: string) => void
   clearConversationMessages: (convId: string) => void
 }
 
@@ -32,6 +34,7 @@ export interface ConversationsController {
   usersById: Record<string, User>
   conversations: Conversation[]
   selectedConvId: string | null
+  convVisitKey: string
   selectedConv: Conversation | null
   unreadByConv: Record<string, number>
   draftsByConv: Record<string, string>
@@ -103,6 +106,7 @@ export function useConversations({
   const [users, setUsers] = useState<User[]>([])
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null)
+  const [convVisitNonce, setConvVisitNonce] = useState(0)
   const [unreadByConv, setUnreadByConv] = useState<Record<string, number>>({})
   const [draftsByConv, setDraftsByConv] = useState<Record<string, string>>({})
   const [liveAnnouncement, setLiveAnnouncement] = useState('')
@@ -130,7 +134,20 @@ export function useConversations({
     selectedConvRef.current = selectedConvId
   }, [selectedConvId])
   useEffect(() => {
-    conversationsRef.current = conversations
+    const readSeqs = lastSentReadSeqRef.current
+    let needsMerge = false
+    for (const c of conversations) {
+      if ((readSeqs.get(c.id) ?? 0) > (c.last_read_seq ?? 0)) {
+        needsMerge = true
+        break
+      }
+    }
+    conversationsRef.current = needsMerge
+      ? conversations.map((c) => {
+          const sent = readSeqs.get(c.id) ?? 0
+          return sent > (c.last_read_seq ?? 0) ? { ...c, last_read_seq: sent } : c
+        })
+      : conversations
   }, [conversations])
 
   const usersById = useMemo(() => {
@@ -245,13 +262,16 @@ export function useConversations({
       const snapshotGen = convMutationGenRef.current
       try {
         const sig = signal ?? sessionAbortRef.current.signal
-        const [me, allUsers, convs] = await Promise.all([
-          api.getMe(token, sig),
+        const [allUsers, convs] = await Promise.all([
           api.listUsers(token, sig),
           api.listConversations(token, sig),
         ])
         if (epoch !== sessionEpochRef.current || signal?.aborted) return false
-        updateSessionUser(me)
+        const currentUserId = sessionRef.current?.user.id
+        if (currentUserId) {
+          const matchedMe = allUsers.find((u) => u.id === currentUserId)
+          if (matchedMe) updateSessionUser(matchedMe)
+        }
         setUsers(allUsers)
 
         const fetchedById = new Map(convs.map((c) => [c.id, c]))
@@ -325,6 +345,7 @@ export function useConversations({
       markRead,
       sessionAbortRef,
       sessionEpochRef,
+      sessionRef,
       updateSessionUser,
     ],
   )
@@ -433,16 +454,11 @@ export function useConversations({
       const effectiveReadSeq = Math.max(prevSent, conv?.last_read_seq ?? 0, lastReadSeq)
       lastSentReadSeqRef.current.set(cid, effectiveReadSeq)
       markConversationMutated(cid)
-      conversationsRef.current = conversationsRef.current.map((c) =>
-        c.id === cid ? { ...c, last_read_seq: Math.max(c.last_read_seq ?? 0, effectiveReadSeq) } : c,
-      )
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === cid
-            ? { ...c, last_read_seq: Math.max(c.last_read_seq ?? 0, effectiveReadSeq) }
-            : c,
-        ),
-      )
+      if (conv && (conv.last_read_seq ?? 0) < effectiveReadSeq) {
+        conversationsRef.current = conversationsRef.current.map((c) =>
+          c.id === cid ? { ...c, last_read_seq: effectiveReadSeq } : c,
+        )
+      }
       if (!conv || effectiveReadSeq >= conv.last_seq) {
         setUnreadByConv((prev) => omitKey(prev, cid))
       } else {
@@ -523,11 +539,18 @@ export function useConversations({
   const selectConversation = useCallback(
     (convId: string) => {
       // The selection effect only re-runs (and later clears the flag) when the id actually changes.
-      const changed = selectedConvRef.current !== convId
+      const prevConvId = selectedConvRef.current
+      const changed = prevConvId !== convId
       openMobileChatForSelection(changed)
       selectedConvRef.current = convId
       if (changed) {
-        messagesBridgeRef.current.setLoadingHistory(convId, true)
+        if (prevConvId) {
+          messagesBridgeRef.current.trimConversationMemory(prevConvId)
+        }
+        if (!messagesBridgeRef.current.isConversationUpToDate(convId)) {
+          messagesBridgeRef.current.setLoadingHistory(convId, true)
+        }
+        setConvVisitNonce((n) => n + 1)
         setLiveAnnouncement('')
       }
       if (isConversationVisible(convId)) {
@@ -563,13 +586,17 @@ export function useConversations({
     selectConversation,
   })
 
-  const handleDraftChange = useCallback((convId: string, value: string) => {
-    setDraftsByConv((prev) => {
-      if (!value) return omitKey(prev, convId)
-      if (prev[convId] === value) return prev
-      return { ...prev, [convId]: value }
-    })
-  }, [])
+  const handleDraftChange = useCallback(
+    (convId: string, value: string) => {
+      if (!sessionRef.current) return
+      setDraftsByConv((prev) => {
+        if (!value) return omitKey(prev, convId)
+        if (prev[convId] === value) return prev
+        return { ...prev, [convId]: value }
+      })
+    },
+    [sessionRef],
+  )
 
   const resetConversations = useCallback(() => {
     newConvRefreshRequestedRef.current.clear()
@@ -585,18 +612,21 @@ export function useConversations({
     setUsers([])
     setConversations([])
     setSelectedConvId(null)
+    setConvVisitNonce(0)
     setUnreadByConv({})
     setDraftsByConv({})
     setLiveAnnouncement('')
   }, [])
 
   const selectedConv = conversations.find((c) => c.id === selectedConvId) ?? null
+  const convVisitKey = selectedConvId ? `${selectedConvId}:${convVisitNonce}` : ''
 
   return {
     users,
     usersById,
     conversations,
     selectedConvId,
+    convVisitKey,
     selectedConv,
     unreadByConv,
     draftsByConv,

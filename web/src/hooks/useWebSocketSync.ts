@@ -151,6 +151,7 @@ export function useWebSocketSync({
   } = convs
   const {
     messagesByConvRef,
+    markWsConnectedEpoch,
     mergeIntoConversation,
     markFailed,
     clearAckTimer,
@@ -219,6 +220,7 @@ export function useWebSocketSync({
       switch (frame.type) {
         case 'connected': {
           getProbeCoordinator().cancelDeferred()
+          markWsConnectedEpoch()
           if (!hasConnectedOnceRef.current) {
             // The mount effect already fetched everything for the first connection (unless it failed).
             hasConnectedOnceRef.current = true
@@ -234,9 +236,14 @@ export function useWebSocketSync({
         case 'message': {
           const msg = frame.message
           const convId = msg.conversation_id
+          const existingList = messagesByConvRef.current[convId]
+          const tail =
+            existingList && existingList.length > 0 ? existingList[existingList.length - 1] : null
           const alreadyKnown =
             seenMessageIdsRef.current.has(msg.id) ||
-            (messagesByConvRef.current[convId] ?? []).some((m) => m.id === msg.id)
+            (existingList !== undefined &&
+              (!tail || tail.seq <= 0 || msg.seq <= tail.seq) &&
+              existingList.some((m) => m.id === msg.id))
           if (!alreadyKnown) {
             const seen = seenMessageIdsRef.current
             seen.add(msg.id)
@@ -310,6 +317,7 @@ export function useWebSocketSync({
       getProbeCoordinator,
       handleIncomingMessageReceipt,
       markFailed,
+      markWsConnectedEpoch,
       mergeIntoConversation,
       messagesByConvRef,
       recordPersistedMessage,
