@@ -33,6 +33,9 @@ pub enum StorageError {
     #[error("insufficient storage: {0}")]
     InsufficientStorage(String),
 
+    #[error("service busy: {0}")]
+    Busy(String),
+
     #[error("postgres error: {0}")]
     Postgres(#[from] sqlx::Error),
 

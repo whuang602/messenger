@@ -56,6 +56,7 @@ impl From<StorageError> for AppError {
             StorageError::InvalidInput(msg) => AppError::BadRequest(msg),
             StorageError::Forbidden(msg) => AppError::Forbidden(msg),
             StorageError::InsufficientStorage(msg) => AppError::InsufficientStorage(msg),
+            StorageError::Busy(msg) => AppError::ServiceUnavailable(msg),
             other => {
                 tracing::error!(error = %other, "storage error");
                 AppError::Internal(other.to_string())

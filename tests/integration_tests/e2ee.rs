@@ -3071,6 +3071,77 @@ async fn e2ee_server_envelope_sig_membership_rate_limit_and_validation_throttlin
         .unwrap();
     assert_error(forged_backfill, StatusCode::BAD_REQUEST, "bad_request").await;
 
+    // 3b. Duplicate `(epoch, target_device_id)` and out-of-range epochs MUST be rejected
+    //     BEFORE running ECDSA verification (proving forged signatures aren't verified first).
+    let dup_backfill = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/envelopes", conv.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "sender_device_id": alice_dev.device_id,
+            "envelopes": [
+                {
+                    "epoch": 1,
+                    "target_device_id": alice_dev2.device_id,
+                    "ephemeral_pub": sample_pubkey(0x70),
+                    "wrapped_key": sample_wrapped_key(0x71),
+                    "signature": sample_sig(0x72),
+                },
+                {
+                    "epoch": 1,
+                    "target_device_id": alice_dev2.device_id,
+                    "ephemeral_pub": sample_pubkey(0x70),
+                    "wrapped_key": sample_wrapped_key(0x71),
+                    "signature": sample_sig(0x72),
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_backfill.status(), StatusCode::BAD_REQUEST);
+    let dup_body: serde_json::Value = dup_backfill.json().await.unwrap();
+    assert!(
+        dup_body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("duplicate"),
+        "expected pre-dedup rejection before signature verification, got: {dup_body}"
+    );
+
+    let oob_backfill = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/envelopes", conv.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "sender_device_id": alice_dev.device_id,
+            "envelopes": [{
+                "epoch": 99,
+                "target_device_id": alice_dev2.device_id,
+                "ephemeral_pub": sample_pubkey(0x70),
+                "wrapped_key": sample_wrapped_key(0x71),
+                "signature": sample_sig(0x72),
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oob_backfill.status(), StatusCode::BAD_REQUEST);
+    let oob_body: serde_json::Value = oob_backfill.json().await.unwrap();
+    assert!(
+        oob_body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("envelope epoch must be between"),
+        "expected epoch-bounds rejection before signature verification, got: {oob_body}"
+    );
+
+    let busy_err = messenger_server::error::AppError::from(
+        messenger_server::storage::StorageError::Busy("busy".into()),
+    );
+    assert_eq!(busy_err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy_err.code(), "service_unavailable");
+
     // 4. Rate-limit slots are consumed BEFORE O(N)/2MiB validation:
     //    20 invalid PUT /e2ee/backup requests burn the 20/min backup bucket; the 21st gets 429.
     let mut backup_429 = false;
