@@ -129,10 +129,25 @@ pub(super) fn redacted_attachment_summary(att: &Attachment) -> serde_json::Value
     })
 }
 
+/// Builds a redacted, size-bounded summary of an encrypted Recovery Key backup
+/// for discrepancy telemetry and audit reports without exposing raw ciphertext bytes.
+pub(super) fn redacted_backup_summary(backup: &crate::models::UserKeyBackup) -> serde_json::Value {
+    let meta = backup.meta();
+    serde_json::json!({
+        "user_id": meta.user_id,
+        "version": meta.version,
+        "nonce": meta.nonce,
+        "byte_size": meta.byte_size,
+        "sha256": meta.sha256,
+        "updated_at": meta.updated_at,
+        "ciphertext": format!("<redacted:{} bytes>", backup.ciphertext.len()),
+    })
+}
+
 /// Serializes `value` into a redacted, size-bounded JSON snapshot suitable for
-/// telemetry and audit output: session tokens are redacted, message bodies are
-/// replaced by their byte length, and anything larger than
-/// [`MAX_SNAPSHOT_BYTES`] is replaced by a truncated preview.
+/// telemetry and audit output: session tokens are redacted, message bodies,
+/// wrapped keys, and backup ciphertexts are replaced by their byte length, and
+/// anything larger than [`MAX_SNAPSHOT_BYTES`] is replaced by a truncated preview.
 pub(super) fn snapshot<T: Serialize + ?Sized>(value: &T) -> Option<serde_json::Value> {
     let value = serde_json::to_value(value).ok()?;
     Some(bound_snapshot(sanitize_value(value)))
@@ -202,7 +217,8 @@ pub(super) fn verify_read<T: PartialEq + Serialize>(
     }
 }
 
-/// Recursively redacts sensitive fields (`token`, `body`, `password_hash`) from a JSON value.
+/// Recursively redacts sensitive fields (`token`, `body`, `password_hash`,
+/// `wrapped_key`, `ciphertext`) from a JSON value.
 pub fn sanitize_value(value: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match value {
@@ -211,13 +227,20 @@ pub fn sanitize_value(value: serde_json::Value) -> serde_json::Value {
                 .map(|(k, v)| {
                     let v = match (k.as_str(), v) {
                         ("token", Value::String(token)) => Value::String(redact_token(&token)),
-                        ("body", Value::String(body)) => {
-                            Value::String(format!("<redacted:{} bytes>", body.len()))
+                        ("body" | "wrapped_key" | "ciphertext", Value::String(secret)) => {
+                            Value::String(format!("<redacted:{} bytes>", secret.len()))
+                        }
+                        ("ciphertext", Value::Array(bytes)) => {
+                            Value::String(format!("<redacted:{} bytes>", bytes.len()))
                         }
                         ("password_hash", Value::Null) => Value::Null,
                         ("password_hash", _) => Value::String("<redacted>".into()),
-                        ("token" | "body", Value::Null) => Value::Null,
-                        ("token" | "body", _) => Value::String("<redacted>".into()),
+                        ("token" | "body" | "wrapped_key" | "ciphertext", Value::Null) => {
+                            Value::Null
+                        }
+                        ("token" | "body" | "wrapped_key" | "ciphertext", _) => {
+                            Value::String("<redacted>".into())
+                        }
                         (_, other) => sanitize_value(other),
                     };
                     (k, v)
@@ -311,6 +334,7 @@ mod tests {
                 name: None,
                 creator_id: None,
                 share_history_with_new_members: false,
+                current_e2ee_epoch: 0,
                 members: vec![alice, bob],
                 last_seq: 1,
                 created_at: utc_now_micros(),
@@ -343,5 +367,24 @@ mod tests {
         let snap = snapshot(&big).unwrap();
         assert_eq!(snap["truncated"], true);
         assert!(serde_json::to_string(&snap).unwrap().len() <= MAX_SNAPSHOT_BYTES + 256);
+    }
+
+    #[test]
+    fn sanitize_redacts_e2ee_wrapped_key_and_ciphertext() {
+        let v = serde_json::json!({
+            "wrapped_key": "WRAPPED_KEY_SECRET_BASE64",
+            "nested": {
+                "ciphertext": "BACKUP_CIPHERTEXT_SECRET_BASE64"
+            },
+            "raw_backup": {
+                "ciphertext": [1, 2, 3, 4, 5, 6]
+            },
+            "epoch": 3
+        });
+        let s = sanitize_value(v);
+        assert_eq!(s["wrapped_key"], "<redacted:25 bytes>");
+        assert_eq!(s["nested"]["ciphertext"], "<redacted:31 bytes>");
+        assert_eq!(s["raw_backup"]["ciphertext"], "<redacted:6 bytes>");
+        assert_eq!(s["epoch"], 3);
     }
 }

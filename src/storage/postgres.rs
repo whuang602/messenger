@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use time::OffsetDateTime;
+use tokio::sync::Semaphore;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -18,19 +20,30 @@ const USERS_USERNAME_KEY: &str = "users_username_key";
 /// Fixed PostgreSQL transaction-scoped advisory lock key serializing global
 /// attachment quota checks and inserts (`"msg_att_"`).
 const ATTACHMENT_QUOTA_ADVISORY_LOCK_KEY: i64 = 0x6D73_675F_6174_745F;
+/// Maximum concurrent off-thread E2EE envelope ECDSA P-256 verification tasks so
+/// bursts of multi-envelope requests cannot saturate Tokio's blocking pool.
+const E2EE_SIG_VERIFY_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    e2ee_verify_permits: Arc<Semaphore>,
 }
 
 impl PostgresStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            e2ee_verify_permits: Arc::new(Semaphore::new(E2EE_SIG_VERIFY_CONCURRENCY)),
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    pub(crate) fn e2ee_verify_permits(&self) -> &Arc<Semaphore> {
+        &self.e2ee_verify_permits
     }
 
     pub async fn migrate(&self) -> StorageResult<()> {
@@ -492,7 +505,7 @@ impl PostgresStore {
         .await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              WHERE direct_key = $1",
         )
@@ -539,6 +552,7 @@ impl PostgresStore {
             name: row.get("name"),
             creator_id: row.get("creator_id"),
             share_history_with_new_members: row.get("share_history_with_new_members"),
+            current_e2ee_epoch: row.get("current_e2ee_epoch"),
             members: member_rows.into_iter().map(|r| r.get("user_id")).collect(),
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
@@ -619,6 +633,7 @@ impl PostgresStore {
             name: Some(name.to_string()),
             creator_id: Some(creator_id),
             share_history_with_new_members: conv.share_history_with_new_members,
+            current_e2ee_epoch: 0,
             members,
             last_seq: conv.last_seq,
             created_at: conv.created_at,
@@ -627,18 +642,18 @@ impl PostgresStore {
 
     /// Adds a user to a group conversation under a row lock, verifying that `actor_id`
     /// is currently a member and the group owner, and enforcing `MAX_GROUP_MEMBERS`,
-    /// also returning `Some(visible_from_seq)` when `target_user_id` was newly inserted
-    /// (or `None` if already a member).
+    /// also returning `Some((visible_from_seq, min_e2ee_epoch))` when `target_user_id`
+    /// was newly inserted (or `None` if already a member).
     pub async fn add_conversation_member_with_visibility(
         &self,
         conversation_id: Uuid,
         actor_id: Uuid,
         target_user_id: Uuid,
-    ) -> StorageResult<Option<(Conversation, Option<i64>)>> {
+    ) -> StorageResult<Option<(Conversation, Option<(i64, i32)>)>> {
         let mut tx = self.pool.begin().await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              WHERE id = $1
              FOR UPDATE",
@@ -690,8 +705,9 @@ impl PostgresStore {
         }
 
         let share_history: bool = row.get("share_history_with_new_members");
+        let current_e2ee_epoch: i32 = row.get("current_e2ee_epoch");
         let last_seq: i64 = row.get("last_seq");
-        let mut added_visible_from_seq = None;
+        let mut added_visibility = None;
 
         if !members.contains(&target_user_id) {
             if members.len() >= MAX_GROUP_MEMBERS {
@@ -701,9 +717,15 @@ impl PostgresStore {
                 )));
             }
             let visible_from_seq = if share_history { 0 } else { last_seq };
+            let min_e2ee_epoch = if share_history {
+                1
+            } else {
+                current_e2ee_epoch.saturating_add(1).max(1)
+            };
             sqlx::query(
-                "INSERT INTO conversation_members (conversation_id, user_id, joined_at, role, last_read_seq, visible_from_seq)
-                 VALUES ($1, $2, $3, 'member', $4, $5)
+                "INSERT INTO conversation_members
+                    (conversation_id, user_id, joined_at, role, last_read_seq, visible_from_seq, min_e2ee_epoch)
+                 VALUES ($1, $2, $3, 'member', $4, $5, $6)
                  ON CONFLICT (conversation_id, user_id) DO NOTHING",
             )
             .bind(conversation_id)
@@ -711,11 +733,12 @@ impl PostgresStore {
             .bind(utc_now_micros())
             .bind(visible_from_seq)
             .bind(visible_from_seq)
+            .bind(min_e2ee_epoch)
             .execute(&mut *tx)
             .await?;
             members.push(target_user_id);
             members.sort();
-            added_visible_from_seq = Some(visible_from_seq);
+            added_visibility = Some((visible_from_seq, min_e2ee_epoch));
         }
 
         tx.commit().await?;
@@ -728,29 +751,30 @@ impl PostgresStore {
                 name: row.get("name"),
                 creator_id,
                 share_history_with_new_members: share_history,
+                current_e2ee_epoch,
                 members,
                 last_seq,
                 created_at: row.get("created_at"),
             },
-            added_visible_from_seq,
+            added_visibility,
         )))
     }
 
     /// Removes a member from a group conversation under a row lock, verifying that
     /// `actor_id` is currently a member and either leaving themselves or the current
-    /// owner (`creator_id`). If the departing member is the owner and other members
-    /// remain, ownership is automatically promoted to the smallest remaining sorted
-    /// member ID; if the last member leaves, `creator_id` is cleared to `NULL`.
+    /// owner (`creator_id`). Also purges any E2EE key envelopes addressed to the
+    /// departing member's devices in this conversation so re-joining later with
+    /// `share_history_with_new_members = false` cannot read pre-rejoin epochs.
     pub async fn remove_conversation_member(
         &self,
         conversation_id: Uuid,
         actor_id: Uuid,
         target_user_id: Uuid,
-    ) -> StorageResult<Option<Conversation>> {
+    ) -> StorageResult<Option<crate::storage::MemberRemovalResult>> {
         let mut tx = self.pool.begin().await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              WHERE id = $1
              FOR UPDATE",
@@ -826,6 +850,33 @@ impl PostgresStore {
             ));
         }
 
+        let purged_rows = sqlx::query(
+            "WITH locked AS MATERIALIZED (
+                 SELECT conversation_id, epoch, target_device_id
+                 FROM conversation_key_envelopes
+                 WHERE conversation_id = $1
+                   AND target_device_id IN (
+                       SELECT device_id FROM user_devices WHERE user_id = $2
+                   )
+                 ORDER BY conversation_id ASC, epoch ASC, target_device_id ASC
+                 FOR UPDATE
+             )
+             DELETE FROM conversation_key_envelopes e
+             USING locked l
+             WHERE e.conversation_id = l.conversation_id
+               AND e.epoch = l.epoch
+               AND e.target_device_id = l.target_device_id
+             RETURNING e.epoch, e.target_device_id",
+        )
+        .bind(conversation_id)
+        .bind(target_user_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let purged_envelopes: Vec<(i32, Uuid)> = purged_rows
+            .into_iter()
+            .map(|r| (r.get("epoch"), r.get("target_device_id")))
+            .collect();
+
         let member_rows = sqlx::query(
             "SELECT user_id FROM conversation_members
              WHERE conversation_id = $1
@@ -868,16 +919,20 @@ impl PostgresStore {
 
         tx.commit().await?;
 
-        Ok(Some(Conversation {
-            id: row.get("id"),
-            kind,
-            direct_key: row.get("direct_key"),
-            name: row.get("name"),
-            creator_id,
-            share_history_with_new_members: row.get("share_history_with_new_members"),
-            members,
-            last_seq: row.get("last_seq"),
-            created_at: row.get("created_at"),
+        Ok(Some(crate::storage::MemberRemovalResult {
+            conversation: Conversation {
+                id: row.get("id"),
+                kind,
+                direct_key: row.get("direct_key"),
+                name: row.get("name"),
+                creator_id,
+                share_history_with_new_members: row.get("share_history_with_new_members"),
+                current_e2ee_epoch: row.get("current_e2ee_epoch"),
+                members,
+                last_seq: row.get("last_seq"),
+                created_at: row.get("created_at"),
+            },
+            purged_envelopes,
         }))
     }
 
@@ -899,7 +954,7 @@ impl PostgresStore {
         let mut tx = self.pool.begin().await?;
 
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              WHERE id = $1
              FOR UPDATE",
@@ -975,6 +1030,7 @@ impl PostgresStore {
             name: updated_name,
             creator_id,
             share_history_with_new_members: updated_share,
+            current_e2ee_epoch: row.get("current_e2ee_epoch"),
             members,
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
@@ -983,7 +1039,7 @@ impl PostgresStore {
 
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              WHERE id = $1",
         )
@@ -1007,6 +1063,7 @@ impl PostgresStore {
             name: row.get("name"),
             creator_id: row.get("creator_id"),
             share_history_with_new_members: row.get("share_history_with_new_members"),
+            current_e2ee_epoch: row.get("current_e2ee_epoch"),
             members,
             last_seq: row.get("last_seq"),
             created_at: row.get("created_at"),
@@ -1015,7 +1072,7 @@ impl PostgresStore {
 
     pub async fn list_all_conversations(&self) -> StorageResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              ORDER BY created_at ASC, id ASC",
         )
@@ -1031,20 +1088,21 @@ impl PostgresStore {
     pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<(Message, Vec<Uuid>)> {
         let mut tx = self.pool.begin().await?;
 
-        let conv_exists = sqlx::query(
-            "SELECT id FROM conversations WHERE id = $1 FOR UPDATE",
+        let conv_row = sqlx::query(
+            "SELECT id, current_e2ee_epoch FROM conversations WHERE id = $1 FOR UPDATE",
         )
         .bind(new_msg.conversation_id)
         .fetch_optional(&mut *tx)
         .await?;
 
-        if conv_exists.is_none() {
+        let Some(conv_row) = conv_row else {
             tx.rollback().await?;
             return Err(StorageError::NotFound(format!(
                 "conversation '{}' not found",
                 new_msg.conversation_id
             )));
-        }
+        };
+        let current_e2ee_epoch: i32 = conv_row.get("current_e2ee_epoch");
 
         let member_rows = sqlx::query(
             "SELECT user_id FROM conversation_members
@@ -1065,6 +1123,23 @@ impl PostgresStore {
             ));
         }
 
+        if current_e2ee_epoch > 0
+            && !crate::models::is_e2ee_message_content_type(&new_msg.content_type)
+        {
+            tx.rollback().await?;
+            return Err(StorageError::E2eeRequired(
+                "this conversation has end-to-end encryption enabled; plaintext messages are not permitted".into(),
+            ));
+        }
+        if current_e2ee_epoch == 0
+            && crate::models::is_e2ee_message_content_type(&new_msg.content_type)
+        {
+            tx.rollback().await?;
+            return Err(StorageError::InvalidInput(
+                "cannot send an encrypted message before an E2EE epoch has been created for this conversation".into(),
+            ));
+        }
+
         let attachment_meta = if let Some(att_id) = new_msg.attachment_id {
             let row = sqlx::query(
                 "SELECT id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, created_at
@@ -1080,7 +1155,14 @@ impl PostgresStore {
                     "attachment '{att_id}' not found"
                 )));
             };
-            Some(row_to_attachment_meta(&row))
+            let meta = row_to_attachment_meta(&row);
+            if current_e2ee_epoch > 0 && meta.content_type != "application/octet-stream" {
+                tx.rollback().await?;
+                return Err(StorageError::E2eeRequired(
+                    "this conversation has end-to-end encryption enabled; plaintext image attachments are not permitted".into(),
+                ));
+            }
+            Some(meta)
         } else {
             None
         };
@@ -1332,7 +1414,7 @@ impl PostgresStore {
 
         let rows = sqlx::query(
             "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id, c.share_history_with_new_members,
-                    c.last_seq, c.created_at, cm.last_read_seq, cm.visible_from_seq
+                    c.current_e2ee_epoch, c.last_seq, c.created_at, cm.last_read_seq, cm.visible_from_seq
              FROM conversations c
              INNER JOIN conversation_members cm ON cm.conversation_id = c.id
              WHERE cm.user_id = $1
@@ -1385,6 +1467,7 @@ impl PostgresStore {
                 name: row.get("name"),
                 creator_id: row.get("creator_id"),
                 share_history_with_new_members: row.get("share_history_with_new_members"),
+                current_e2ee_epoch: row.get("current_e2ee_epoch"),
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),
@@ -1587,7 +1670,7 @@ impl PostgresStore {
 
     pub async fn list_all_member_visibilities(&self) -> StorageResult<Vec<MemberVisibility>> {
         let rows = sqlx::query(
-            "SELECT conversation_id, user_id, visible_from_seq
+            "SELECT conversation_id, user_id, visible_from_seq, min_e2ee_epoch
              FROM conversation_members
              ORDER BY conversation_id ASC, user_id ASC",
         )
@@ -1601,9 +1684,9 @@ impl PostgresStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> StorageResult<Vec<MemberVisibility>> {
         let rows = sqlx::query(
-            "SELECT conversation_id, user_id, visible_from_seq
+            "SELECT conversation_id, user_id, visible_from_seq, min_e2ee_epoch
              FROM conversation_members
-             WHERE visible_from_seq > 0
+             WHERE visible_from_seq > 0 OR min_e2ee_epoch > 1
              ORDER BY conversation_id ASC, user_id ASC",
         )
         .fetch_all(&mut **tx)
@@ -1685,6 +1768,7 @@ impl PostgresStore {
                 name: row.get("name"),
                 creator_id: row.get("creator_id"),
                 share_history_with_new_members: row.get("share_history_with_new_members"),
+                current_e2ee_epoch: row.get("current_e2ee_epoch"),
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),
@@ -1735,7 +1819,7 @@ impl PostgresStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> StorageResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, last_seq, created_at
+            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
              FROM conversations
              ORDER BY created_at ASC, id ASC",
         )
@@ -2152,6 +2236,7 @@ fn row_to_member_visibility(r: sqlx::postgres::PgRow) -> MemberVisibility {
         conversation_id: r.get("conversation_id"),
         user_id: r.get("user_id"),
         visible_from_seq: r.get("visible_from_seq"),
+        min_e2ee_epoch: r.get("min_e2ee_epoch"),
     }
 }
 

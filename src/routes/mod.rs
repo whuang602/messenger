@@ -2,6 +2,7 @@ mod admin;
 mod attachments;
 mod auth;
 mod conversations;
+mod e2ee;
 mod extractors;
 mod messages;
 mod rate_limit;
@@ -23,13 +24,13 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, patch, post};
+use axum::routing::{any, delete, get, patch, post, put};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::ServeFile;
 use tower_http::trace::TraceLayer;
 
 use crate::error::AppError;
-use crate::models::MAX_IMAGE_BYTES;
+use crate::models::{MAX_ENCRYPTED_BLOB_BYTES, MAX_IMAGE_BYTES};
 
 pub use admin::{AdminAuth, AdminRevokeSessionsResponse, ReencryptRequest};
 pub use auth::{
@@ -37,6 +38,10 @@ pub use auth::{
     SESSION_TTL_DAYS, SessionsListResponse, UsersListResponse, WsTicketResponse,
 };
 pub use conversations::ConversationsListResponse;
+pub use e2ee::{
+    E2eeBackupDeleteResponse, E2eeBackupResponse, E2eeBundlesResponse, E2eeDevicesResponse,
+    E2eeIdentityResponse, EnvelopesBackfillResponse, EnvelopesListResponse, EpochRotationResponse,
+};
 pub use extractors::{
     AuthContext, extract_bearer_token, extract_cookie_token, verify_cookie_csrf,
 };
@@ -48,6 +53,12 @@ pub use state::{
 /// HTTP request timeouts (mitigates slow-body Slowloris).
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Body limit for `PUT /api/v1/e2ee/backup` (2 MiB raw ciphertext ≈ 2.67 MiB base64 + JSON framing).
+const E2EE_BACKUP_HTTP_BODY_LIMIT: usize = 3 * 1024 * 1024;
+/// Body limit for `POST .../e2ee/epochs` and `POST .../e2ee/envelopes` (up to 2,048 envelopes).
+const E2EE_ENVELOPES_HTTP_BODY_LIMIT: usize = 2 * 1024 * 1024;
+/// Body limit for `POST /api/v1/messages` (accommodates 32 KiB worst-case JSON-escaped E2EE bodies).
+const MESSAGE_HTTP_BODY_LIMIT: usize = 128 * 1024;
 
 const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 const TLS_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
@@ -96,6 +107,24 @@ pub fn build_router_with_options(
         .route("/api/v1/sessions/{id}", delete(auth::revoke_session))
         .route("/api/v1/users/me", get(auth::get_me))
         .route("/api/v1/users", get(auth::list_users))
+        .route("/api/v1/e2ee/identity", put(e2ee::put_identity))
+        .route("/api/v1/e2ee/users/{id}/bundle", get(e2ee::get_user_bundle))
+        .route("/api/v1/e2ee/bundles", post(e2ee::batch_get_bundles))
+        .route(
+            "/api/v1/e2ee/devices",
+            post(e2ee::register_device).get(e2ee::list_my_devices),
+        )
+        .route(
+            "/api/v1/e2ee/devices/{device_id}",
+            get(e2ee::get_device).delete(e2ee::revoke_device),
+        )
+        .route(
+            "/api/v1/e2ee/backup",
+            put(e2ee::put_backup)
+                .layer(DefaultBodyLimit::max(E2EE_BACKUP_HTTP_BODY_LIMIT))
+                .get(e2ee::get_backup)
+                .delete(e2ee::delete_backup),
+        )
         .route(
             "/api/v1/conversations",
             get(conversations::list_conversations),
@@ -129,15 +158,34 @@ pub fn build_router_with_options(
             post(conversations::mark_conversation_read_http),
         )
         .route(
+            "/api/v1/conversations/{id}/e2ee/epochs",
+            post(e2ee::create_conversation_epoch)
+                .layer(DefaultBodyLimit::max(E2EE_ENVELOPES_HTTP_BODY_LIMIT)),
+        )
+        .route(
+            "/api/v1/conversations/{id}/e2ee/envelopes",
+            post(e2ee::backfill_conversation_envelopes)
+                .layer(DefaultBodyLimit::max(E2EE_ENVELOPES_HTTP_BODY_LIMIT))
+                .get(e2ee::list_conversation_envelopes),
+        )
+        .route(
             "/api/v1/conversations/{id}/images",
             post(attachments::upload_conversation_image)
                 .layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES + 1)),
         )
         .route(
+            "/api/v1/conversations/{id}/blobs",
+            post(attachments::upload_conversation_blob)
+                .layer(DefaultBodyLimit::max(MAX_ENCRYPTED_BLOB_BYTES + 1)),
+        )
+        .route(
             "/api/v1/attachments/{id}",
             get(attachments::download_attachment),
         )
-        .route("/api/v1/messages", post(messages::send_message_http))
+        .route(
+            "/api/v1/messages",
+            post(messages::send_message_http).layer(DefaultBodyLimit::max(MESSAGE_HTTP_BODY_LIMIT)),
+        )
         .route(
             "/api/v1/storage/validation",
             get(admin::get_storage_validation),
@@ -185,7 +233,11 @@ async fn add_request_timeout(req: Request<Body>, next: Next) -> Response {
     if path == "/ws" {
         return next.run(req).await;
     }
-    let timeout = if path.ends_with("/images") || path == "/api/v1/storage/reencrypt" {
+    let timeout = if path.ends_with("/images")
+        || path.ends_with("/blobs")
+        || path == "/api/v1/e2ee/backup"
+        || path == "/api/v1/storage/reencrypt"
+    {
         HTTP_UPLOAD_TIMEOUT
     } else {
         HTTP_REQUEST_TIMEOUT
@@ -385,6 +437,7 @@ fn build_cors_layer(allowed_origins: Option<&[String]>) -> CorsLayer {
         .allow_methods([
             Method::GET,
             Method::POST,
+            Method::PUT,
             Method::PATCH,
             Method::DELETE,
             Method::OPTIONS,

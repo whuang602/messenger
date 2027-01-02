@@ -76,6 +76,10 @@ pub struct AppState {
     pub(super) group_creations: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
     pub(super) message_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
     pub(super) attachment_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
+    pub(super) e2ee_write_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
+    pub(super) e2ee_conv_epoch_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
+    pub(super) e2ee_backup_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
+    pub(super) e2ee_bundle_rate_limits: Arc<Mutex<HashMap<Uuid, Vec<Instant>>>>,
     ws_tickets: Arc<Mutex<HashMap<String, WsTicketEntry>>>,
 }
 
@@ -144,6 +148,10 @@ impl AppState {
             group_creations: Arc::new(Mutex::new(HashMap::new())),
             message_rate_limits: Arc::new(Mutex::new(HashMap::new())),
             attachment_rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            e2ee_write_rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            e2ee_conv_epoch_rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            e2ee_backup_rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            e2ee_bundle_rate_limits: Arc::new(Mutex::new(HashMap::new())),
             ws_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -431,6 +439,31 @@ impl AppState {
                     conversation: conv.clone(),
                 },
             );
+        }
+    }
+
+    /// Broadcasts an E2EE identity or device lifecycle event to the actor's own
+    /// live sessions and to every co-member sharing at least one conversation with
+    /// the actor so peers refresh bundles immediately without polling.
+    pub(super) async fn broadcast_e2ee_peer_event(&self, actor_id: Uuid, msg: ServerWsMessage) {
+        let mut recipients = std::collections::HashSet::new();
+        recipients.insert(actor_id);
+        match self.store.list_e2ee_peer_user_ids(actor_id).await {
+            Ok(peer_ids) => {
+                for peer_id in peer_ids {
+                    recipients.insert(peer_id);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    user_id = %actor_id,
+                    error = %err,
+                    "failed to list E2EE peers for broadcast; notifying actor only"
+                );
+            }
+        }
+        for uid in recipients {
+            self.hub.send_to_user(uid, msg.clone());
         }
     }
 

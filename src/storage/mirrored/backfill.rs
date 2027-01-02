@@ -15,6 +15,10 @@ pub struct BackfillSummary {
     pub messages: usize,
     pub read_cursors: usize,
     pub attachments: usize,
+    pub e2ee_identities: usize,
+    pub e2ee_devices: usize,
+    pub e2ee_envelopes: usize,
+    pub e2ee_backups: usize,
 }
 
 impl BackfillSummary {
@@ -27,6 +31,10 @@ impl BackfillSummary {
             messages: 0,
             read_cursors: 0,
             attachments: 0,
+            e2ee_identities: 0,
+            e2ee_devices: 0,
+            e2ee_envelopes: 0,
+            e2ee_backups: 0,
         }
     }
 }
@@ -122,7 +130,11 @@ impl MirroredStore {
         match backfill_state.as_deref() {
             Some("complete") => return Ok(BackfillSummary::skipped()),
             Some("in_progress") => {
-                tracing::warn!("resuming interrupted startup backfill from postgres");
+                let purged = self.custom_db.purge_all_non_meta_keys().await?;
+                tracing::warn!(
+                    purged_keys = purged,
+                    "resuming interrupted startup backfill from postgres after purging stale partial keys"
+                );
             }
             _ => {
                 let existing_users = self.custom_db.list_users().await?;
@@ -142,6 +154,15 @@ impl MirroredStore {
         let member_visibilities = PostgresStore::list_all_member_visibilities_in_tx(&mut tx).await?;
         let first_msg_batch =
             PostgresStore::list_messages_batch_in_tx(&mut tx, None, MESSAGE_BATCH_SIZE).await?;
+        let e2ee_identities = PostgresStore::list_all_user_identities_in_tx(&mut tx).await?;
+        let e2ee_devices = PostgresStore::list_all_user_devices_in_tx(&mut tx).await?;
+        let first_env_batch = PostgresStore::list_conversation_e2ee_envelopes_batch_in_tx(
+            &mut tx,
+            None,
+            MESSAGE_BATCH_SIZE,
+        )
+        .await?;
+        let e2ee_backup_ids = PostgresStore::list_all_user_key_backup_ids_in_tx(&mut tx).await?;
 
         if users.is_empty()
             && sessions.is_empty()
@@ -150,8 +171,16 @@ impl MirroredStore {
             && first_msg_batch.is_empty()
             && read_cursors.is_empty()
             && member_visibilities.is_empty()
+            && e2ee_identities.is_empty()
+            && e2ee_devices.is_empty()
+            && first_env_batch.is_empty()
+            && e2ee_backup_ids.is_empty()
         {
             tx.commit().await?;
+            if backfill_state.as_deref() == Some("in_progress") {
+                self.custom_db.set_backfill_state("complete").await?;
+                self.custom_db.flush().await?;
+            }
             return Ok(BackfillSummary {
                 skipped: false,
                 users: 0,
@@ -160,6 +189,10 @@ impl MirroredStore {
                 messages: 0,
                 read_cursors: 0,
                 attachments: 0,
+                e2ee_identities: 0,
+                e2ee_devices: 0,
+                e2ee_envelopes: 0,
+                e2ee_backups: 0,
             });
         }
 
@@ -215,6 +248,44 @@ impl MirroredStore {
             self.custom_db.put_read_cursor(cursor.clone()).await?;
         }
 
+        for identity in &e2ee_identities {
+            self.custom_db
+                .put_user_identity(identity.clone(), Vec::new(), false)
+                .await?;
+        }
+        for device in &e2ee_devices {
+            self.custom_db.put_user_device(device.clone()).await?;
+        }
+        let mut e2ee_envelopes_count = 0usize;
+        let mut env_batch = first_env_batch;
+        while !env_batch.is_empty() {
+            let last_cursor = env_batch
+                .last()
+                .map(|e| (e.conversation_id, e.epoch, e.target_device_id));
+            let batch_len = env_batch.len();
+            e2ee_envelopes_count += batch_len;
+            self.custom_db
+                .put_conversation_e2ee_envelopes(env_batch)
+                .await?;
+            if batch_len < MESSAGE_BATCH_SIZE {
+                break;
+            }
+            env_batch = PostgresStore::list_conversation_e2ee_envelopes_batch_in_tx(
+                &mut tx,
+                last_cursor,
+                MESSAGE_BATCH_SIZE,
+            )
+            .await?;
+        }
+        let mut e2ee_backups_count = 0usize;
+        for user_id in &e2ee_backup_ids {
+            if let Some(backup) = PostgresStore::get_user_key_backup_in_tx(&mut tx, *user_id).await?
+            {
+                self.custom_db.put_user_key_backup(backup).await?;
+                e2ee_backups_count += 1;
+            }
+        }
+
         tx.commit().await?;
         self.custom_db.flush().await?;
         self.custom_db.set_backfill_state("complete").await?;
@@ -228,6 +299,10 @@ impl MirroredStore {
             messages: messages_count,
             read_cursors: read_cursors.len(),
             attachments: attachments_count,
+            e2ee_identities: e2ee_identities.len(),
+            e2ee_devices: e2ee_devices.len(),
+            e2ee_envelopes: e2ee_envelopes_count,
+            e2ee_backups: e2ee_backups_count,
         })
     }
 

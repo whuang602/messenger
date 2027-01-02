@@ -7,7 +7,8 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::hub::ConnId;
 use crate::models::{
-    ConversationKind, Message, ServerWsMessage, has_visible_message_content, utc_now_micros,
+    ConversationKind, E2EE_MESSAGE_CONTENT_TYPE, MAX_E2EE_MESSAGE_BYTES, Message, ServerWsMessage,
+    has_visible_message_content, utc_now_micros,
 };
 use crate::storage::NewMessage;
 
@@ -72,9 +73,23 @@ impl AppState {
                 "message caption cannot be whitespace or invisible characters only".into(),
             ));
         }
-        if input.body.len() > MAX_MESSAGE_BYTES {
+        let is_e2ee = input
+            .content_type
+            .as_deref()
+            .is_some_and(crate::models::is_e2ee_message_content_type);
+        if is_e2ee && !input.body.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            return Err(AppError::BadRequest(
+                "E2EE message body must contain printable ASCII characters only".into(),
+            ));
+        }
+        let max_body_bytes = if is_e2ee {
+            MAX_E2EE_MESSAGE_BYTES
+        } else {
+            MAX_MESSAGE_BYTES
+        };
+        if input.body.len() > max_body_bytes {
             return Err(AppError::BadRequest(format!(
-                "message body exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
+                "message body exceeds maximum size of {max_body_bytes} bytes"
             )));
         }
 
@@ -126,6 +141,17 @@ impl AppState {
             }
         };
 
+        if conversation.current_e2ee_epoch > 0 && !is_e2ee {
+            return Err(AppError::E2eeRequired(
+                "this conversation has end-to-end encryption enabled; plaintext messages are not permitted".into(),
+            ));
+        }
+        if conversation.current_e2ee_epoch == 0 && is_e2ee {
+            return Err(AppError::BadRequest(
+                "cannot send an encrypted message before an E2EE epoch has been created for this conversation".into(),
+            ));
+        }
+
         let attachment_meta = if let Some(att_id) = input.attachment_id {
             let meta = self
                 .store
@@ -137,6 +163,12 @@ impl AppState {
                     "you do not have permission to attach this image to this conversation".into(),
                 ));
             }
+            if conversation.current_e2ee_epoch > 0 && meta.content_type != "application/octet-stream"
+            {
+                return Err(AppError::E2eeRequired(
+                    "this conversation has end-to-end encryption enabled; plaintext image attachments are not permitted".into(),
+                ));
+            }
             Some(meta)
         } else {
             None
@@ -146,12 +178,16 @@ impl AppState {
             .as_ref()
             .map(|a| a.content_type.as_str())
             .unwrap_or("text/plain");
-        let content_type = input
-            .content_type
-            .as_deref()
-            .unwrap_or(default_ct)
-            .trim()
-            .to_string();
+        let content_type = if is_e2ee {
+            E2EE_MESSAGE_CONTENT_TYPE.to_string()
+        } else {
+            input
+                .content_type
+                .as_deref()
+                .unwrap_or(default_ct)
+                .trim()
+                .to_string()
+        };
         if content_type.is_empty()
             || content_type.len() > MAX_CONTENT_TYPE_LEN
             || !content_type

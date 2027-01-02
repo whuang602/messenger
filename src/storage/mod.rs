@@ -1,6 +1,7 @@
 pub mod custom_db;
 pub mod mirrored;
 pub mod postgres;
+mod postgres_e2ee;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -17,6 +18,9 @@ pub enum StorageError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("e2ee required: {0}")]
+    E2eeRequired(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -28,6 +32,9 @@ pub enum StorageError {
 
     #[error("insufficient storage: {0}")]
     InsufficientStorage(String),
+
+    #[error("service busy: {0}")]
+    Busy(String),
 
     #[error("postgres error: {0}")]
     Postgres(#[from] sqlx::Error),
@@ -212,7 +219,58 @@ pub struct AuditReport {
     pub messages_checked: usize,
     #[serde(default)]
     pub attachments_checked: usize,
+    #[serde(default)]
+    pub e2ee_identities_checked: usize,
+    #[serde(default)]
+    pub e2ee_devices_checked: usize,
+    #[serde(default)]
+    pub e2ee_envelopes_checked: usize,
+    #[serde(default)]
+    pub e2ee_backups_checked: usize,
     pub discrepancies: Vec<AuditDiscrepancy>,
+}
+
+/// Result of publishing or resetting a user's E2EE Root Identity public key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityUpsertResult {
+    pub identity: crate::models::UserIdentity,
+    pub created: bool,
+    pub identity_changed: bool,
+    pub revoked_devices: Vec<crate::models::UserDevice>,
+    pub evicted_device_ids: Vec<Uuid>,
+    pub evicted_envelopes: Vec<(Uuid, i32, Uuid)>,
+    pub deleted_backup: bool,
+}
+
+/// Result of registering a cross-signed E2EE device (including any pruned old revoked devices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRegisterResult {
+    pub device: crate::models::UserDevice,
+    pub evicted_device_ids: Vec<Uuid>,
+    pub evicted_envelopes: Vec<(Uuid, i32, Uuid)>,
+}
+
+/// Result of removing a member from a group conversation (including purged E2EE envelopes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRemovalResult {
+    pub conversation: crate::models::Conversation,
+    /// `(epoch, target_device_id)` envelopes purged from `conversation_key_envelopes`.
+    pub purged_envelopes: Vec<(i32, Uuid)>,
+}
+
+/// Result of atomically advancing a conversation's E2EE epoch and inserting envelopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochRotationResult {
+    pub conversation: crate::models::Conversation,
+    pub committed_members: Vec<Uuid>,
+    pub inserted_envelopes: Vec<crate::models::ConversationKeyEnvelope>,
+}
+
+/// Result of creating or updating a user's encrypted Recovery Key backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupUpsertResult {
+    pub backup: crate::models::UserKeyBackup,
+    pub created: bool,
 }
 
 /// Parameters for creating a new message in storage.
