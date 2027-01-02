@@ -284,6 +284,7 @@ pub enum MirrorWrite {
         envelopes: Vec<ConversationKeyEnvelope>,
     },
     PutConversationE2eeEnvelopes(Vec<ConversationKeyEnvelope>),
+    DeleteConversationE2eeEnvelopes(Vec<(Uuid, i32, Uuid)>),
     PutUserKeyBackup(UserKeyBackup),
     DeleteUserKeyBackup(Uuid),
 }
@@ -429,6 +430,10 @@ impl std::fmt::Debug for MirrorWrite {
                 .debug_struct("PutConversationE2eeEnvelopes")
                 .field("count", &envelopes.len())
                 .finish(),
+            MirrorWrite::DeleteConversationE2eeEnvelopes(envelopes) => f
+                .debug_struct("DeleteConversationE2eeEnvelopes")
+                .field("count", &envelopes.len())
+                .finish(),
             MirrorWrite::PutUserKeyBackup(backup) => {
                 f.debug_tuple("PutUserKeyBackup").field(backup).finish()
             }
@@ -533,6 +538,9 @@ impl MirrorWrite {
             } => ops::put_conversation_e2ee_epoch(engine, conversation, &envelopes),
             MirrorWrite::PutConversationE2eeEnvelopes(envelopes) => {
                 ops::put_conversation_e2ee_envelopes(engine, &envelopes)
+            }
+            MirrorWrite::DeleteConversationE2eeEnvelopes(envelopes) => {
+                ops::delete_conversation_e2ee_envelopes(engine, &envelopes)
             }
             MirrorWrite::PutUserKeyBackup(backup) => ops::put_user_key_backup(engine, &backup),
             MirrorWrite::DeleteUserKeyBackup(user_id) => ops::delete_user_key_backup(engine, user_id),

@@ -1,4 +1,5 @@
-use std::time::Instant;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -17,6 +18,61 @@ use super::telemetry::redacted_backup_summary;
 use super::{MirroredStore, detached};
 
 impl MirroredStore {
+    /// Closes the cross-lock mirror-enqueue race between `lock_user` (revoked-device
+    /// eviction) and `lock_conversation` (envelope writes). After `lock_user` is released,
+    /// acquires each affected conversation's lock in deterministic ascending UUID order,
+    /// confirms against PostgreSQL which candidate keys are still absent (protecting
+    /// live envelopes if an evicted `device_id` was immediately reused), and enqueues a
+    /// follow-up delete only for absent keys.
+    async fn reconcile_evicted_envelopes(
+        &self,
+        op_name: &'static str,
+        evicted_envelopes: &[(Uuid, i32, Uuid)],
+    ) {
+        if !self.mode.mirrors_writes() || evicted_envelopes.is_empty() {
+            return;
+        }
+        let mut by_conv: BTreeMap<Uuid, Vec<(Uuid, i32, Uuid)>> = BTreeMap::new();
+        for &env_key in evicted_envelopes {
+            by_conv.entry(env_key.0).or_default().push(env_key);
+        }
+        for (conv_id, conv_envelopes) in by_conv {
+            let _conv_lock = self.lock_conversation(conv_id).await;
+            let absent = match self
+                .postgres
+                .filter_absent_conversation_e2ee_envelopes(conv_id, &conv_envelopes)
+                .await
+            {
+                Ok(keys) => keys,
+                Err(err) => {
+                    tracing::warn!(
+                        operation = op_name,
+                        conversation_id = %conv_id,
+                        error = %err,
+                        "failed to check PG presence during evicted-envelope reconciliation"
+                    );
+                    continue;
+                }
+            };
+            if absent.is_empty() {
+                continue;
+            }
+            let pending = self
+                .enqueue_mirror_write(MirrorWrite::DeleteConversationE2eeEnvelopes(absent))
+                .await;
+            drop(_conv_lock);
+            if let Some(pending) = pending {
+                self.finish_mirror_write(
+                    op_name,
+                    format!("reconcile_evicted_envelopes:{conv_id}"),
+                    Duration::ZERO,
+                    pending,
+                )
+                .await;
+            }
+        }
+    }
+
     // ---- E2EE Root Identities ----
 
     pub async fn upsert_user_identity(
@@ -37,12 +93,13 @@ impl MirroredStore {
                 .await?;
             let pg_elapsed = t0.elapsed();
 
+            let evicted_envelopes = result.evicted_envelopes.clone();
             let pending = this
                 .enqueue_mirror_write(MirrorWrite::PutUserIdentity {
                     identity: result.identity.clone(),
                     revoked_devices: result.revoked_devices.clone(),
                     evicted_device_ids: result.evicted_device_ids.clone(),
-                    evicted_envelopes: result.evicted_envelopes.clone(),
+                    evicted_envelopes: evicted_envelopes.clone(),
                     delete_backup: result.deleted_backup,
                 })
                 .await;
@@ -57,6 +114,8 @@ impl MirroredStore {
                 )
                 .await;
             }
+            this.reconcile_evicted_envelopes("upsert_user_identity", &evicted_envelopes)
+                .await;
             Ok(result)
         })
         .await
@@ -96,6 +155,7 @@ impl MirroredStore {
             let reg = this.postgres.register_user_device(&device).await?;
             let pg_elapsed = t0.elapsed();
 
+            let evicted_envelopes = reg.evicted_envelopes.clone();
             let pending = this
                 .enqueue_mirror_write(MirrorWrite::PutUserDevice {
                     device: reg.device.clone(),
@@ -114,6 +174,8 @@ impl MirroredStore {
                 )
                 .await;
             }
+            this.reconcile_evicted_envelopes("register_user_device", &evicted_envelopes)
+                .await;
             Ok(reg.device)
         })
         .await
