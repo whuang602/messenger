@@ -1,7 +1,8 @@
-import { Suspense, lazy, useCallback, useEffect, useRef } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AuthView } from './components/AuthView'
 import { ChatPane } from './components/ChatPane'
 import { BrandGlyph } from './components/Icons'
+import { OverlayErrorBoundary, OverlayLoadingFallback } from './components/OverlayBoundary'
 import { Sidebar } from './components/Sidebar'
 import { useAppearance } from './hooks/useAppearance'
 import { useConversations } from './hooks/useConversations'
@@ -15,23 +16,20 @@ import type { UiMessage } from './types'
 import { hasOlderMessages, isGroupConversation } from './utils'
 import type { MessengerSocket } from './ws'
 
-const GroupInfoDrawer = lazy(() =>
-  import('./components/GroupInfoDrawer').then((m) => ({ default: m.GroupInfoDrawer })),
-)
-const GroupModal = lazy(() =>
-  import('./components/GroupModal').then((m) => ({ default: m.GroupModal })),
-)
-const ParityDrawer = lazy(() =>
-  import('./components/ParityDrawer').then((m) => ({ default: m.ParityDrawer })),
-)
-const SecurityModal = lazy(() =>
-  import('./components/SecurityModal').then((m) => ({ default: m.SecurityModal })),
-)
+const loadGroupInfoDrawer = () =>
+  import('./components/GroupInfoDrawer').then((m) => ({ default: m.GroupInfoDrawer }))
+const loadGroupModal = () =>
+  import('./components/GroupModal').then((m) => ({ default: m.GroupModal }))
+const loadParityDrawer = () =>
+  import('./components/ParityDrawer').then((m) => ({ default: m.ParityDrawer }))
+const loadSecurityModal = () =>
+  import('./components/SecurityModal').then((m) => ({ default: m.SecurityModal }))
 
 const EMPTY_MESSAGES: UiMessage[] = []
 
 export function App() {
   const appearance = useAppearance()
+  const [overlayRetryNonce, setOverlayRetryNonce] = useState(0)
   const socketRef = useRef<MessengerSocket | null>(null)
   const sessionTeardownRef = useRef<() => void>(() => {})
   const navCallbacksRef = useRef<MobileNavigationCallbacks>({
@@ -47,6 +45,21 @@ export function App() {
     trimConversationMemory: () => {},
     clearConversationMessages: () => {},
   })
+
+  const lazyOverlays = useMemo(() => {
+    // Recreate lazy wrappers when the user explicitly clicks Retry after a transient chunk fetch failure.
+    void overlayRetryNonce
+    return {
+      GroupInfoDrawer: lazy(loadGroupInfoDrawer),
+      GroupModal: lazy(loadGroupModal),
+      ParityDrawer: lazy(loadParityDrawer),
+      SecurityModal: lazy(loadSecurityModal),
+    }
+  }, [overlayRetryNonce])
+
+  const handleRetryOverlayLoad = useCallback(() => {
+    setOverlayRetryNonce((n) => n + 1)
+  }, [])
 
   const session = useSession({
     socketRef,
@@ -175,6 +188,8 @@ export function App() {
   const selectedMessages = selectedConv
     ? (msgs.messagesByConv[selectedConv.id] ?? EMPTY_MESSAGES)
     : EMPTY_MESSAGES
+  const overlayResetKey = `${nav.groupModalOpen}:${nav.groupInfoOpen}:${nav.securityModalOpen}:${nav.parityOpen}:${overlayRetryNonce}`
+  const { GroupInfoDrawer, GroupModal, ParityDrawer, SecurityModal } = lazyOverlays
 
   return (
     <div
@@ -262,54 +277,62 @@ export function App() {
         </div>
       )}
 
-      <Suspense fallback={null}>
-      {nav.groupModalOpen && (
-        <GroupModal
-          me={activeSession.user}
-          users={convs.users}
-          onRefreshDirectory={convs.handleRefreshDirectoryOnly}
-          onCreateGroup={convs.handleCreateGroup}
-          onClose={nav.handleCloseGroupModal}
-        />
-      )}
+      {nav.anyOverlayOpen && (
+        <OverlayErrorBoundary
+          resetKey={overlayResetKey}
+          onRetry={handleRetryOverlayLoad}
+          onClose={nav.handleCloseActiveOverlay}
+        >
+          <Suspense fallback={<OverlayLoadingFallback onClose={nav.handleCloseActiveOverlay} />}>
+            {nav.groupModalOpen && (
+              <GroupModal
+                me={activeSession.user}
+                users={convs.users}
+                onRefreshDirectory={convs.handleRefreshDirectoryOnly}
+                onCreateGroup={convs.handleCreateGroup}
+                onClose={nav.handleCloseGroupModal}
+              />
+            )}
 
-      {nav.groupInfoOpen && selectedConv && isGroupConversation(selectedConv) && (
-        <GroupInfoDrawer
-          key={selectedConv.id}
-          me={activeSession.user}
-          conversation={selectedConv}
-          users={convs.users}
-          usersById={convs.usersById}
-          onRefreshDirectory={convs.handleRefreshDirectoryOnly}
-          onRenameGroup={convs.handleRenameGroup}
-          onToggleShareHistory={convs.handleToggleShareHistory}
-          onAddMember={convs.handleAddGroupMember}
-          onRemoveMember={convs.handleRemoveGroupMember}
-          onClose={nav.handleCloseGroupInfo}
-        />
-      )}
+            {nav.groupInfoOpen && selectedConv && isGroupConversation(selectedConv) && (
+              <GroupInfoDrawer
+                key={selectedConv.id}
+                me={activeSession.user}
+                conversation={selectedConv}
+                users={convs.users}
+                usersById={convs.usersById}
+                onRefreshDirectory={convs.handleRefreshDirectoryOnly}
+                onRenameGroup={convs.handleRenameGroup}
+                onToggleShareHistory={convs.handleToggleShareHistory}
+                onAddMember={convs.handleAddGroupMember}
+                onRemoveMember={convs.handleRemoveGroupMember}
+                onClose={nav.handleCloseGroupInfo}
+              />
+            )}
 
-      {nav.securityModalOpen && (
-        <SecurityModal
-          me={activeSession.user}
-          api={session.api}
-          sessionToken={activeSession.token}
-          onChangePassword={session.handleChangePassword}
-          onSessionRevoked={session.handleSessionRevoked}
-          onClose={nav.handleCloseSecurity}
-        />
-      )}
+            {nav.securityModalOpen && (
+              <SecurityModal
+                me={activeSession.user}
+                api={session.api}
+                sessionToken={activeSession.token}
+                onChangePassword={session.handleChangePassword}
+                onSessionRevoked={session.handleSessionRevoked}
+                onClose={nav.handleCloseSecurity}
+              />
+            )}
 
-      {nav.parityOpen && (
-        <ParityDrawer
-          key={`${activeSession.serverUrl}:${activeSession.user.id}`}
-          open={nav.parityOpen}
-          api={session.api}
-          serverUrl={session.serverUrl}
-          onClose={nav.handleCloseParity}
-        />
+            {nav.parityOpen && (
+              <ParityDrawer
+                key={`${activeSession.serverUrl}:${activeSession.user.id}`}
+                open={nav.parityOpen}
+                api={session.api}
+                serverUrl={session.serverUrl}
+                onClose={nav.handleCloseParity}
+              />
+            )}
+          </Suspense>
+        </OverlayErrorBoundary>
       )}
-      </Suspense>
     </div>
   )
 }

@@ -28,7 +28,10 @@ const USER_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const USER_RATE_LIMIT_MAP_CAP: usize = 10_000;
 
 #[inline]
-fn prune_deque(deque: &mut VecDeque<Instant>, cutoff: Instant) {
+fn prune_deque(deque: &mut VecDeque<Instant>, cutoff: Option<Instant>) {
+    let Some(cutoff) = cutoff else {
+        return;
+    };
     while deque.front().is_some_and(|&t| t <= cutoff) {
         deque.pop_front();
     }
@@ -41,7 +44,7 @@ struct LoginBucket {
 }
 
 impl LoginBucket {
-    fn prune(&mut self, cutoff: Instant) {
+    fn prune(&mut self, cutoff: Option<Instant>) {
         prune_deque(&mut self.failures, cutoff);
     }
 
@@ -100,9 +103,9 @@ impl Drop for LoginAttemptGuard {
         if self.settled {
             return;
         }
-        let now = Instant::now();
-        let cutoff = now.checked_sub(LOGIN_FAILURE_WINDOW).unwrap_or(now);
         let mut guard = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(LOGIN_FAILURE_WINDOW);
         let ip_user_key = (self.client_ip, self.username.clone());
         convert_in_flight_to_failure(&mut guard.by_ip_user, ip_user_key, now, cutoff);
         convert_in_flight_to_failure(&mut guard.by_ip, self.client_ip, now, cutoff);
@@ -141,11 +144,9 @@ impl Drop for RegistrationInviteCheckGuard {
         if self.passed {
             return;
         }
-        let now = Instant::now();
-        let cutoff = now
-            .checked_sub(REGISTER_RATE_LIMIT_WINDOW)
-            .unwrap_or(now);
         let mut guard = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(REGISTER_RATE_LIMIT_WINDOW);
         convert_in_flight_to_failure_with_cap(
             &mut guard.invite_failures_by_ip,
             self.client_ip,
@@ -161,7 +162,7 @@ impl Drop for RegistrationInviteCheckGuard {
 /// Reserves the timestamp immediately under one mutex acquisition (preventing
 /// concurrent bursts from bypassing the window cap). Calling [`Self::commit`]
 /// keeps the slot with zero additional lock acquisitions; dropping uncommitted
-/// (e.g. on 400/403/404 validation failure) refunds the reserved slot.
+/// (e.g. on pre-DB 400 validation failure) refunds the reserved slot.
 type SlidingWindowMap = Arc<Mutex<HashMap<Uuid, VecDeque<Instant>>>>;
 
 pub(super) struct SlidingWindowSlotGuard {
@@ -198,7 +199,7 @@ impl Drop for SlidingWindowSlotGuard {
 fn check_login_bucket<K: Eq + Hash>(
     map: &mut HashMap<K, LoginBucket>,
     key: &K,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
     limit: usize,
 ) -> bool {
     if let Some(bucket) = map.get_mut(key) {
@@ -216,7 +217,7 @@ fn check_login_bucket<K: Eq + Hash>(
 fn enforce_login_map_cap_with_cap<K: Eq + Hash + Clone>(
     map: &mut HashMap<K, LoginBucket>,
     key: &K,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
     cap: usize,
 ) {
     if map.len() < cap || map.contains_key(key) {
@@ -230,12 +231,7 @@ fn enforce_login_map_cap_with_cap<K: Eq + Hash + Clone>(
     while map.len() >= cap {
         let Some(oldest_key) = map
             .iter()
-            .min_by_key(|(_, b)| {
-                (
-                    b.in_flight > 0,
-                    b.failures.back().copied().unwrap_or(cutoff),
-                )
-            })
+            .min_by_key(|(_, b)| (b.in_flight > 0, b.failures.back().copied()))
             .map(|(k, _)| k.clone())
         else {
             break;
@@ -247,7 +243,7 @@ fn enforce_login_map_cap_with_cap<K: Eq + Hash + Clone>(
 fn enforce_login_map_cap<K: Eq + Hash + Clone>(
     map: &mut HashMap<K, LoginBucket>,
     key: &K,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
 ) {
     enforce_login_map_cap_with_cap(map, key, cutoff, LOGIN_FAILURE_MAP_CAP);
 }
@@ -255,7 +251,7 @@ fn enforce_login_map_cap<K: Eq + Hash + Clone>(
 fn enforce_sliding_window_map_cap<K: Eq + Hash + Copy>(
     map: &mut HashMap<K, VecDeque<Instant>>,
     key: &K,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
     cap: usize,
 ) {
     if map.len() < cap || map.contains_key(key) {
@@ -268,7 +264,7 @@ fn enforce_sliding_window_map_cap<K: Eq + Hash + Copy>(
     while map.len() >= cap {
         let Some(oldest_key) = map
             .iter()
-            .min_by_key(|(_, ts)| ts.back().copied().unwrap_or(cutoff))
+            .min_by_key(|(_, ts)| ts.back().copied())
             .map(|(&k, _)| k)
         else {
             break;
@@ -290,7 +286,7 @@ fn convert_in_flight_to_failure_with_cap<K: Eq + Hash + Clone>(
     map: &mut HashMap<K, LoginBucket>,
     key: K,
     now: Instant,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
     cap: usize,
 ) {
     enforce_login_map_cap_with_cap(map, &key, cutoff, cap);
@@ -304,7 +300,7 @@ fn convert_in_flight_to_failure<K: Eq + Hash + Clone>(
     map: &mut HashMap<K, LoginBucket>,
     key: K,
     now: Instant,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
 ) {
     convert_in_flight_to_failure_with_cap(map, key, now, cutoff, LOGIN_FAILURE_MAP_CAP);
 }
@@ -315,13 +311,13 @@ impl AppState {
         client_ip: IpAddr,
         username: &str,
     ) -> Result<LoginAttemptGuard, AppError> {
-        let now = Instant::now();
-        let cutoff = now.checked_sub(LOGIN_FAILURE_WINDOW).unwrap_or(now);
         let ip_user_key = (client_ip, username.to_string());
         let mut guard = self
             .login_limiter
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(LOGIN_FAILURE_WINDOW);
 
         let ip_user_ok = check_login_bucket(
             &mut guard.by_ip_user,
@@ -363,14 +359,12 @@ impl AppState {
         client_ip: IpAddr,
         require_invite: bool,
     ) -> Result<Option<RegistrationInviteCheckGuard>, AppError> {
-        let now = Instant::now();
-        let cutoff = now
-            .checked_sub(REGISTER_RATE_LIMIT_WINDOW)
-            .unwrap_or(now);
         let mut guard = self
             .registration_limiter
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(REGISTER_RATE_LIMIT_WINDOW);
 
         if let Some(timestamps) = guard.attempts_by_ip.get_mut(&client_ip) {
             prune_deque(timestamps, cutoff);
@@ -443,9 +437,8 @@ impl AppState {
         if max_per_window == 0 {
             return Ok(());
         }
-        let now = Instant::now();
-        let cutoff = now.checked_sub(window).unwrap_or(now);
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let cutoff = Instant::now().checked_sub(window);
         if let Some(timestamps) = guard.get_mut(&user_id) {
             prune_deque(timestamps, cutoff);
             if timestamps.len() >= max_per_window {
@@ -468,9 +461,9 @@ impl AppState {
         if max_per_window == 0 {
             return Ok(());
         }
-        let now = Instant::now();
-        let cutoff = now.checked_sub(window).unwrap_or(now);
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(window);
         enforce_sliding_window_map_cap(&mut guard, &user_id, cutoff, USER_RATE_LIMIT_MAP_CAP);
         let entry = guard.entry(user_id).or_default();
         prune_deque(entry, cutoff);
@@ -491,9 +484,9 @@ impl AppState {
         if max_per_window == 0 {
             return Ok(SlidingWindowSlotGuard::disabled());
         }
-        let now = Instant::now();
-        let cutoff = now.checked_sub(window).unwrap_or(now);
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(window);
         enforce_sliding_window_map_cap(&mut guard, &user_id, cutoff, USER_RATE_LIMIT_MAP_CAP);
         let entry = guard.entry(user_id).or_default();
         prune_deque(entry, cutoff);

@@ -294,7 +294,9 @@ async fn serve_static_request(canonical_root: Option<Arc<PathBuf>>, req: Request
                     HeaderValue::from_static("Accept-Encoding"),
                 );
             }
-            if is_immutable_asset && resp.status().is_success() {
+            if is_immutable_asset
+                && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED)
+            {
                 resp.headers_mut().insert(
                     CACHE_CONTROL,
                     HeaderValue::from_static("public, max-age=31536000, immutable"),
@@ -310,8 +312,9 @@ async fn serve_static_request(canonical_root: Option<Arc<PathBuf>>, req: Request
 }
 
 /// Returns true iff `<canonical_target>.<ext>` exists as a regular file whose
-/// canonical path stays strictly inside `canonical_root` (blocking escaped symlinks)
-/// and `canonical_target` has a compressible web asset extension.
+/// canonical path stays strictly inside `canonical_root` (blocking escaped symlinks),
+/// whose mtime is at least as new as `canonical_target`, and `canonical_target` has
+/// a compressible web asset extension.
 fn has_safe_precompressed_sibling(
     canonical_root: &FsPath,
     canonical_target: &FsPath,
@@ -326,6 +329,9 @@ fn has_safe_precompressed_sibling(
     ) {
         return false;
     }
+    let Ok(target_mtime) = std::fs::metadata(canonical_target).and_then(|m| m.modified()) else {
+        return false;
+    };
     let mut os = canonical_target.as_os_str().to_os_string();
     os.push(".");
     os.push(ext);
@@ -333,9 +339,15 @@ fn has_safe_precompressed_sibling(
     if std::fs::symlink_metadata(&candidate).is_err() {
         return false;
     }
-    std::fs::canonicalize(&candidate)
-        .ok()
-        .is_some_and(|resolved| resolved.starts_with(canonical_root) && resolved.is_file())
+    let Ok(resolved) = std::fs::canonicalize(&candidate) else {
+        return false;
+    };
+    if !resolved.starts_with(canonical_root) || !resolved.is_file() {
+        return false;
+    }
+    std::fs::metadata(&resolved)
+        .and_then(|m| m.modified())
+        .is_ok_and(|sibling_mtime| sibling_mtime >= target_mtime)
 }
 
 fn resolve_safe_static_target(
@@ -642,5 +654,51 @@ mod tests {
             let esc_bytes = axum::body::to_bytes(resp_esc.into_body(), 1024).await.unwrap();
             assert_eq!(&esc_bytes[..], b"body { color: red; }");
         }
+
+        // 5. Conditional GET returning 304 Not Modified on /assets/* must preserve immutable Cache-Control.
+        let req_initial = Request::builder()
+            .uri("/assets/app.js")
+            .header(ACCEPT_ENCODING, "br")
+            .body(Body::empty())
+            .unwrap();
+        let resp_initial =
+            serve_static_request(Some(Arc::clone(&canonical_root)), req_initial).await;
+        let last_modified = resp_initial
+            .headers()
+            .get(axum::http::header::LAST_MODIFIED)
+            .cloned()
+            .expect("Last-Modified header on static asset");
+        let req_304 = Request::builder()
+            .uri("/assets/app.js")
+            .header(ACCEPT_ENCODING, "br")
+            .header(axum::http::header::IF_MODIFIED_SINCE, last_modified)
+            .body(Body::empty())
+            .unwrap();
+        let resp_304 = serve_static_request(Some(Arc::clone(&canonical_root)), req_304).await;
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_304.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // 6. Stale `.br` sibling older than the source asset must be ignored in favor of raw bytes.
+        let stale_js = assets.join("stale.js");
+        let stale_br = assets.join("stale.js.br");
+        std::fs::write(&stale_br, b"outdated-br-bytes").expect("write stale br");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&stale_js, b"console.log('fresh');").expect("write newer raw js");
+        let req_stale = Request::builder()
+            .uri("/assets/stale.js")
+            .header(ACCEPT_ENCODING, "br")
+            .body(Body::empty())
+            .unwrap();
+        let resp_stale = serve_static_request(Some(Arc::clone(&canonical_root)), req_stale).await;
+        assert_eq!(resp_stale.status(), StatusCode::OK);
+        assert!(
+            resp_stale.headers().get(CONTENT_ENCODING).is_none(),
+            "stale .br older than source asset must not be served"
+        );
+        let stale_bytes = axum::body::to_bytes(resp_stale.into_body(), 1024).await.unwrap();
+        assert_eq!(&stale_bytes[..], b"console.log('fresh');");
     }
 }

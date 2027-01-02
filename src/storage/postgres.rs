@@ -10,8 +10,8 @@ use crate::models::{
     utc_now_micros,
 };
 use crate::storage::{
-    AttachmentAccess, DeliveredReceipt, DeliveryUpdate, PasswordRotation, ReadCursorUpdate,
-    StorageError, StorageResult, ValidatedMessageInput,
+    AttachmentAccess, DeliveredReceipt, DeliveryUpdate, IfNoneMatch, PasswordRotation,
+    ReadCursorUpdate, StorageError, StorageResult, ValidatedMessageInput,
 };
 
 /// Name of the UNIQUE constraint PostgreSQL generates for `users.username`.
@@ -1070,15 +1070,33 @@ impl PostgresStore {
     ) -> StorageResult<(ConversationKind, Message, Vec<Uuid>)> {
         let mut tx = self.pool.begin().await?;
 
-        let conv_row =
-            sqlx::query("SELECT kind FROM conversations WHERE id = $1 FOR UPDATE")
-                .bind(input.conversation_id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let conv_row = sqlx::query(
+            "SELECT c.kind
+             FROM conversations c
+             INNER JOIN conversation_members cm
+                 ON cm.conversation_id = c.id AND cm.user_id = $2
+             WHERE c.id = $1
+             FOR UPDATE OF c",
+        )
+        .bind(input.conversation_id)
+        .bind(input.sender_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
         let Some(conv_row) = conv_row else {
             tx.rollback().await?;
-            return Err(StorageError::NotFound("conversation not found".into()));
+            // Distinguish 404 vs 403 read-only without taking any row locks.
+            let exists: Option<i32> =
+                sqlx::query_scalar("SELECT 1 FROM conversations WHERE id = $1")
+                    .bind(input.conversation_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            if exists.is_none() {
+                return Err(StorageError::NotFound("conversation not found".into()));
+            }
+            return Err(StorageError::Forbidden(
+                "you are not a member of this conversation".into(),
+            ));
         };
         let kind_str: String = conv_row.get("kind");
         let kind = ConversationKind::try_from(kind_str.as_str())
@@ -1412,46 +1430,61 @@ impl PostgresStore {
         Ok(rows.into_iter().map(row_to_message).collect())
     }
 
-    /// Idempotently marks a message delivered.
-    /// Marks a message delivered in a single round-trip without re-fetching `body` or
-    /// `attachments`. Returns `None` if the message does not exist. `newly_delivered` is
-    /// `true` only for the single call that transitions `delivered_at` from `NULL`.
+    /// Marks a message delivered in a single round-trip on the hot path without
+    /// re-fetching `body` or `attachments`. Returns `None` if the message does not
+    /// exist. `newly_delivered` is `true` only for the single call that transitions
+    /// `delivered_at` from `NULL`.
+    ///
+    /// On a concurrent race where another transaction commits `delivered_at` first,
+    /// the losing `UPDATE` updates 0 rows and falls back to a fresh `SELECT` (taking a
+    /// new `READ COMMITTED` snapshot) so the authoritative committed timestamp is always
+    /// returned rather than a stale pre-race `NULL`.
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
         delivered_at: OffsetDateTime,
     ) -> StorageResult<Option<DeliveryUpdate>> {
-        let row = sqlx::query(
-            "WITH updated AS (
-                UPDATE messages
-                SET delivered_at = $2
-                WHERE id = $1 AND delivered_at IS NULL
-                RETURNING delivered_at
-             )
-             SELECT delivered_at, TRUE AS newly_delivered
-             FROM updated
-             UNION ALL
-             SELECT delivered_at, FALSE AS newly_delivered
-             FROM messages
-             WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM updated)
-             LIMIT 1",
+        if let Some(row) = sqlx::query(
+            "UPDATE messages
+             SET delivered_at = $2
+             WHERE id = $1 AND delivered_at IS NULL
+             RETURNING conversation_id, delivered_at",
         )
         .bind(message_id)
         .bind(delivered_at)
         .fetch_optional(&self.pool)
+        .await?
+        {
+            return Ok(Some(DeliveryUpdate {
+                conversation_id: row.get("conversation_id"),
+                delivered_at: row.get("delivered_at"),
+                newly_delivered: true,
+            }));
+        }
+
+        let row = sqlx::query(
+            "SELECT conversation_id, delivered_at
+             FROM messages
+             WHERE id = $1",
+        )
+        .bind(message_id)
+        .fetch_optional(&self.pool)
         .await?;
 
         Ok(row.map(|r| DeliveryUpdate {
+            conversation_id: r.get("conversation_id"),
             delivered_at: r.get("delivered_at"),
-            newly_delivered: r.get("newly_delivered"),
+            newly_delivered: false,
         }))
     }
 
-    /// Atomically marks a batch of undelivered messages delivered in a single PostgreSQL
-    /// `UPDATE ... WHERE id = ANY($1) AND delivered_at IS NULL`, returning receipts only
-    /// for messages that actually transitioned from `NULL`.
+    /// Atomically marks a batch of undelivered messages for `recipient_id` delivered
+    /// in deterministic `ORDER BY id ASC FOR UPDATE` order (preventing lock-order
+    /// deadlocks across overlapping catch-up batches), returning receipts only for
+    /// messages that actually transitioned from `NULL`.
     pub async fn mark_messages_delivered_batch(
         &self,
+        recipient_id: Uuid,
         message_ids: &[Uuid],
         delivered_at: OffsetDateTime,
     ) -> StorageResult<Vec<DeliveredReceipt>> {
@@ -1459,24 +1492,41 @@ impl PostgresStore {
             return Ok(Vec::new());
         }
         let rows = sqlx::query(
-            "UPDATE messages
-             SET delivered_at = $2
-             WHERE id = ANY($1) AND delivered_at IS NULL
-             RETURNING id, conversation_id, sender_id, delivered_at",
+            "WITH locked AS (
+                SELECT id
+                FROM messages
+                WHERE id = ANY($1)
+                  AND recipient_id = $2
+                  AND delivered_at IS NULL
+                ORDER BY id ASC
+                FOR UPDATE
+             )
+             UPDATE messages m
+             SET delivered_at = $3
+             FROM locked l
+             WHERE m.id = l.id AND m.delivered_at IS NULL
+             RETURNING m.id, m.conversation_id, m.sender_id, m.delivered_at",
         )
         .bind(message_ids)
+        .bind(recipient_id)
         .bind(delivered_at)
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| DeliveredReceipt {
+        let mut by_id: HashMap<Uuid, DeliveredReceipt> = HashMap::with_capacity(rows.len());
+        for r in rows {
+            let receipt = DeliveredReceipt {
                 message_id: r.get("id"),
                 conversation_id: r.get("conversation_id"),
                 sender_id: r.get("sender_id"),
                 delivered_at: r.get("delivered_at"),
-            })
+            };
+            by_id.insert(receipt.message_id, receipt);
+        }
+
+        Ok(message_ids
+            .iter()
+            .filter_map(|id| by_id.remove(id))
             .collect())
     }
 
@@ -1971,14 +2021,20 @@ impl PostgresStore {
     /// pre-join group history visibility, and unlinked-uploader ownership) and conditionally
     /// fetches the binary payload in a single PostgreSQL round-trip.
     ///
-    /// When `if_none_match_sha256` matches the authorized attachment's SHA-256, `a.data`
-    /// is never de-toasted or transferred over the wire.
+    /// When `if_none_match` matches the authorized attachment's SHA-256 (or `*`), `a.data`
+    /// is never de-toasted or transferred over the wire. Authorization always runs first.
     pub async fn get_attachment_for_user(
         &self,
         attachment_id: Uuid,
         user_id: Uuid,
-        if_none_match_sha256: Option<&str>,
+        if_none_match: Option<&IfNoneMatch>,
     ) -> StorageResult<AttachmentAccess> {
+        let match_any = matches!(if_none_match, Some(IfNoneMatch::Any));
+        let match_tags: Option<&[String]> = match if_none_match {
+            Some(IfNoneMatch::Tags(tags)) => Some(tags.as_slice()),
+            _ => None,
+        };
+
         let row = sqlx::query(
             "SELECT
                 a.id, a.conversation_id, a.uploader_id, a.content_type,
@@ -1992,7 +2048,7 @@ impl PostgresStore {
                          (msg_link.max_seq IS NOT NULL AND msg_link.max_seq > cm.visible_from_seq)
                          OR (msg_link.max_seq IS NULL AND a.uploader_id = $2)
                      )
-                     AND ($3::TEXT IS NULL OR a.sha256 <> $3)
+                     AND NOT ($3::BOOL OR ($4::TEXT[] IS NOT NULL AND a.sha256 = ANY($4)))
                     THEN a.data
                     ELSE NULL
                 END AS data
@@ -2009,7 +2065,8 @@ impl PostgresStore {
         )
         .bind(attachment_id)
         .bind(user_id)
-        .bind(if_none_match_sha256)
+        .bind(match_any)
+        .bind(match_tags)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -2032,7 +2089,7 @@ impl PostgresStore {
             _ => {}
         }
 
-        if if_none_match_sha256.is_some_and(|tag| tag == meta.sha256) {
+        if if_none_match.is_some_and(|m| m.matches(&meta.sha256)) {
             return Ok(AttachmentAccess::NotModified(meta));
         }
 

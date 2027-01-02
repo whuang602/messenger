@@ -24,8 +24,15 @@ function precompressStaticAssets(): Plugin {
     configResolved(config) {
       outDir = path.resolve(config.root, config.build.outDir)
     },
-    closeBundle() {
+    writeBundle() {
       if (!fs.existsSync(outDir)) return
+      const unlinkIfExists = (filePath: string) => {
+        try {
+          fs.unlinkSync(filePath)
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+        }
+      }
       const walk = (dir: string) => {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
           const full = path.join(dir, entry.name)
@@ -33,16 +40,28 @@ function precompressStaticAssets(): Plugin {
             walk(full)
           } else if (entry.isFile() && COMPRESSIBLE_EXTS.has(path.extname(entry.name).toLowerCase())) {
             const raw = fs.readFileSync(full)
-            if (raw.length < MIN_COMPRESS_BYTES) continue
+            if (raw.length < MIN_COMPRESS_BYTES) {
+              unlinkIfExists(`${full}.br`)
+              unlinkIfExists(`${full}.gz`)
+              continue
+            }
             const br = zlib.brotliCompressSync(raw, {
               params: {
                 [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
                 [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
               },
             })
-            if (br.length < raw.length) fs.writeFileSync(`${full}.br`, br)
+            if (br.length < raw.length) {
+              fs.writeFileSync(`${full}.br`, br)
+            } else {
+              unlinkIfExists(`${full}.br`)
+            }
             const gz = zlib.gzipSync(raw, { level: 9 })
-            if (gz.length < raw.length) fs.writeFileSync(`${full}.gz`, gz)
+            if (gz.length < raw.length) {
+              fs.writeFileSync(`${full}.gz`, gz)
+            } else {
+              unlinkIfExists(`${full}.gz`)
+            }
           }
         }
       }

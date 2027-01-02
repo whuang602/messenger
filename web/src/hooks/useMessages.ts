@@ -54,6 +54,7 @@ export interface MessagesController {
   historyErrorByConv: Record<string, string>
   isConversationUpToDate: (convId: string) => boolean
   markWsConnectedEpoch: () => void
+  invalidateWsSyncedCache: () => void
   mergeIntoConversation: (convId: string, incoming: UiMessage[]) => void
   setLoadingHistory: (convId: string, loading: boolean) => void
   trimConversationMemory: (convId: string) => void
@@ -67,8 +68,8 @@ export interface MessagesController {
     opts?: { signal?: AbortSignal; markLoading?: boolean },
   ) => Promise<void>
   handleLoadOlder: () => Promise<void>
-  handleSendMessage: (body: string) => Promise<void>
-  handleSendImage: (file: File, caption: string) => Promise<void>
+  handleSendMessage: (convId: string, body: string) => Promise<void>
+  handleSendImage: (convId: string, file: File, caption: string) => Promise<void>
   getCachedAttachmentUrl: (attachmentId: string) => string | null
   retainAttachment: (attachmentId: string) => () => void
   handleFetchAttachment: (
@@ -127,6 +128,8 @@ export function useMessages({
   const historySyncTicketRef = useRef<Map<string, number>>(new Map())
   /** Conversations that have completed at least one initial newest-page history fetch. */
   const initialHistoryLoadedRef = useRef<Set<string>>(new Set())
+  /** Active conversations where the user explicitly paged older history (preserved up to 500 on live WS traffic). */
+  const explicitHistoryConvIdsRef = useRef<Set<string>>(new Set())
   /** Incremented on every WS `connected` frame so reconnects invalidate switch-skip freshness. */
   const wsEpochRef = useRef(0)
   /** Conversation id -> wsEpochRef value at which history was last synced without WS drops. */
@@ -135,6 +138,7 @@ export function useMessages({
   const attachmentCacheRef = useRef<Map<string, CachedAttachmentEntry>>(new Map())
   const attachmentCacheBytesRef = useRef(0)
   const attachmentRefCountsRef = useRef<Map<string, number>>(new Map())
+  const attachmentEvictScheduledRef = useRef(false)
   const attachmentInFlightRef = useRef<
     Map<string, Promise<{ blobUrl: string; sha256: string | null; contentType: string }>>
   >(new Map())
@@ -170,10 +174,27 @@ export function useMessages({
     }
   }, [])
 
+  // Defer LRU eviction until after all mounting/unmounting effects in the current React commit
+  // settle so an unmounting image can never revoke a sibling image's cached blob URL mid-commit.
+  const scheduleEvictUnusedAttachments = useCallback(() => {
+    if (attachmentEvictScheduledRef.current) return
+    attachmentEvictScheduledRef.current = true
+    queueMicrotask(() => {
+      attachmentEvictScheduledRef.current = false
+      evictUnusedAttachments()
+    })
+  }, [evictUnusedAttachments])
+
   const retainAttachment = useCallback(
     (attachmentId: string): (() => void) => {
       const refCounts = attachmentRefCountsRef.current
       refCounts.set(attachmentId, (refCounts.get(attachmentId) ?? 0) + 1)
+      const cache = attachmentCacheRef.current
+      const hit = cache.get(attachmentId)
+      if (hit) {
+        cache.delete(attachmentId)
+        cache.set(attachmentId, hit)
+      }
       let released = false
       return () => {
         if (released) return
@@ -183,14 +204,15 @@ export function useMessages({
           refCounts.set(attachmentId, next)
         } else {
           refCounts.delete(attachmentId)
-          evictUnusedAttachments()
+          scheduleEvictUnusedAttachments()
         }
       }
     },
-    [evictUnusedAttachments],
+    [scheduleEvictUnusedAttachments],
   )
 
   const clearAttachmentCache = useCallback(() => {
+    attachmentEvictScheduledRef.current = false
     for (const entry of attachmentCacheRef.current.values()) {
       URL.revokeObjectURL(entry.blobUrl)
     }
@@ -245,7 +267,9 @@ export function useMessages({
       const cap =
         opts?.maxPersisted ??
         (convId === selectedConvRef.current
-          ? MAX_ACTIVE_LIVE_MESSAGES_PER_CONV
+          ? explicitHistoryConvIdsRef.current.has(convId)
+            ? MAX_EXPLICIT_HISTORY_MESSAGES_PER_CONV
+            : MAX_ACTIVE_LIVE_MESSAGES_PER_CONV
           : MAX_BACKGROUND_MESSAGES_PER_CONV)
       const preview = capConversationMessages(
         mergeMessages(messagesByConvRef.current[convId] ?? [], ready),
@@ -274,6 +298,7 @@ export function useMessages({
 
   /** Trims a non-active conversation back to the newest page to keep memory tightly bounded. */
   const trimConversationMemory = useCallback((convId: string) => {
+    explicitHistoryConvIdsRef.current.delete(convId)
     const existing = messagesByConvRef.current[convId]
     if (!existing) return
     const preview = capConversationMessages(existing, MAX_BACKGROUND_MESSAGES_PER_CONV)
@@ -311,6 +336,10 @@ export function useMessages({
 
   const markWsConnectedEpoch = useCallback(() => {
     wsEpochRef.current += 1
+  }, [])
+
+  const invalidateWsSyncedCache = useCallback(() => {
+    syncedWsEpochByConvRef.current.clear()
   }, [])
 
   /**
@@ -642,7 +671,10 @@ export function useMessages({
         { beforeSeq: bounds.oldest, limit: PAGE_SIZE },
         sessionAbortRef.current.signal,
       )
-      if (epoch !== sessionEpochRef.current) return
+      if (epoch !== sessionEpochRef.current || selectedConvRef.current !== convId) return
+      if (res.messages.length > 0) {
+        explicitHistoryConvIdsRef.current.add(convId)
+      }
       mergeIntoConversation(convId, res.messages, {
         maxPersisted: MAX_EXPLICIT_HISTORY_MESSAGES_PER_CONV,
       })
@@ -764,18 +796,16 @@ export function useMessages({
   )
 
   const handleSendMessage = useCallback(
-    async (body: string) => {
-      const convId = selectedConvRef.current
+    async (convId: string, body: string) => {
       if (!convId) return
       await sendInConversation(convId, body)
     },
-    [selectedConvRef, sendInConversation],
+    [sendInConversation],
   )
 
   const handleSendImage = useCallback(
-    async (file: File, caption: string) => {
+    async (convId: string, file: File, caption: string) => {
       const current = sessionRef.current
-      const convId = selectedConvRef.current
       if (!current || !convId) return
       const epoch = sessionEpochRef.current
       try {
@@ -811,21 +841,15 @@ export function useMessages({
       handleAuthError,
       mergeIntoConversation,
       recordPersistedMessage,
-      selectedConvRef,
       sessionAbortRef,
       sessionEpochRef,
       sessionRef,
     ],
   )
 
+  // Pure read-only lookup for render; LRU touching happens in `retainAttachment` / `handleFetchAttachment`.
   const getCachedAttachmentUrl = useCallback((attachmentId: string): string | null => {
-    const cache = attachmentCacheRef.current
-    const hit = cache.get(attachmentId)
-    if (!hit) return null
-    // Touch LRU order.
-    cache.delete(attachmentId)
-    cache.set(attachmentId, hit)
-    return hit.blobUrl
+    return attachmentCacheRef.current.get(attachmentId)?.blobUrl ?? null
   }, [])
 
   const handleFetchAttachment = useCallback(
@@ -896,7 +920,7 @@ export function useMessages({
           }
           cache.set(attachmentId, entry)
           attachmentCacheBytesRef.current += bytes
-          evictUnusedAttachments()
+          scheduleEvictUnusedAttachments()
           return { blobUrl, sha256, contentType: validatedMime }
         } catch (err) {
           handleAuthError(err, epoch)
@@ -911,7 +935,14 @@ export function useMessages({
       attachmentInFlightRef.current.set(attachmentId, fetchPromise)
       return fetchPromise
     },
-    [api, evictUnusedAttachments, handleAuthError, sessionAbortRef, sessionEpochRef, sessionRef],
+    [
+      api,
+      handleAuthError,
+      scheduleEvictUnusedAttachments,
+      sessionAbortRef,
+      sessionEpochRef,
+      sessionRef,
+    ],
   )
 
   const handleRetryMessage = useCallback(
@@ -969,6 +1000,7 @@ export function useMessages({
       }
       messagesByConvRef.current = omitKey(messagesByConvRef.current, convId)
       initialHistoryLoadedRef.current.delete(convId)
+      explicitHistoryConvIdsRef.current.delete(convId)
       syncedWsEpochByConvRef.current.delete(convId)
       historySyncTicketRef.current.delete(convId)
 
@@ -988,6 +1020,7 @@ export function useMessages({
     pendingDeliveredRef.current.clear()
     historySyncTicketRef.current.clear()
     initialHistoryLoadedRef.current.clear()
+    explicitHistoryConvIdsRef.current.clear()
     syncedWsEpochByConvRef.current.clear()
     wsEpochRef.current = 0
     messagesByConvRef.current = {}
@@ -1010,6 +1043,7 @@ export function useMessages({
     historyErrorByConv,
     isConversationUpToDate,
     markWsConnectedEpoch,
+    invalidateWsSyncedCache,
     mergeIntoConversation,
     setLoadingHistory,
     trimConversationMemory,

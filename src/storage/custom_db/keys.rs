@@ -228,6 +228,10 @@ impl SeqRuns {
         self.0.is_empty()
     }
 
+    pub(super) fn max_seq(&self) -> Option<i64> {
+        self.0.last().map(|&(_, end)| end)
+    }
+
     /// Inserts `seq` into the sorted non-overlapping interval list, coalescing adjacent
     /// intervals. Returns `true` if the set changed.
     pub(super) fn insert(&mut self, seq: i64) -> bool {

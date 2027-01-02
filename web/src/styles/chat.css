@@ -283,7 +283,8 @@
   user-select: none;
 }
 
-.date-divider:first-child {
+.messages-inner > .date-divider:first-child,
+.msg-vitem[data-vidx='0'] > .date-divider:first-child {
   margin-top: 0;
 }
 
@@ -300,7 +301,8 @@
   contain: layout style;
 }
 
-.msg-row:first-child {
+.messages-inner > .msg-row:first-child,
+.msg-vitem[data-vidx='0'] > .msg-row:first-child {
   margin-top: 0;
 }
 

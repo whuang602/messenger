@@ -113,6 +113,8 @@ impl std::str::FromStr for MirrorMode {
 /// Result of marking a message delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryUpdate {
+    /// Conversation containing the message (used to order mirror writes after `PutMessage`).
+    pub conversation_id: Uuid,
     /// Authoritative delivery timestamp after the update.
     pub delivered_at: Option<OffsetDateTime>,
     /// `true` only when `delivered_at` transitioned from `NULL` to `Some` in this call.
@@ -142,6 +144,24 @@ pub struct ValidatedMessageInput {
     pub body: String,
     pub attachment_id: Option<Uuid>,
     pub created_at: OffsetDateTime,
+}
+
+/// Parsed `If-None-Match` precondition for conditional attachment downloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IfNoneMatch {
+    /// Matches any existing authorized representation (`If-None-Match: *`).
+    Any,
+    /// Matches if the representation's lowercase 64-hex SHA-256 appears in the list.
+    Tags(Vec<String>),
+}
+
+impl IfNoneMatch {
+    pub fn matches(&self, sha256: &str) -> bool {
+        match self {
+            IfNoneMatch::Any => true,
+            IfNoneMatch::Tags(tags) => tags.iter().any(|t| t == sha256),
+        }
+    }
 }
 
 /// Result of a single-query authorized attachment lookup with optional `If-None-Match`

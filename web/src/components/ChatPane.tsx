@@ -33,8 +33,8 @@ interface ChatPaneProps {
   onOpenGroupInfo: () => void
   onLoadOlder: () => Promise<void>
   onRefresh: () => Promise<void>
-  onSendMessage: (body: string) => Promise<void>
-  onSendImage: (file: File, caption: string) => Promise<void>
+  onSendMessage: (convId: string, body: string) => Promise<void>
+  onSendImage: (convId: string, file: File, caption: string) => Promise<void>
   fetchAttachment: FetchAttachmentFn
   getCachedAttachmentUrl?: GetCachedAttachmentUrlFn
   retainAttachment?: RetainAttachmentFn
@@ -98,25 +98,25 @@ export const ChatPane = memo(function ChatPane({
   }, [scrollToBottom])
 
   const handleSendMessageWithScroll = useCallback(
-    async (body: string) => {
-      if (!isNearBottomRef.current) {
+    async (targetConvId: string, body: string) => {
+      if (prevConvIdRef.current === targetConvId && !isNearBottomRef.current) {
         isNearBottomRef.current = true
         setShowJump(false)
         setForceBottomNonce((n) => n + 1)
       }
-      await onSendMessage(body)
+      await onSendMessage(targetConvId, body)
     },
     [onSendMessage],
   )
 
   const handleSendImageWithScroll = useCallback(
-    async (file: File, caption: string) => {
-      if (!isNearBottomRef.current) {
+    async (targetConvId: string, file: File, caption: string) => {
+      if (prevConvIdRef.current === targetConvId && !isNearBottomRef.current) {
         isNearBottomRef.current = true
         setShowJump(false)
         setForceBottomNonce((n) => n + 1)
       }
-      await onSendImage(file, caption)
+      await onSendImage(targetConvId, file, caption)
     },
     [onSendImage],
   )
@@ -166,34 +166,30 @@ export const ChatPane = memo(function ChatPane({
   }, [messages, convId, me.id])
 
   const handleLoadOlderClick = useCallback(async () => {
-    const el = scrollRef.current
-    const prevHeight = el?.scrollHeight ?? 0
-    const prevTop = el?.scrollTop ?? 0
+    const targetConvId = prevConvIdRef.current
     setOlderError(null)
     try {
       await onLoadOlder()
     } catch (err) {
-      setOlderError(formatUserError(err, 'Could not load older messages.'))
-      return
-    }
-    if (el) {
-      requestAnimationFrame(() => {
-        const delta = el.scrollHeight - prevHeight
-        el.scrollTop = Math.max(0, prevTop + delta)
-      })
+      if (prevConvIdRef.current === targetConvId) {
+        setOlderError(formatUserError(err, 'Could not load older messages.'))
+      }
     }
   }, [onLoadOlder])
 
   const handleRetry = useCallback(
     async (msg: UiMessage) => {
+      const targetConvId = msg.conversation_id
       setRetryingId(msg.id)
       setSendError(null)
       try {
         await onRetryMessage(msg)
       } catch (err) {
-        setSendError(formatUserError(err, 'Failed to resend message.'))
+        if (prevConvIdRef.current === targetConvId) {
+          setSendError(formatUserError(err, 'Failed to resend message.'))
+        }
       } finally {
-        setRetryingId(null)
+        setRetryingId((cur) => (cur === msg.id ? null : cur))
       }
     },
     [onRetryMessage],

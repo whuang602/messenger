@@ -339,7 +339,7 @@ impl ConnectionHub {
     ) -> usize {
         let mut encoded: Option<EncodedWsFrame> = None;
         let mut delivered = 0usize;
-        let mut stale: Vec<ConnId> = Vec::new();
+        let mut stale: Vec<(ConnId, bool)> = Vec::new();
 
         {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
@@ -377,21 +377,25 @@ impl ConnectionHub {
                 match res {
                     Ok(()) => delivered += 1,
                     Err(was_full) => {
-                        if was_full {
-                            tracing::warn!(
-                                user_id = %user_id,
-                                conn_id,
-                                "evicting slow websocket consumer (outbound buffer full)"
-                            );
-                        }
-                        stale.push(conn_id);
+                        stale.push((conn_id, was_full));
                     }
                 }
             }
         }
 
         if !stale.is_empty() {
-            self.evict_connections(user_id, &stale);
+            let mut evict_ids = Vec::with_capacity(stale.len());
+            for (conn_id, was_full) in stale {
+                if was_full {
+                    tracing::warn!(
+                        user_id = %user_id,
+                        conn_id,
+                        "evicting slow websocket consumer (outbound buffer full)"
+                    );
+                }
+                evict_ids.push(conn_id);
+            }
+            self.evict_connections(user_id, &evict_ids);
         }
 
         delivered
@@ -411,7 +415,7 @@ impl ConnectionHub {
     ) {
         let mut msg_enum: Option<ServerWsMessage> = None;
         let mut encoded: Option<EncodedWsFrame> = None;
-        let mut stale: Vec<(Uuid, ConnId)> = Vec::new();
+        let mut stale: Vec<(Uuid, ConnId, bool)> = Vec::new();
 
         {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
@@ -465,20 +469,20 @@ impl ConnectionHub {
                         }
                     };
                     if let Err(was_full) = res {
-                        if was_full {
-                            tracing::warn!(
-                                user_id = %member_id,
-                                conn_id,
-                                "evicting slow websocket consumer (outbound buffer full)"
-                            );
-                        }
-                        stale.push((member_id, conn_id));
+                        stale.push((member_id, conn_id, was_full));
                     }
                 }
             }
         }
 
-        for (user_id, conn_id) in stale {
+        for (user_id, conn_id, was_full) in stale {
+            if was_full {
+                tracing::warn!(
+                    user_id = %user_id,
+                    conn_id,
+                    "evicting slow websocket consumer (outbound buffer full)"
+                );
+            }
             self.evict_connections(user_id, &[conn_id]);
         }
     }

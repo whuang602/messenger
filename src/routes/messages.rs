@@ -68,7 +68,9 @@ impl AppState {
         input: SendMessageInput,
     ) -> Result<Message, AppError> {
         // Reserve one rate-limit slot up front in a single lock acquisition;
-        // dropping uncommitted automatically refunds the slot on 400/403/404.
+        // cheap pre-DB 400 validation errors refund on drop, whereas 403/404
+        // authorization or missing-target probes consume the slot so non-members
+        // cannot flood unlimited lock-contention attempts.
         let rate_slot = self.reserve_message_rate_limit_slot(sender_id)?;
         validate_client_msg_id(input.client_msg_id.as_deref())?;
 
@@ -97,59 +99,71 @@ impl AppState {
             .map(validate_content_type)
             .transpose()?;
 
-        let (conv_kind, mut msg, committed_members) = match (input.conversation_id, input.recipient_id)
-        {
-            (Some(conv_id), maybe_recipient) => {
-                // Validate conversation existence, membership, direct/group peer rules,
-                // and attachment ownership inside the PostgreSQL FOR UPDATE lock,
-                // eliminating pre-flight `get_conversation` and `get_attachment_meta` reads.
-                self.store
-                    .create_message(ValidatedMessageInput {
-                        id: Uuid::new_v4(),
-                        conversation_id: conv_id,
-                        sender_id,
-                        explicit_recipient_id: maybe_recipient,
-                        explicit_content_type,
-                        body: input.body,
-                        attachment_id: input.attachment_id,
-                        created_at: utc_now_micros(),
-                    })
-                    .await?
-            }
-            (None, Some(recipient_id)) => {
-                if recipient_id == sender_id {
+        let create_res: Result<(ConversationKind, Message, Vec<Uuid>), AppError> =
+            match (input.conversation_id, input.recipient_id) {
+                (Some(conv_id), maybe_recipient) => {
+                    // Validate conversation existence, membership, direct/group peer rules,
+                    // and attachment ownership inside PostgreSQL without pre-flight reads.
+                    self.store
+                        .create_message(ValidatedMessageInput {
+                            id: Uuid::new_v4(),
+                            conversation_id: conv_id,
+                            sender_id,
+                            explicit_recipient_id: maybe_recipient,
+                            explicit_content_type,
+                            body: input.body,
+                            attachment_id: input.attachment_id,
+                            created_at: utc_now_micros(),
+                        })
+                        .await
+                        .map_err(AppError::from)
+                }
+                (None, Some(recipient_id)) => {
+                    if recipient_id == sender_id {
+                        return Err(AppError::BadRequest(
+                            "cannot send a direct message to yourself".into(),
+                        ));
+                    }
+                    if self.store.get_user_by_id(recipient_id).await?.is_none() {
+                        rate_slot.commit();
+                        return Err(AppError::NotFound("recipient user not found".into()));
+                    }
+                    let conversation = self
+                        .get_or_create_direct_conversation(sender_id, recipient_id)
+                        .await?;
+                    self.store
+                        .create_message(ValidatedMessageInput {
+                            id: Uuid::new_v4(),
+                            conversation_id: conversation.id,
+                            sender_id,
+                            explicit_recipient_id: Some(recipient_id),
+                            explicit_content_type,
+                            body: input.body,
+                            attachment_id: input.attachment_id,
+                            created_at: utc_now_micros(),
+                        })
+                        .await
+                        .map_err(AppError::from)
+                }
+                (None, None) => {
                     return Err(AppError::BadRequest(
-                        "cannot send a direct message to yourself".into(),
+                        "either recipient_id or conversation_id is required".into(),
                     ));
                 }
-                if self.store.get_user_by_id(recipient_id).await?.is_none() {
-                    return Err(AppError::NotFound("recipient user not found".into()));
-                }
-                let conversation = self
-                    .get_or_create_direct_conversation(sender_id, recipient_id)
-                    .await?;
-                self.store
-                    .create_message(ValidatedMessageInput {
-                        id: Uuid::new_v4(),
-                        conversation_id: conversation.id,
-                        sender_id,
-                        explicit_recipient_id: Some(recipient_id),
-                        explicit_content_type,
-                        body: input.body,
-                        attachment_id: input.attachment_id,
-                        created_at: utc_now_micros(),
-                    })
-                    .await?
+            };
+
+        let (conv_kind, mut msg, committed_members) = match create_res {
+            Ok(ok) => {
+                rate_slot.commit();
+                ok
             }
-            (None, None) => {
-                return Err(AppError::BadRequest(
-                    "either recipient_id or conversation_id is required".into(),
-                ));
+            Err(err) => {
+                if matches!(err, AppError::Forbidden(_) | AppError::NotFound(_)) {
+                    rate_slot.commit();
+                }
+                return Err(err);
             }
         };
-
-        // Commit the rate-limit reservation now that the message is durably stored.
-        rate_slot.commit();
 
         match conv_kind {
             ConversationKind::Direct => {

@@ -1,6 +1,7 @@
 import {
   memo,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -18,6 +19,22 @@ const DRAFT_FLUSH_DELAY_MS = 200
 const MIN_COMPOSER_HEIGHT = 34
 const MAX_COMPOSER_HEIGHT = 148
 
+function countNewlines(s: string): number {
+  let count = 0
+  for (let i = 0; i < s.length; i += 1) {
+    if (s.charCodeAt(i) === 10) count += 1
+  }
+  return count
+}
+
+function isSimpleAscii(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i)
+    if (code < 32 || code > 126) return false
+  }
+  return true
+}
+
 interface MessageComposerProps {
   convId: string
   displayTitle: string
@@ -25,8 +42,8 @@ interface MessageComposerProps {
   sendError: string | null
   onSendErrorChange: (error: string | null) => void
   onDraftChange: (convId: string, value: string) => void
-  onSendMessage: (body: string) => Promise<void>
-  onSendImage: (file: File, caption: string) => Promise<void>
+  onSendMessage: (convId: string, body: string) => Promise<void>
+  onSendImage: (convId: string, file: File, caption: string) => Promise<void>
 }
 
 export const MessageComposer = memo(function MessageComposer({
@@ -39,13 +56,25 @@ export const MessageComposer = memo(function MessageComposer({
   onSendMessage,
   onSendImage,
 }: MessageComposerProps) {
+  const [trackedConvId, setTrackedConvId] = useState(convId)
   const [localDraft, setLocalDraft] = useState(draft)
   const [attachMenuOpen, setAttachMenuOpen] = useState(false)
   const [pendingAttachment, setPendingAttachment] = useState<{
     file: File
     previewUrl: string
   } | null>(null)
-  const [uploadingImage, setUploadingImage] = useState(false)
+  const [uploadingConvIds, setUploadingConvIds] = useState<ReadonlySet<string>>(() => new Set())
+
+  // Synchronously swap local draft / staged attachment during render on conversation switch
+  // so there is zero post-paint flash of the previous conversation's text or send race.
+  if (trackedConvId !== convId) {
+    setTrackedConvId(convId)
+    setLocalDraft(draft)
+    setAttachMenuOpen(false)
+    setPendingAttachment(null)
+  }
+
+  const uploadingImage = uploadingConvIds.has(convId)
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -57,30 +86,38 @@ export const MessageComposer = memo(function MessageComposer({
   const localDraftRef = useRef(localDraft)
   const onDraftChangeRef = useRef(onDraftChange)
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const flushTimerConvIdRef = useRef<string | null>(null)
   const isMultiLineRef = useRef(false)
   const prevLenRef = useRef(draft.length)
+  const prevNewlinesRef = useRef(countNewlines(draft))
   const resizeRafRef = useRef<number | null>(null)
 
   useEffect(() => {
     onDraftChangeRef.current = onDraftChange
   }, [onDraftChange])
 
-  function clearFlushTimer() {
+  function clearFlushTimer(onlyForConvId?: string) {
     if (flushTimerRef.current !== null) {
+      if (onlyForConvId !== undefined && flushTimerConvIdRef.current !== onlyForConvId) {
+        return
+      }
       clearTimeout(flushTimerRef.current)
       flushTimerRef.current = null
+      flushTimerConvIdRef.current = null
     }
   }
 
   function flushDraftNow(targetConvId: string, value: string) {
-    clearFlushTimer()
+    clearFlushTimer(targetConvId)
     onDraftChangeRef.current(targetConvId, value)
   }
 
   function scheduleDraftFlush(targetConvId: string, value: string) {
     clearFlushTimer()
+    flushTimerConvIdRef.current = targetConvId
     flushTimerRef.current = setTimeout(() => {
       flushTimerRef.current = null
+      flushTimerConvIdRef.current = null
       onDraftChangeRef.current(targetConvId, value)
     }, DRAFT_FLUSH_DELAY_MS)
   }
@@ -99,20 +136,26 @@ export const MessageComposer = memo(function MessageComposer({
     setPendingAttachment({ file, previewUrl })
   }
 
-  // Handle conversation switches without tearing down the composer DOM subtree.
-  useEffect(() => {
+  // Synchronize refs, flush pending draft of previous conversation, revoke stale previews,
+  // and reset textarea height before paint whenever `convId` changes.
+  useLayoutEffect(() => {
     if (activeConvIdRef.current !== convId) {
       const prevConvId = activeConvIdRef.current
-      if (flushTimerRef.current !== null) {
-        flushDraftNow(prevConvId, localDraftRef.current)
+      if (flushTimerRef.current !== null && flushTimerConvIdRef.current === prevConvId) {
+        clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+        flushTimerConvIdRef.current = null
+        onDraftChangeRef.current(prevConvId, localDraftRef.current)
+      }
+      if (pendingPreviewUrlRef.current) {
+        URL.revokeObjectURL(pendingPreviewUrlRef.current)
+        pendingPreviewUrlRef.current = null
       }
       activeConvIdRef.current = convId
       localDraftRef.current = draft
-      setLocalDraft(draft)
-      setAttachMenuOpen(false)
-      setPendingFile(null)
       isMultiLineRef.current = false
       prevLenRef.current = draft.length
+      prevNewlinesRef.current = countNewlines(draft)
       const ta = textareaRef.current
       if (ta) {
         ta.style.height = `${MIN_COMPOSER_HEIGHT}px`
@@ -124,9 +167,11 @@ export const MessageComposer = memo(function MessageComposer({
   useEffect(() => {
     return () => {
       if (flushTimerRef.current !== null) {
+        const timerConvId = flushTimerConvIdRef.current ?? activeConvIdRef.current
         clearTimeout(flushTimerRef.current)
         flushTimerRef.current = null
-        onDraftChangeRef.current(activeConvIdRef.current, localDraftRef.current)
+        flushTimerConvIdRef.current = null
+        onDraftChangeRef.current(timerConvId, localDraftRef.current)
       }
       if (resizeRafRef.current !== null) {
         cancelAnimationFrame(resizeRafRef.current)
@@ -159,8 +204,10 @@ export const MessageComposer = memo(function MessageComposer({
     const ta = textareaRef.current
     if (!ta) return
     const len = localDraft.length
-    const shrank = len < prevLenRef.current
+    const newlineCount = countNewlines(localDraft)
+    const shrank = len < prevLenRef.current || newlineCount < prevNewlinesRef.current
     prevLenRef.current = len
+    prevNewlinesRef.current = newlineCount
 
     if (len === 0) {
       if (isMultiLineRef.current) {
@@ -170,9 +217,9 @@ export const MessageComposer = memo(function MessageComposer({
       return
     }
 
-    const hasNewline = localDraft.includes('\n')
-    // Short single-line text never overflows even on 320px viewports: skip layout read completely.
-    if (!isMultiLineRef.current && !hasNewline && len <= 28) {
+    const hasNewline = newlineCount > 0
+    // Very short ASCII single-line text cannot overflow even on narrow 320px viewports.
+    if (!isMultiLineRef.current && !hasNewline && len <= 14 && isSimpleAscii(localDraft)) {
       return
     }
 
@@ -257,9 +304,9 @@ export const MessageComposer = memo(function MessageComposer({
   }
 
   async function submitDraft() {
-    if (uploadingImage) return
-    const targetConvId = activeConvIdRef.current
-    const body = localDraftRef.current
+    const targetConvId = convId
+    if (uploadingConvIds.has(targetConvId)) return
+    const body = activeConvIdRef.current === targetConvId ? localDraftRef.current : localDraft
     if (body.includes('\0')) {
       onSendErrorChange('Messages cannot contain NUL (\\0) characters. Remove them and try again.')
       return
@@ -273,9 +320,13 @@ export const MessageComposer = memo(function MessageComposer({
       const fileToSend = pendingAttachment.file
       const caption = body.trim() ? body : ''
       onSendErrorChange(null)
-      setUploadingImage(true)
+      setUploadingConvIds((prev) => {
+        const next = new Set(prev)
+        next.add(targetConvId)
+        return next
+      })
       try {
-        await onSendImage(fileToSend, caption)
+        await onSendImage(targetConvId, fileToSend, caption)
         if (activeConvIdRef.current === targetConvId) {
           setPendingFile(null)
           if (caption) {
@@ -287,27 +338,36 @@ export const MessageComposer = memo(function MessageComposer({
           flushDraftNow(targetConvId, '')
         }
       } catch (err) {
-        onSendErrorChange(formatUserError(err, 'Failed to send image.'))
+        if (activeConvIdRef.current === targetConvId) {
+          onSendErrorChange(formatUserError(err, 'Failed to send image.'))
+        }
       } finally {
-        setUploadingImage(false)
+        setUploadingConvIds((prev) => {
+          if (!prev.has(targetConvId)) return prev
+          const next = new Set(prev)
+          next.delete(targetConvId)
+          return next
+        })
       }
       return
     }
 
     if (!body.trim()) return
     onSendErrorChange(null)
-    localDraftRef.current = ''
-    setLocalDraft('')
+    if (activeConvIdRef.current === targetConvId) {
+      localDraftRef.current = ''
+      setLocalDraft('')
+    }
     flushDraftNow(targetConvId, '')
     try {
-      await onSendMessage(body)
+      await onSendMessage(targetConvId, body)
     } catch (err) {
       if (activeConvIdRef.current === targetConvId) {
         localDraftRef.current = body
         setLocalDraft(body)
+        onSendErrorChange(formatUserError(err, 'Failed to send message.'))
       }
       flushDraftNow(targetConvId, body)
-      onSendErrorChange(formatUserError(err, 'Failed to send message.'))
     }
   }
 

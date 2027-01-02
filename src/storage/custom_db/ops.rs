@@ -273,7 +273,10 @@ pub(super) fn migrate_legacy_unread_index_if_needed(engine: &Engine) -> StorageR
     let mut runs_by_conv: HashMap<Uuid, SeqRuns> = HashMap::new();
     let mut sender_runs: HashMap<(Uuid, Uuid), SeqRuns> = HashMap::new();
 
-    for (_, bytes) in scan_prefix(engine, b"msg:")? {
+    for key in engine.keys_with_prefix(b"msg:") {
+        let Some(bytes) = get_bytes(engine, &key)? else {
+            continue;
+        };
         let msg: Message = serde_json::from_slice(&bytes)?;
         runs_by_conv
             .entry(msg.conversation_id)
@@ -385,6 +388,10 @@ pub(super) fn put_conversation(
         if *prev == conv {
             conv_changed = false;
         }
+    } else if let Some(runs) = get_json::<_, SeqRuns>(op, &conv_seq_runs_key(conv.id))?
+        && let Some(max_seq) = runs.max_seq()
+    {
+        conv.last_seq = conv.last_seq.max(max_seq);
     }
     if conv_changed {
         op.put_json(c_key.to_vec(), &conv)?;
@@ -1106,7 +1113,7 @@ pub(crate) fn get_attachment_for_user(
     engine: &Engine,
     attachment_id: Uuid,
     user_id: Uuid,
-    if_none_match_sha256: Option<&str>,
+    if_none_match: Option<&crate::storage::IfNoneMatch>,
 ) -> StorageResult<AttachmentAccess> {
     let Some(meta) = get_json::<_, AttachmentMeta>(engine, &att_meta_key(attachment_id))? else {
         return Ok(AttachmentAccess::NotFound);
@@ -1128,7 +1135,7 @@ pub(crate) fn get_attachment_for_user(
         None if meta.uploader_id != user_id => return Ok(AttachmentAccess::UnlinkedForbidden),
         _ => {}
     }
-    if if_none_match_sha256.is_some_and(|tag| tag == meta.sha256) {
+    if if_none_match.is_some_and(|m| m.matches(&meta.sha256)) {
         return Ok(AttachmentAccess::NotModified(meta));
     }
     let Some(data) = get_bytes(engine, &att_data_key(attachment_id))? else {

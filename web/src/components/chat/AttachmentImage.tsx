@@ -46,7 +46,9 @@ export const AttachmentImage = memo(function AttachmentImage({
   }, [attachment.id, retainAttachment])
 
   useEffect(() => {
-    if (cachedUrl) return
+    // Re-check cache liveness after retainAttachment runs so an entry evicted
+    // between render and effect setup still triggers a clean re-fetch.
+    if (getCachedAttachmentUrl?.(attachment.id)) return
 
     let cancelled = false
 
@@ -75,7 +77,7 @@ export const AttachmentImage = memo(function AttachmentImage({
     return () => {
       cancelled = true
     }
-  }, [attachment.id, cachedUrl, fetchAttachment])
+  }, [attachment.id, cachedUrl, fetchAttachment, getCachedAttachmentUrl])
 
   return (
     <div className="msg-attachment">

@@ -35,10 +35,15 @@ const OVERSCAN_PX = 450
 const NEAR_BOTTOM_PX = 80
 const ROW_HEIGHT_CACHE_CAP = 2048
 
-let cachedWidthBucket = -1
+let cachedWidthBucket: number | null = null
 const rowHeightCache = new Map<string, number>()
 
-function syncRowHeightCacheWidth(widthBucket: number): void {
+function syncRowHeightCacheWidth(widthBucket: number | null): void {
+  if (widthBucket === null) return
+  if (cachedWidthBucket === null) {
+    cachedWidthBucket = widthBucket
+    return
+  }
   if (cachedWidthBucket !== widthBucket) {
     rowHeightCache.clear()
     cachedWidthBucket = widthBucket
@@ -71,15 +76,33 @@ interface RowDescriptor {
   timeLabel: string
 }
 
-function estimateRowHeight(r: RowDescriptor, showSenderHeader: boolean): number {
-  let h = 46
+function estimateRowHeight(
+  r: RowDescriptor,
+  showSenderHeader: boolean,
+  containerWidthPx: number,
+): number {
+  let h = 42
   if (r.groupGap) h += 11
   if (r.showDateDivider) h += 36
   if (r.showMeta) h += 19
   if (showSenderHeader) h += 22
   if (r.msg.attachment) h += 220
-  if (r.msg.body.length > 70) {
-    h += Math.min(200, Math.floor(r.msg.body.length / 65) * 21)
+  const body = r.msg.body
+  if (body.length > 0) {
+    const bubbleWidth = Math.min(540, Math.max(220, containerWidthPx * 0.72))
+    const charsPerLine = Math.max(18, Math.floor((bubbleWidth - 28) / 8))
+    let lines = 0
+    let lineStart = 0
+    for (let i = 0; i <= body.length; i += 1) {
+      if (i === body.length || body.charCodeAt(i) === 10) {
+        const segLen = i - lineStart
+        lines += Math.max(1, Math.ceil(segLen / charsPerLine))
+        lineStart = i + 1
+      }
+    }
+    if (lines > 1) {
+      h += (lines - 1) * 21
+    }
   }
   return h
 }
@@ -364,7 +387,8 @@ export const MessageList = memo(function MessageList({
     return out
   }, [messages])
 
-  const [widthBucket, setWidthBucket] = useState(50)
+  const [widthBucket, setWidthBucket] = useState<number | null>(null)
+  const [heightRev, setHeightRev] = useState(0)
   const [windowRange, setWindowRange] = useState<VirtualWindowState>({
     anchorKey: '',
     start: 0,
@@ -391,13 +415,16 @@ export const MessageList = memo(function MessageList({
     }
   }
 
-  // Prefix-sum vertical layout table built only when virtualized (zero string allocations).
+  // Prefix-sum vertical layout table rebuilt whenever rows, viewport width, or measured
+  // row heights change (zero per-row string allocations; MessageRow is memoized).
   const layout = useMemo(() => {
+    void heightRev
     const len = rows.length
     if (!virtualized) {
       return { offsets: new Float64Array(0), totalHeight: 0 }
     }
     syncRowHeightCacheWidth(widthBucket)
+    const containerWidthPx = widthBucket !== null ? widthBucket * 16 : 720
     const offsets = new Float64Array(len + 1)
     let acc = 0
     for (let i = 0; i < len; i += 1) {
@@ -409,20 +436,29 @@ export const MessageList = memo(function MessageList({
       } else {
         const outgoing = r.msg.sender_id === meId
         const showSenderHeader = isGroup && !outgoing && !r.groupedPrev
-        acc += estimateRowHeight(r, showSenderHeader)
+        acc += estimateRowHeight(r, showSenderHeader, containerWidthPx)
       }
     }
     offsets[len] = acc
     return { offsets, totalHeight: acc }
-  }, [rows, virtualized, meId, isGroup, widthBucket])
+  }, [rows, virtualized, meId, isGroup, widthBucket, heightRev])
 
   const offsetsRef = useRef(layout.offsets)
   const rowCountRef = useRef(rows.length)
   const listStartRef = useRef<HTMLDivElement | null>(null)
   const scrollRafRef = useRef<number | null>(null)
   const itemObserverRef = useRef<ResizeObserver | null>(null)
+  const mountedVItemsRef = useRef<Set<HTMLDivElement>>(new Set())
+  const pendingPrependScrollTopRef = useRef<number | null>(null)
+  const prevSnapshotRef = useRef<{
+    anchorKey: string
+    firstKey: string | null
+    count: number
+    scrollHeight: number
+  }>({ anchorKey: '', firstKey: null, count: 0, scrollHeight: 0 })
 
-  useEffect(() => {
+  // Keep layout refs synchronized before paint so ResizeObserver and scroll handlers never read stale offsets.
+  useLayoutEffect(() => {
     offsetsRef.current = layout.offsets
     rowCountRef.current = rows.length
   }, [layout.offsets, rows.length])
@@ -442,8 +478,8 @@ export const MessageList = memo(function MessageList({
     return () => ro.disconnect()
   }, [scrollRef])
 
-  // Single shared ResizeObserver records exact heights into the LRU cache for off-screen spacers
-  // without triggering redundant React re-renders for already-mounted in-window rows.
+  // Single shared ResizeObserver records exact heights into the LRU cache and coalesces a
+  // layout-offsets sync whenever any mounted row diverges from the stored prefix-sum table.
   useEffect(() => {
     if (typeof ResizeObserver === 'undefined') return
     const ro = new ResizeObserver((entries) => {
@@ -457,6 +493,7 @@ export const MessageList = memo(function MessageList({
         : true
 
       let deltaAboveViewport = 0
+      let offsetsDiverged = false
       for (const entry of entries) {
         const target = entry.target as HTMLElement
         const vkey = target.dataset.vkey
@@ -466,15 +503,22 @@ export const MessageList = memo(function MessageList({
             ? entry.borderBoxSize[0].blockSize
             : target.offsetHeight
         if (!(measured > 0)) continue
-        const prev = getCachedRowHeight(vkey)
-        if (prev !== undefined && Math.abs(measured - prev) < 1) continue
         const vidx = Number(target.dataset.vidx)
-        const baseline =
-          prev ??
-          (Number.isFinite(vidx) && vidx >= 0 && vidx + 1 < offsets.length
+        const storedOffsetHeight =
+          Number.isFinite(vidx) && vidx >= 0 && vidx + 1 < offsets.length
             ? offsets[vidx + 1] - offsets[vidx]
-            : measured)
+            : undefined
+        const prev = getCachedRowHeight(vkey)
+        const cacheChanged = prev === undefined || Math.abs(measured - prev) >= 1
+        const offsetChanged =
+          storedOffsetHeight !== undefined && Math.abs(measured - storedOffsetHeight) >= 1
+        if (!cacheChanged && !offsetChanged) continue
+
+        const baseline = storedOffsetHeight ?? prev ?? measured
         setCachedRowHeight(vkey, measured)
+        if (offsetChanged) {
+          offsetsDiverged = true
+        }
         if (!pinnedBottom && Number.isFinite(vidx) && vidx >= 0 && vidx < offsets.length) {
           const rowTop = listOrigin + offsets[vidx]
           if (rowTop < scrollTop && Math.abs(measured - baseline) >= 1) {
@@ -486,8 +530,15 @@ export const MessageList = memo(function MessageList({
       if (scrollEl && !pinnedBottom && deltaAboveViewport !== 0) {
         scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + deltaAboveViewport)
       }
+      if (offsetsDiverged) {
+        setHeightRev((r) => r + 1)
+      }
     })
     itemObserverRef.current = ro
+    // Observe every row that already mounted during layout commit before this effect ran.
+    for (const node of mountedVItemsRef.current) {
+      ro.observe(node)
+    }
     return () => {
       ro.disconnect()
       itemObserverRef.current = null
@@ -503,23 +554,81 @@ export const MessageList = memo(function MessageList({
     }
   }, [bottomAnchorKey])
 
-  // Re-pin scrollTop after the bottom virtualized slice mounts so real DOM heights
-  // (rather than off-screen estimates) determine the final bottom scroll position.
+  // Synchronously handle older-message prepends (shifting virtualized indices + scrollTop
+  // before paint with zero flash) and bottom-anchoring re-pins in a single ordered layout pass.
   useLayoutEffect(() => {
-    if (!virtualized || !isBottomAnchored) return
     const el = scrollRef.current
-    if (el) {
+    const prev = prevSnapshotRef.current
+    const firstKey = rows.length > 0 ? rows[0].key : null
+    const sameVisit = prev.anchorKey === bottomAnchorKey
+    let handledPrepend = false
+
+    if (
+      el &&
+      sameVisit &&
+      prev.firstKey !== null &&
+      firstKey !== null &&
+      firstKey !== prev.firstKey &&
+      rows.length > prev.count
+    ) {
+      const shiftedIdx = rows.findIndex((r) => r.key === prev.firstKey)
+      if (shiftedIdx > 0) {
+        handledPrepend = true
+        if (virtualized) {
+          const deltaPx = layout.offsets[shiftedIdx]
+          const nextScrollTop = Math.max(0, el.scrollTop + deltaPx)
+          pendingPrependScrollTopRef.current = nextScrollTop
+          el.scrollTop = nextScrollTop
+          const listOrigin = listStartRef.current ? listStartRef.current.offsetTop : 96
+          const relTop = nextScrollTop - listOrigin
+          const nextStart = findStartIndex(layout.offsets, rows.length, relTop - OVERSCAN_PX)
+          const nextEnd = findEndIndex(
+            layout.offsets,
+            rows.length,
+            relTop + el.clientHeight + OVERSCAN_PX,
+          )
+          setWindowRange({
+            anchorKey: bottomAnchorKey,
+            start: nextStart,
+            end: nextEnd,
+            atBottom: false,
+          })
+        } else {
+          const deltaPx = el.scrollHeight - prev.scrollHeight
+          if (deltaPx > 0) {
+            el.scrollTop = Math.max(0, el.scrollTop + deltaPx)
+          }
+        }
+      }
+    } else if (el && sameVisit && pendingPrependScrollTopRef.current !== null) {
+      el.scrollTop = pendingPrependScrollTopRef.current
+      pendingPrependScrollTopRef.current = null
+      handledPrepend = true
+    } else if (!sameVisit) {
+      pendingPrependScrollTopRef.current = null
+    }
+
+    if (!handledPrepend && el && virtualized && isBottomAnchored) {
       el.scrollTop = el.scrollHeight
     }
-  }, [virtualized, isBottomAnchored, bottomAnchorKey, startIdx, endIdx, rows.length, scrollRef])
 
-  // React 19 ref cleanup automatically unobserves each virtualized row on unmount (O(1)).
+    prevSnapshotRef.current = {
+      anchorKey: bottomAnchorKey,
+      firstKey,
+      count: rows.length,
+      scrollHeight: el?.scrollHeight ?? 0,
+    }
+  }, [bottomAnchorKey, isBottomAnchored, layout.offsets, rows, scrollRef, startIdx, endIdx, virtualized])
+
+  // Track mounted virtualized rows in a Set ref so both initial mount and React 19 StrictMode
+  // replays are always observed cleanly with O(1) cleanup on unmount.
   const handleVItemRef = useCallback((node: HTMLDivElement | null) => {
-    const ro = itemObserverRef.current
-    if (!node || !ro) return
-    ro.observe(node)
+    if (!node) return
+    mountedVItemsRef.current.add(node)
+    itemObserverRef.current?.observe(node)
     return () => {
-      ro.unobserve(node)
+      mountedVItemsRef.current.delete(node)
+      itemObserverRef.current?.unobserve(node)
     }
   }, [])
 

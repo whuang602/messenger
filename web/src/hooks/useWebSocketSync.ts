@@ -152,6 +152,7 @@ export function useWebSocketSync({
   const {
     messagesByConvRef,
     markWsConnectedEpoch,
+    invalidateWsSyncedCache,
     mergeIntoConversation,
     markFailed,
     clearAckTimer,
@@ -206,11 +207,18 @@ export function useWebSocketSync({
   const resync = useCallback(() => {
     const current = sessionRef.current
     if (!current) return
+    invalidateWsSyncedCache()
     lastResyncAtRef.current = Date.now()
     void refreshDirectoryAndConversations(current.token)
     const convId = selectedConvRef.current
     if (convId) void syncConversation(convId, current.token)
-  }, [refreshDirectoryAndConversations, selectedConvRef, sessionRef, syncConversation])
+  }, [
+    invalidateWsSyncedCache,
+    refreshDirectoryAndConversations,
+    selectedConvRef,
+    sessionRef,
+    syncConversation,
+  ])
 
   const handleWsFrame = useCallback(
     (frame: ServerWsMessage) => {
@@ -337,12 +345,13 @@ export function useWebSocketSync({
     (wasManual: boolean, epoch: number) => {
       if (wasManual || epoch !== sessionEpochRef.current) return
 
+      invalidateWsSyncedCache()
       // Anything still awaiting an ack will never get one on this connection.
       failAllPendingAcks('Connection lost before the server confirmed this message.')
 
       getProbeCoordinator().handleDisconnect(epoch)
     },
-    [failAllPendingAcks, getProbeCoordinator, sessionEpochRef],
+    [failAllPendingAcks, getProbeCoordinator, invalidateWsSyncedCache, sessionEpochRef],
   )
 
   const handleSocketDisconnectRef = useRef(handleSocketDisconnect)

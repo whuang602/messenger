@@ -1449,7 +1449,12 @@ fn worker_loop(
                 while group.len() < MAX_GROUP_COMMIT_OPS && total_bytes < MAX_GROUP_COMMIT_BYTES {
                     match rx.try_recv() {
                         Ok(Command::Write(w, r)) if w.is_group_eligible() => {
-                            total_bytes = total_bytes.saturating_add(w.estimated_bytes());
+                            let w_bytes = w.estimated_bytes();
+                            if total_bytes.saturating_add(w_bytes) > MAX_GROUP_COMMIT_BYTES {
+                                pending_cmd = Some(Command::Write(w, r));
+                                break;
+                            }
+                            total_bytes = total_bytes.saturating_add(w_bytes);
                             group.push((w, r));
                         }
                         Ok(other) => {
@@ -1463,6 +1468,7 @@ fn worker_loop(
                 let started = Instant::now();
                 let mut batch = GroupCommitBatch::new(&engine);
                 let mut ready_replies = Vec::with_capacity(group.len());
+                let mut deferred_err_replies = Vec::new();
                 for (write, reply) in group {
                     let op_started = Instant::now();
                     let mut op = batch.begin_op();
@@ -1480,7 +1486,7 @@ fn worker_loop(
                             ready_replies.push((reply, outcome));
                         }
                         Ok(Err(err)) => {
-                            let _ = reply.send((Err(err), op_started.elapsed()));
+                            deferred_err_replies.push((reply, err, op_started.elapsed()));
                         }
                         Err(_) => {
                             tracing::error!("db-engine write op panicked; worker continues");
@@ -1507,13 +1513,21 @@ fn worker_loop(
                             maybe_auto_compact(&engine, &compactions, &mut auto_compact);
                         }
                         Err(err) => {
-                            let msg = err.to_string();
                             for (reply, _) in ready_replies {
-                                let _ =
-                                    reply.send((Err(StorageError::CustomDb(msg.clone())), elapsed));
+                                let cloned = match &err {
+                                    StorageError::CustomDb(inner) => {
+                                        StorageError::CustomDb(inner.clone())
+                                    }
+                                    StorageError::Join(inner) => StorageError::Join(inner.clone()),
+                                    other => StorageError::CustomDb(other.to_string()),
+                                };
+                                let _ = reply.send((Err(cloned), elapsed));
                             }
                         }
                     }
+                }
+                for (reply, err, op_elapsed) in deferred_err_replies {
+                    let _ = reply.send((Err(err), op_elapsed));
                 }
             }
             Command::Job(job) => {
@@ -1697,5 +1711,251 @@ mod tests {
         let reopened =
             CustomDbStore::open(&db_path).expect("reopen immediately after shutdown must succeed");
         reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_unread_index_migration_rebuilds_rle_and_removes_legacy_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_unread.db");
+
+        let alice = User {
+            id: Uuid::new_v4(),
+            username: "mig_alice".into(),
+            created_at: crate::models::utc_now_micros(),
+        };
+        let bob = User {
+            id: Uuid::new_v4(),
+            username: "mig_bob".into(),
+            created_at: crate::models::utc_now_micros(),
+        };
+        let mut members = vec![alice.id, bob.id];
+        members.sort();
+        let conv = Conversation {
+            id: Uuid::new_v4(),
+            kind: crate::models::ConversationKind::Direct,
+            direct_key: Some(crate::models::direct_conversation_key(alice.id, bob.id)),
+            name: None,
+            creator_id: None,
+            share_history_with_new_members: false,
+            members,
+            last_seq: 3,
+            created_at: crate::models::utc_now_micros(),
+        };
+        let msgs = [
+            (1i64, alice.id, Some(bob.id)),
+            (2i64, bob.id, Some(alice.id)),
+            (3i64, alice.id, Some(bob.id)),
+        ]
+        .map(|(seq, sender_id, recipient_id)| Message {
+            id: Uuid::new_v4(),
+            conversation_id: conv.id,
+            seq,
+            sender_id,
+            recipient_id,
+            content_type: "text/plain".into(),
+            body: format!("msg {seq}"),
+            attachment: None,
+            created_at: crate::models::utc_now_micros(),
+            delivered_at: None,
+        });
+        let bob_cursor = ReadCursor {
+            conversation_id: conv.id,
+            user_id: bob.id,
+            last_read_seq: 1,
+        };
+
+        // Write a pre-RLE database snapshot containing legacy `conv_unread_seqs:` keys
+        // and NO `conv_seq_runs:` or `conv_sender_seqs:` entries.
+        {
+            let engine = Engine::open(&db_path).expect("open raw engine");
+            let mut batch = WriteBatch::new();
+            batch.set(
+                keys::user_key(alice.id).as_bytes(),
+                serde_json::to_vec(&alice).unwrap(),
+            );
+            batch.set(
+                keys::user_key(bob.id).as_bytes(),
+                serde_json::to_vec(&bob).unwrap(),
+            );
+            batch.set(
+                keys::conv_key(conv.id).as_bytes(),
+                serde_json::to_vec(&conv).unwrap(),
+            );
+            batch.set(
+                keys::user_convs_key(alice.id).as_bytes(),
+                serde_json::to_vec(&vec![conv.id]).unwrap(),
+            );
+            batch.set(
+                keys::user_convs_key(bob.id).as_bytes(),
+                serde_json::to_vec(&vec![conv.id]).unwrap(),
+            );
+            for m in &msgs {
+                batch.set(
+                    keys::msg_key(m.id).as_bytes(),
+                    serde_json::to_vec(m).unwrap(),
+                );
+                batch.set(
+                    keys::conv_msg_key(conv.id, m.seq).as_bytes(),
+                    m.id.to_string().as_bytes(),
+                );
+            }
+            batch.set(
+                keys::read_cursor_key(conv.id, bob.id).as_bytes(),
+                serde_json::to_vec(&bob_cursor).unwrap(),
+            );
+            batch.set(
+                format!("conv_unread_seqs:{}:{}", conv.id, bob.id).as_bytes(),
+                b"[1,3]",
+            );
+            batch.set(
+                format!("conv_unread_seqs:{}:{}", conv.id, alice.id).as_bytes(),
+                b"[2]",
+            );
+            engine.write_batch(&batch).expect("seed legacy db");
+        }
+
+        // Opening via CustomDbStore triggers one-time streaming migration.
+        let store = CustomDbStore::open(&db_path).expect("open migrated store");
+        let (legacy_left, seq_runs_present) = store
+            .read_timed(|engine| {
+                let legacy_left = engine.keys_with_prefix(b"conv_unread_seqs:").len();
+                let seq_runs_present = !engine.keys_with_prefix(b"conv_seq_runs:").is_empty();
+                Ok((legacy_left, seq_runs_present))
+            })
+            .await
+            .0
+            .unwrap();
+        assert_eq!(legacy_left, 0, "legacy conv_unread_seqs keys must be removed");
+        assert!(seq_runs_present, "conv_seq_runs must be populated");
+
+        // Bob read seq 1, sent seq 2, and has seq 3 unread from Alice -> unread_count == 1.
+        let bob_summaries = store
+            .list_user_conversation_summaries(bob.id)
+            .await
+            .unwrap();
+        assert_eq!(bob_summaries.len(), 1);
+        assert_eq!(bob_summaries[0].unread_count, 1);
+
+        // Alice read 0, sent seq 1 & 3, and has seq 2 unread from Bob -> unread_count == 1.
+        let alice_summaries = store
+            .list_user_conversation_summaries(alice.id)
+            .await
+            .unwrap();
+        assert_eq!(alice_summaries.len(), 1);
+        assert_eq!(alice_summaries[0].unread_count, 1);
+
+        store.shutdown().await;
+    }
+
+    #[test]
+    fn group_commit_batch_rmw_visibility_and_error_isolation() {
+        use keys::KvReader;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("group_rmw.db");
+        let engine = Engine::open(&db_path).expect("open raw engine");
+
+        let mut group = GroupCommitBatch::new(&engine);
+
+        // Op 1 writes k1 = "v1" and k2 = "v2".
+        let mut op1 = group.begin_op();
+        op1.set(b"k1".to_vec(), b"v1".to_vec());
+        op1.set(b"k2".to_vec(), b"v2".to_vec());
+        let local1 = op1.into_local();
+        group.absorb(local1);
+
+        // Op 2 reads uncommitted k1 from Op 1, updates k1 -> "v1-updated", and deletes k2.
+        let mut op2 = group.begin_op();
+        assert_eq!(op2.get_raw(b"k1").unwrap(), Some(b"v1".to_vec()));
+        op2.set(b"k1".to_vec(), b"v1-updated".to_vec());
+        op2.delete(b"k2".to_vec());
+        assert_eq!(op2.get_raw(b"k2").unwrap(), None);
+        let local2 = op2.into_local();
+        group.absorb(local2);
+
+        // Op 3 mutates k1 and writes k3, then aborts without calling `group.absorb`.
+        let mut op3 = group.begin_op();
+        op3.set(b"k1".to_vec(), b"corrupted".to_vec());
+        op3.set(b"k3".to_vec(), b"leaked".to_vec());
+        assert_eq!(op3.get_raw(b"k1").unwrap(), Some(b"corrupted".to_vec()));
+        drop(op3);
+
+        group.commit().expect("commit group batch");
+
+        assert_eq!(engine.get(b"k1").unwrap(), Some(b"v1-updated".to_vec()));
+        assert_eq!(engine.get(b"k2").unwrap(), None);
+        assert_eq!(engine.get(b"k3").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn mark_delivered_batch_partial_missing_commits_healthy_and_preserves_seq_runs_last_seq() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("partial_batch.db");
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+
+        let alice_id = Uuid::new_v4();
+        let bob_id = Uuid::new_v4();
+        let conv_id = Uuid::new_v4();
+        let msg = Message {
+            id: Uuid::new_v4(),
+            conversation_id: conv_id,
+            seq: 5,
+            sender_id: alice_id,
+            recipient_id: Some(bob_id),
+            content_type: "text/plain".into(),
+            body: "hello".into(),
+            attachment: None,
+            created_at: crate::models::utc_now_micros(),
+            delivered_at: None,
+        };
+
+        // Put message before conversation exists -> creates `conv_seq_runs` with max_seq = 5.
+        store.put_message(msg.clone()).await.unwrap();
+
+        // Putting conversation with `last_seq = 0` when `conv:{id}` is absent must preserve
+        // `last_seq = 5` from `conv_seq_runs`.
+        let mut members = vec![alice_id, bob_id];
+        members.sort();
+        let conv = Conversation {
+            id: conv_id,
+            kind: crate::models::ConversationKind::Direct,
+            direct_key: Some(crate::models::direct_conversation_key(alice_id, bob_id)),
+            name: None,
+            creator_id: None,
+            share_history_with_new_members: false,
+            members,
+            last_seq: 0,
+            created_at: crate::models::utc_now_micros(),
+        };
+        store.put_conversation(conv).await.unwrap();
+        let stored_conv = store.get_conversation(conv_id).await.unwrap().unwrap();
+        assert_eq!(stored_conv.last_seq, 5);
+
+        // Partial missing IDs in MarkDeliveredBatch: healthy message commits AND NotFound is reported.
+        let missing_id = Uuid::new_v4();
+        let delivered_at = crate::models::utc_now_micros();
+        let res = store
+            .write(MirrorWrite::MarkDeliveredBatch(vec![
+                (msg.id, delivered_at),
+                (missing_id, delivered_at),
+            ]))
+            .await;
+        assert!(
+            matches!(res, Err(StorageError::NotFound(_))),
+            "expected NotFound for missing message id, got {res:?}"
+        );
+
+        let updated = store.get_message(msg.id).await.unwrap().unwrap();
+        assert_eq!(
+            updated.delivered_at,
+            Some(delivered_at),
+            "healthy message in partial-missing batch must still be committed"
+        );
+        assert!(
+            store.list_undelivered_messages(bob_id).await.unwrap().is_empty(),
+            "undelivered queue entry for healthy message must be removed"
+        );
+
+        store.shutdown().await;
     }
 }

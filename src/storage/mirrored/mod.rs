@@ -6,7 +6,7 @@ mod telemetry;
 pub use backfill::BackfillSummary;
 pub use telemetry::{MAX_AUDIT_DISCREPANCIES, MAX_SNAPSHOT_BYTES, redact_token, sanitize_value};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ use crate::storage::custom_db::{CustomDbStore, MirrorWrite, PendingWrite, ops};
 use crate::storage::postgres::PostgresStore;
 use crate::storage::{
     AttachmentAccess, DeliveredReceipt, DeliveryUpdate, DiscrepancyEvent, DiscrepancyKind,
-    MirrorMode, PasswordRotation, ReadCursorUpdate, StorageError, StorageResult,
+    IfNoneMatch, MirrorMode, PasswordRotation, ReadCursorUpdate, StorageError, StorageResult,
     ValidatedMessageInput, ValidationStats,
 };
 
@@ -850,7 +850,8 @@ impl MirroredStore {
     }
 
     /// Monotonically advances `user_id`'s read cursor in `conversation_id` (clamped to
-    /// `conversation.last_seq`). Only strictly advancing updates are mirrored into `db-engine`.
+    /// `conversation.last_seq`). Only strictly advancing updates acquire the conversation
+    /// mirror lock and mirror into `db-engine`, so non-members and no-ops contend on zero locks.
     pub async fn mark_conversation_read(
         &self,
         conversation_id: Uuid,
@@ -859,7 +860,6 @@ impl MirroredStore {
     ) -> StorageResult<Option<ReadCursorUpdate>> {
         let this = self.clone();
         detached(async move {
-            let conv_guard = this.lock_conversation(conversation_id).await;
             let t0 = Instant::now();
             let update = this
                 .postgres
@@ -869,12 +869,15 @@ impl MirroredStore {
 
             let pending = match update.as_ref() {
                 Some(u) if u.advanced => {
-                    this.enqueue_mirror_write(MirrorWrite::PutReadCursor(u.cursor.clone()))
-                        .await
+                    let conv_guard = this.lock_conversation(conversation_id).await;
+                    let pending = this
+                        .enqueue_mirror_write(MirrorWrite::PutReadCursor(u.cursor.clone()))
+                        .await;
+                    drop(conv_guard);
+                    pending
                 }
                 _ => None,
             };
-            drop(conv_guard);
 
             if let Some(pending) = pending {
                 this.finish_mirror_write(
@@ -1060,8 +1063,9 @@ impl MirroredStore {
 
     /// Marks a message delivered. `newly_delivered` is `true` only for the call that
     /// actually transitioned `delivered_at` from `NULL`; only that transition is
-    /// mirrored into `db-engine` (repeat calls are no-ops on both sides). Avoids
-    /// redundant `body`/`attachments` fetches and decryption.
+    /// mirrored into `db-engine` (repeat calls are no-ops on both sides). Acquires
+    /// the conversation lock around mirror enqueue so `MarkDelivered` can never
+    /// overtake an in-flight `PutMessage` from `create_message`.
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
@@ -1079,26 +1083,36 @@ impl MirroredStore {
             if let Some(u) = update
                 && u.newly_delivered
             {
-                this.mirror_write(
-                    "mark_message_delivered",
-                    message_id.to_string(),
-                    pg_elapsed,
-                    MirrorWrite::MarkDelivered {
+                let conv_guard = this.lock_conversation(u.conversation_id).await;
+                let pending = this
+                    .enqueue_mirror_write(MirrorWrite::MarkDelivered {
                         message_id,
                         delivered_at: u.delivered_at.unwrap_or(delivered_at),
-                    },
-                )
-                .await;
+                    })
+                    .await;
+                drop(conv_guard);
+                if let Some(pending) = pending {
+                    this.finish_mirror_write(
+                        "mark_message_delivered",
+                        message_id.to_string(),
+                        pg_elapsed,
+                        pending,
+                    )
+                    .await;
+                }
             }
             Ok(update)
         })
         .await
     }
 
-    /// Atomically marks a batch of undelivered messages delivered in PostgreSQL (1 RTT)
-    /// and mirrors all newly transitioned messages into `db-engine` in 1 single `WriteBatch`.
+    /// Atomically marks a batch of undelivered messages for `recipient_id` delivered in
+    /// PostgreSQL (1 RTT) and mirrors all newly transitioned messages into `db-engine`
+    /// in 1 single `WriteBatch`, acquiring sorted per-conversation locks around mirror
+    /// enqueue so `MarkDeliveredBatch` can never overtake an in-flight `PutMessage`.
     pub async fn mark_messages_delivered_batch(
         &self,
+        recipient_id: Uuid,
         message_ids: &[Uuid],
         delivered_at: OffsetDateTime,
     ) -> StorageResult<Vec<DeliveredReceipt>> {
@@ -1111,7 +1125,7 @@ impl MirroredStore {
             let t0 = Instant::now();
             let receipts = this
                 .postgres
-                .mark_messages_delivered_batch(&ids, delivered_at)
+                .mark_messages_delivered_batch(recipient_id, &ids, delivered_at)
                 .await?;
             let pg_elapsed = t0.elapsed();
 
@@ -1121,13 +1135,25 @@ impl MirroredStore {
                     .map(|r| (r.message_id, r.delivered_at))
                     .collect();
                 let key = format!("batch:{}", updates.len());
-                this.mirror_write(
-                    "mark_messages_delivered_batch",
-                    key,
-                    pg_elapsed,
-                    MirrorWrite::MarkDeliveredBatch(updates),
-                )
-                .await;
+                let conv_ids: BTreeSet<Uuid> =
+                    receipts.iter().map(|r| r.conversation_id).collect();
+                let mut conv_guards = Vec::with_capacity(conv_ids.len());
+                for conv_id in conv_ids {
+                    conv_guards.push(this.lock_conversation(conv_id).await);
+                }
+                let pending = this
+                    .enqueue_mirror_write(MirrorWrite::MarkDeliveredBatch(updates))
+                    .await;
+                drop(conv_guards);
+                if let Some(pending) = pending {
+                    this.finish_mirror_write(
+                        "mark_messages_delivered_batch",
+                        key,
+                        pg_elapsed,
+                        pending,
+                    )
+                    .await;
+                }
             }
             Ok(receipts)
         })
@@ -1280,9 +1306,9 @@ impl MirroredStore {
 
                 if let Ok(ref retry_val) = custom_res
                     && *retry_val != pg_val
-                    && self.maintenance_permit.available_permits() == 0
                 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    // A concurrent writer may be between PG commit and `enqueue_mirror_write`.
+                    tokio::task::yield_now().await;
                     let _ = self.custom_db.flush().await;
                     let (retry2_res, retry2_elapsed) = self
                         .custom_db
@@ -1290,6 +1316,19 @@ impl MirroredStore {
                         .await;
                     custom_res = retry2_res;
                     custom_elapsed = retry2_elapsed;
+
+                    if let Ok(ref retry2_val) = custom_res
+                        && *retry2_val != pg_val
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let _ = self.custom_db.flush().await;
+                        let (retry3_res, retry3_elapsed) = self
+                            .custom_db
+                            .read_timed(move |engine| ops::get_attachment(engine, id))
+                            .await;
+                        custom_res = retry3_res;
+                        custom_elapsed = retry3_elapsed;
+                    }
                 }
             }
             self.record_redacted_read_verification(
@@ -1319,19 +1358,19 @@ impl MirroredStore {
         &self,
         attachment_id: Uuid,
         user_id: Uuid,
-        if_none_match_sha256: Option<&str>,
+        if_none_match: Option<&IfNoneMatch>,
     ) -> StorageResult<AttachmentAccess> {
         let access = if !self.mode.verifies_reads() {
             self.postgres
-                .get_attachment_for_user(attachment_id, user_id, if_none_match_sha256)
+                .get_attachment_for_user(attachment_id, user_id, if_none_match)
                 .await?
         } else {
-            let tag_owned = if_none_match_sha256.map(str::to_string);
+            let tag_owned = if_none_match.cloned();
             let pg_fut = async {
                 let t0 = Instant::now();
                 let res = self
                     .postgres
-                    .get_attachment_for_user(attachment_id, user_id, if_none_match_sha256)
+                    .get_attachment_for_user(attachment_id, user_id, if_none_match)
                     .await;
                 (res, t0.elapsed())
             };
@@ -1341,7 +1380,7 @@ impl MirroredStore {
                     engine,
                     attachment_id,
                     user_id,
-                    tag_for_custom.as_deref(),
+                    tag_for_custom.as_ref(),
                 )
             });
             let ((pg_res, pg_elapsed), (mut custom_res, mut custom_elapsed)) =
@@ -1360,7 +1399,7 @@ impl MirroredStore {
                             engine,
                             attachment_id,
                             user_id,
-                            tag_retry.as_deref(),
+                            tag_retry.as_ref(),
                         )
                     })
                     .await;
@@ -1369,10 +1408,10 @@ impl MirroredStore {
 
                 if let Ok(ref retry_val) = custom_res
                     && *retry_val != pg_val
-                    && self.maintenance_permit.available_permits() == 0
                 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
                     let _ = self.custom_db.flush().await;
+                    let tag_retry2 = tag_owned.clone();
                     let (retry2_res, retry2_elapsed) = self
                         .custom_db
                         .read_timed(move |engine| {
@@ -1380,12 +1419,32 @@ impl MirroredStore {
                                 engine,
                                 attachment_id,
                                 user_id,
-                                tag_owned.as_deref(),
+                                tag_retry2.as_ref(),
                             )
                         })
                         .await;
                     custom_res = retry2_res;
                     custom_elapsed = retry2_elapsed;
+
+                    if let Ok(ref retry2_val) = custom_res
+                        && *retry2_val != pg_val
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let _ = self.custom_db.flush().await;
+                        let (retry3_res, retry3_elapsed) = self
+                            .custom_db
+                            .read_timed(move |engine| {
+                                ops::get_attachment_for_user(
+                                    engine,
+                                    attachment_id,
+                                    user_id,
+                                    tag_owned.as_ref(),
+                                )
+                            })
+                            .await;
+                        custom_res = retry3_res;
+                        custom_elapsed = retry3_elapsed;
+                    }
                 }
             }
             self.record_redacted_read_verification(
@@ -1424,24 +1483,20 @@ impl MirroredStore {
         T: PartialEq,
         S: Fn(&T) -> Option<serde_json::Value>,
     {
-        match custom_res {
+        // Compute multi-MiB equality, SHA-256 summaries, and warning logs outside the telemetry mutex.
+        let event = match custom_res {
+            Ok(custom_val) if custom_val == *pg_val => None,
             Ok(custom_val) => {
-                let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                guard.reads_checked += 1;
-                guard.total_pg_read_us += pg_elapsed.as_micros();
-                guard.total_custom_read_us += custom_elapsed.as_micros();
-                if custom_val == *pg_val {
-                    guard.reads_matched += 1;
-                } else {
-                    guard.read_mismatches += 1;
-                    let pg_summary = summarize(pg_val);
-                    let custom_summary = summarize(&custom_val);
-                    tracing::warn!(
-                        operation,
-                        key = %key_or_id,
-                        "custom db attachment differed from postgres"
-                    );
-                    guard.push_discrepancy(DiscrepancyEvent {
+                let pg_summary = summarize(pg_val);
+                let custom_summary = summarize(&custom_val);
+                tracing::warn!(
+                    operation,
+                    key = %key_or_id,
+                    "custom db attachment differed from postgres"
+                );
+                Some((
+                    false,
+                    DiscrepancyEvent {
                         timestamp: utc_now_micros(),
                         operation: operation.into(),
                         kind: DiscrepancyKind::ReadMismatch,
@@ -1449,30 +1504,45 @@ impl MirroredStore {
                         details: mismatch_details.into(),
                         postgres_value: pg_summary,
                         custom_db_value: custom_summary,
-                    });
-                }
+                    },
+                ))
             }
             Err(err) => {
-                let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                guard.reads_checked += 1;
-                guard.read_errors += 1;
-                guard.total_pg_read_us += pg_elapsed.as_micros();
-                guard.total_custom_read_us += custom_elapsed.as_micros();
+                let pg_summary = summarize(pg_val);
                 tracing::warn!(
                     operation,
                     key = %key_or_id,
                     error = %err,
                     "custom db shadow read failed"
                 );
-                guard.push_discrepancy(DiscrepancyEvent {
-                    timestamp: utc_now_micros(),
-                    operation: operation.into(),
-                    kind: DiscrepancyKind::ReadError,
-                    key_or_id,
-                    details: err.to_string(),
-                    postgres_value: summarize(pg_val),
-                    custom_db_value: None,
-                });
+                Some((
+                    true,
+                    DiscrepancyEvent {
+                        timestamp: utc_now_micros(),
+                        operation: operation.into(),
+                        kind: DiscrepancyKind::ReadError,
+                        key_or_id,
+                        details: err.to_string(),
+                        postgres_value: pg_summary,
+                        custom_db_value: None,
+                    },
+                ))
+            }
+        };
+
+        let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reads_checked += 1;
+        guard.total_pg_read_us += pg_elapsed.as_micros();
+        guard.total_custom_read_us += custom_elapsed.as_micros();
+        match event {
+            None => guard.reads_matched += 1,
+            Some((false, discrepancy)) => {
+                guard.read_mismatches += 1;
+                guard.push_discrepancy(discrepancy);
+            }
+            Some((true, discrepancy)) => {
+                guard.read_errors += 1;
+                guard.push_discrepancy(discrepancy);
             }
         }
     }
@@ -1673,18 +1743,27 @@ impl MirroredStore {
             custom_res = retry_res;
             custom_elapsed = retry_elapsed;
 
-            // During active re-encryption (`maintenance_permit` held), a row can
-            // commit in PostgreSQL moments before the mirror write is enqueued;
-            // yield briefly and retry once more to avoid transient mismatch noise.
+            // Concurrent writers can commit in PostgreSQL moments before
+            // `enqueue_mirror_write` submits to the worker channel; yield once
+            // and flush, then retry after a brief backoff if still mismatched.
             if let Ok(ref retry_val) = custom_res
                 && *retry_val != pg_val
-                && self.maintenance_permit.available_permits() == 0
             {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
                 let _ = self.custom_db.flush().await;
-                let (retry2_res, retry2_elapsed) = self.custom_db.read_timed(f).await;
+                let (retry2_res, retry2_elapsed) = self.custom_db.read_timed(f.clone()).await;
                 custom_res = retry2_res;
                 custom_elapsed = retry2_elapsed;
+
+                if let Ok(ref retry2_val) = custom_res
+                    && *retry2_val != pg_val
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let _ = self.custom_db.flush().await;
+                    let (retry3_res, retry3_elapsed) = self.custom_db.read_timed(f).await;
+                    custom_res = retry3_res;
+                    custom_elapsed = retry3_elapsed;
+                }
             }
         }
         verify_read(

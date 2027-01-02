@@ -14,7 +14,7 @@ use crate::models::{
     AttachmentMeta, MAX_IMAGE_BYTES, detect_image_content_type, sanitize_attachment_filename,
     utc_now_micros,
 };
-use crate::storage::AttachmentAccess;
+use crate::storage::{AttachmentAccess, IfNoneMatch};
 
 use super::state::{AppState, AuthContext};
 use super::{HEADER_X_CONTENT_SHA256, HEADER_X_FILENAME};
@@ -72,22 +72,41 @@ pub(super) async fn upload_conversation_image(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-/// Extracts a single candidate 64-hex SHA-256 ETag from `If-None-Match` (supporting
-/// quoted `"<sha256>"` and weak `W/"<sha256>"` forms).
-fn extract_if_none_match_sha256(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(IF_NONE_MATCH)?.to_str().ok()?;
-    for item in raw.split(',') {
-        let trimmed = item.trim();
-        let unweak = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
-        let candidate = unweak
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(unweak);
-        if candidate.len() == 64 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(candidate.to_ascii_lowercase());
+/// Parses all `If-None-Match` headers (supporting wildcard `*`, multi-tag comma-separated
+/// lists, quoted `"<sha256>"`, and weak `W/"<sha256>"` forms).
+fn extract_if_none_match(headers: &HeaderMap) -> Option<IfNoneMatch> {
+    const MAX_ETAG_CANDIDATES: usize = 32;
+    let mut tags = Vec::new();
+    for raw_val in headers.get_all(IF_NONE_MATCH) {
+        let Ok(raw) = raw_val.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed == "*" {
+                return Some(IfNoneMatch::Any);
+            }
+            if tags.len() >= MAX_ETAG_CANDIDATES {
+                continue;
+            }
+            let unweak = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
+            let candidate = unweak
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(unweak);
+            if candidate.len() == 64 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let lower = candidate.to_ascii_lowercase();
+                if !tags.contains(&lower) {
+                    tags.push(lower);
+                }
+            }
         }
     }
-    None
+    if tags.is_empty() {
+        None
+    } else {
+        Some(IfNoneMatch::Tags(tags))
+    }
 }
 
 /// Streams exact stored image bytes back to authorized conversation members with
@@ -98,11 +117,11 @@ pub(super) async fn download_attachment(
     Path(attachment_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let if_none_match = extract_if_none_match_sha256(&headers);
+    let if_none_match = extract_if_none_match(&headers);
 
     let attachment = match state
         .store
-        .get_attachment_for_user(attachment_id, auth.user.id, if_none_match.as_deref())
+        .get_attachment_for_user(attachment_id, auth.user.id, if_none_match.as_ref())
         .await?
     {
         AttachmentAccess::NotFound => {
