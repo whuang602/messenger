@@ -129,6 +129,101 @@ pub fn device_root_signature_message(
     format!("messenger:device:v1:{user_id}:{device_id}:{sign_pub}:{dh_pub}")
 }
 
+/// Canonical HKDF info label for ECDH P-256 conversation epoch key wrapping.
+pub const EPOCH_WRAP_HKDF_INFO: &str = "messenger:wrap:key:v1";
+
+/// Canonical HKDF info label for Recovery Key backup encryption.
+pub const RECOVERY_BACKUP_HKDF_INFO: &str = "messenger:backup:key:v1";
+
+/// Canonical HKDF salt for wrapping a conversation epoch key.
+pub fn epoch_wrap_hkdf_salt(
+    conversation_id: Uuid,
+    epoch: i32,
+    sender_device_id: Uuid,
+    target_device_id: Uuid,
+) -> String {
+    format!("messenger:wrap:v1:{conversation_id}:{epoch}:{sender_device_id}:{target_device_id}")
+}
+
+/// Canonical AES-256-GCM AAD for wrapping a conversation epoch key.
+pub fn epoch_wrap_aad(
+    conversation_id: Uuid,
+    epoch: i32,
+    sender_device_id: Uuid,
+    target_device_id: Uuid,
+    ephemeral_pub: &str,
+) -> String {
+    format!(
+        "e2ee:env:v1:{conversation_id}:{epoch}:{sender_device_id}:{target_device_id}:{ephemeral_pub}"
+    )
+}
+
+/// Canonical ECDSA P-256 signature transcript for a wrapped conversation epoch envelope.
+pub fn epoch_wrap_signature_message(
+    conversation_id: Uuid,
+    epoch: i32,
+    sender_device_id: Uuid,
+    target_device_id: Uuid,
+    ephemeral_pub: &str,
+    wrapped_key: &str,
+) -> String {
+    envelope_signature_message(
+        conversation_id,
+        epoch,
+        sender_device_id,
+        target_device_id,
+        ephemeral_pub,
+        wrapped_key,
+    )
+}
+
+/// Canonical AES-256-GCM AAD for an `application/x-e2ee-v1` message body.
+pub fn message_body_aad(conversation_id: Uuid, epoch: i32, sender_device_id: Uuid) -> String {
+    format!("e2ee:msg:v1:{conversation_id}:{epoch}:{sender_device_id}")
+}
+
+/// Canonical AES-256-GCM AAD for an encrypted attachment blob.
+pub fn attachment_blob_aad(conversation_id: Uuid) -> String {
+    format!("e2ee:blob:v1:{conversation_id}")
+}
+
+/// Canonical HKDF salt for deriving a user's Recovery Key backup encryption key.
+pub fn recovery_backup_hkdf_salt(user_id: Uuid) -> String {
+    format!("messenger:backup:v1:{user_id}")
+}
+
+/// Canonical AES-256-GCM AAD for an encrypted Recovery Key backup blob.
+pub fn recovery_backup_aad(user_id: Uuid) -> String {
+    format!("e2ee:backup:v1:{user_id}")
+}
+
+/// Computes the symmetric 60-digit Safety Number (`12 × 5`-digit groups) shared by two
+/// uncompressed SEC1 P-256 Root Identity public keys.
+pub fn compute_safety_number(pub_a: &[u8], pub_b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let (first, second) = if pub_a <= pub_b {
+        (pub_a, pub_b)
+    } else {
+        (pub_b, pub_a)
+    };
+    let mut h0_hasher = Sha256::new();
+    h0_hasher.update(b"messenger:safety:v1:");
+    h0_hasher.update(first);
+    h0_hasher.update(second);
+    let h0 = h0_hasher.finalize();
+    let h1 = Sha256::digest(h0);
+    let mut combined = [0u8; 64];
+    combined[..32].copy_from_slice(&h0);
+    combined[32..].copy_from_slice(&h1);
+    let mut groups = Vec::with_capacity(12);
+    for i in 0..12 {
+        let word = u32::from_be_bytes(combined[i * 4..i * 4 + 4].try_into().unwrap());
+        groups.push(format!("{:05}", word % 100_000));
+    }
+    groups.join(" ")
+}
+
 /// Parses a canonical standard-base64 uncompressed SEC1 P-256 public key into a
 /// `p256::ecdsa::VerifyingKey` (reusable across batch signature verifications).
 pub fn parse_p256_verifying_key_b64(

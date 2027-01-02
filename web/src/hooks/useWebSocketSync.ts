@@ -112,6 +112,8 @@ export interface UseWebSocketSyncOptions {
   convs: ConversationsController
   msgs: MessagesController
   socketRef: RefObject<MessengerSocket | null>
+  onEpochRotated?: (convId: string, epoch: number, memberIds: readonly string[]) => void
+  onPeerE2eeChanged?: (userId: string) => void
 }
 
 export interface WebSocketSyncController {
@@ -124,6 +126,8 @@ export function useWebSocketSync({
   convs,
   msgs,
   socketRef,
+  onEpochRotated,
+  onPeerE2eeChanged,
 }: UseWebSocketSyncOptions): WebSocketSyncController {
   const {
     api,
@@ -141,12 +145,14 @@ export function useWebSocketSync({
   } = session
   const {
     selectedConvRef,
+    conversationsRef,
     markVisibleConversationRead,
     recordPersistedMessage,
     handleIncomingMessageReceipt,
     applyReadUpdated,
     applyConversationUpdated,
     applyConversationRemoved,
+    applyEpochRotated,
     refreshDirectoryAndConversations,
   } = convs
   const {
@@ -283,6 +289,17 @@ export function useWebSocketSync({
           applyConversationRemoved(frame.conversation_id)
           break
         }
+        case 'epoch_rotated': {
+          applyEpochRotated(frame.conversation_id, frame.epoch)
+          const conv = conversationsRef.current.find((c) => c.id === frame.conversation_id)
+          onEpochRotated?.(frame.conversation_id, frame.epoch, conv?.members ?? [])
+          break
+        }
+        case 'e2ee_identity_changed':
+        case 'e2ee_device_changed': {
+          onPeerE2eeChanged?.(frame.user_id)
+          break
+        }
         case 'error': {
           const friendly = formatWsError(frame.code, frame.message)
           if (frame.client_msg_id) {
@@ -305,13 +322,17 @@ export function useWebSocketSync({
       applyConversationRemoved,
       applyConversationUpdated,
       applyDeliveredReceipt,
+      applyEpochRotated,
       applyReadUpdated,
       clearAckTimer,
+      conversationsRef,
       getProbeCoordinator,
       handleIncomingMessageReceipt,
       markFailed,
       mergeIntoConversation,
       messagesByConvRef,
+      onEpochRotated,
+      onPeerE2eeChanged,
       recordPersistedMessage,
       refreshDirectoryAndConversations,
       resync,

@@ -200,13 +200,29 @@ export function formatConversationPreview(
     return { isDraft: true, text: trimmedDraft.replace(/\s+/g, ' ') }
   }
   if (lastMsg) {
-    const cleanBody = lastMsg.body.replace(/\s+/g, ' ').trim()
     let prefix = ''
     if (lastMsg.sender_id === meId) {
       prefix = 'You: '
     } else if (options?.kind === 'group') {
       prefix = `@${usernameFor(lastMsg.sender_id, options.usersById ?? {})}: `
     }
+    if (lastMsg.content_type === 'application/x-e2ee-v1') {
+      if (lastMsg.e2ee?.status === 'decrypted') {
+        const cleanText = lastMsg.e2ee.text.replace(/\s+/g, ' ').trim()
+        if (lastMsg.e2ee.attachment) {
+          const label = cleanText
+            ? `Image · ${cleanText}`
+            : `Image: ${lastMsg.e2ee.attachment.filename}`
+          return { isDraft: false, text: `${prefix}${label}` }
+        }
+        return { isDraft: false, text: `${prefix}${cleanText || 'Encrypted message'}` }
+      }
+      return {
+        isDraft: false,
+        text: `${prefix}${lastMsg.attachment ? 'Encrypted image' : 'Encrypted message'}`,
+      }
+    }
+    const cleanBody = lastMsg.body.replace(/\s+/g, ' ').trim()
     if (lastMsg.attachment) {
       const label = cleanBody ? `Image · ${cleanBody}` : `Image: ${lastMsg.attachment.filename}`
       return { isDraft: false, text: `${prefix}${label}` }
@@ -285,14 +301,22 @@ export function matchesConversationQuery(
     if (peer.includes(q) || `@${peer}`.includes(q)) return true
   }
 
-  if (lastMsg?.body.toLowerCase().includes(q)) return true
+  if (lastMsg) {
+    const searchableBody =
+      lastMsg.content_type === 'application/x-e2ee-v1'
+        ? lastMsg.e2ee?.status === 'decrypted'
+          ? lastMsg.e2ee.text
+          : ''
+        : lastMsg.body
+    if (searchableBody.toLowerCase().includes(q)) return true
+  }
   if (draft?.toLowerCase().includes(q)) return true
   return false
 }
 
 /**
  * Merges `preferred` conversation fields over `base`, preserving monotonic `last_seq`,
- * `last_read_seq`, highest-seq `last_message`, and optional metadata when omitted.
+ * `last_read_seq`, `current_e2ee_epoch`, highest-seq `last_message`, and optional metadata.
  */
 function mergeConversationFields(base: Conversation, preferred: Conversation): Conversation {
   const lastMessage =
@@ -302,6 +326,11 @@ function mergeConversationFields(base: Conversation, preferred: Conversation): C
         : base.last_message
       : (preferred.last_message ?? base.last_message)
 
+  const currentEpoch =
+    base.current_e2ee_epoch !== undefined || preferred.current_e2ee_epoch !== undefined
+      ? Math.max(base.current_e2ee_epoch ?? 0, preferred.current_e2ee_epoch ?? 0)
+      : undefined
+
   return {
     ...base,
     ...preferred,
@@ -309,6 +338,7 @@ function mergeConversationFields(base: Conversation, preferred: Conversation): C
       preferred.share_history_with_new_members !== undefined
         ? preferred.share_history_with_new_members
         : base.share_history_with_new_members,
+    current_e2ee_epoch: currentEpoch,
     last_seq: Math.max(base.last_seq, preferred.last_seq),
     last_read_seq:
       preferred.last_read_seq !== undefined && base.last_read_seq !== undefined
@@ -405,19 +435,22 @@ export function mergeMessages(existing: UiMessage[], incoming: UiMessage[]): UiM
   }
 
   for (const msg of incoming) {
+    let resolvedPrev: UiMessage | undefined
     if (msg.client_msg_id && byClientId.has(msg.client_msg_id)) {
       const oldTempId = byClientId.get(msg.client_msg_id)!
       if (oldTempId !== msg.id) {
+        resolvedPrev = byId.get(oldTempId)
         byId.delete(oldTempId)
       }
     }
 
-    const prev = byId.get(msg.id)
+    const prev = byId.get(msg.id) ?? resolvedPrev
     if (prev) {
       byId.set(msg.id, {
         ...prev,
         ...msg,
         delivered_at: msg.delivered_at ?? prev.delivered_at,
+        e2ee: msg.e2ee ?? prev.e2ee,
         local_status: msg.local_status,
         local_error: msg.local_error,
       })

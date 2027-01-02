@@ -1,5 +1,6 @@
 import { Fragment, type ReactNode, type RefObject } from 'react'
-import type { UiMessage, User } from '../../types'
+import { E2EE_MESSAGE_CONTENT_TYPE } from '../../e2ee/types'
+import type { AttachmentMeta, UiMessage, User } from '../../types'
 import {
   formatDateDivider,
   formatTimeShort,
@@ -9,6 +10,7 @@ import {
   usernameFor,
 } from '../../utils'
 import { UserAvatar } from '../ConversationAvatar'
+import { LockIcon, LockOpenIcon, ShieldCheckIcon } from '../Icons'
 import { AttachmentImage, type FetchAttachmentFn } from './AttachmentImage'
 
 interface MessageListProps {
@@ -16,6 +18,7 @@ interface MessageListProps {
   isGroup: boolean
   peerName: string
   displayTitle: string
+  conversationEpoch: number
   usersById: Record<string, User>
   messages: UiMessage[]
   liveAnnouncement: string
@@ -42,6 +45,7 @@ export function MessageList({
   isGroup,
   peerName,
   displayTitle,
+  conversationEpoch,
   usersById,
   messages,
   liveAnnouncement,
@@ -146,6 +150,36 @@ export function MessageList({
               const senderName = usernameFor(msg.sender_id, usersById)
               const showSenderHeader = isGroup && !outgoing && !groupedPrev
 
+              const isE2ee = msg.content_type === E2EE_MESSAGE_CONTENT_TYPE
+              const e2eeInfo = msg.e2ee
+              const e2eeDesc = e2eeInfo?.status === 'decrypted' ? e2eeInfo.attachment : undefined
+              const displayAttachment: AttachmentMeta | null | undefined = e2eeDesc
+                ? {
+                    id: e2eeDesc.attachment_id,
+                    conversation_id: msg.conversation_id,
+                    uploader_id: msg.sender_id,
+                    content_type: e2eeDesc.mime_type,
+                    filename: e2eeDesc.filename,
+                    byte_size: e2eeDesc.byte_size,
+                    sha256: e2eeDesc.plaintext_sha256,
+                    created_at: msg.created_at,
+                  }
+                : isE2ee
+                  ? null
+                  : msg.attachment
+              const displayBody = isE2ee
+                ? e2eeInfo?.status === 'decrypted'
+                  ? e2eeInfo.text
+                  : ''
+                : msg.body
+              const e2eeStatusText = isE2ee
+                ? !e2eeInfo
+                  ? 'Decrypting message…'
+                  : e2eeInfo.status === 'failed'
+                    ? (e2eeInfo.error ?? 'Unable to decrypt this message.')
+                    : null
+                : null
+
               const clusterClass =
                 groupedPrev && groupedNext ? 'cluster-mid' : groupedPrev ? 'cluster-end' : ''
 
@@ -194,26 +228,70 @@ export function MessageList({
                       </div>
                     )}
                     <div
-                      className={`msg-bubble${msg.attachment ? ' has-attachment' : ''}`}
+                      className={`msg-bubble${displayAttachment ? ' has-attachment' : ''}${e2eeStatusText ? ' e2ee-locked' : ''}`}
                       title={timeLabel}
                     >
                       <span className="sr-only">
                         {outgoing ? 'You: ' : `${senderName}: `}
                       </span>
-                      {msg.attachment && (
+                      {displayAttachment && (
                         <AttachmentImage
-                          attachment={msg.attachment}
+                          key={`${displayAttachment.id}:${e2eeDesc?.file_key ?? ''}`}
+                          attachment={displayAttachment}
+                          e2eeContext={
+                            e2eeDesc
+                              ? { conversationId: msg.conversation_id, descriptor: e2eeDesc }
+                              : undefined
+                          }
                           fetchAttachment={fetchAttachment}
                           onImageLoad={onImageLoad}
                         />
                       )}
-                      {msg.body && <div className="msg-text">{msg.body}</div>}
+                      {!isE2ee && conversationEpoch > 0 && (
+                        <div className="msg-unencrypted-pill" role="note">
+                          <LockOpenIcon size={11} />
+                          <span>Unencrypted message</span>
+                        </div>
+                      )}
+                      {e2eeStatusText ? (
+                        <div className="msg-e2ee-placeholder">
+                          <LockIcon size={13} />
+                          <span>{e2eeStatusText}</span>
+                        </div>
+                      ) : (
+                        displayBody && <div className="msg-text">{displayBody}</div>
+                      )}
                       {!showMeta && timeLabel && (
                         <span className="sr-only"> ({timeLabel})</span>
                       )}
                     </div>
                     {showMeta && (
                       <div className="msg-meta">
+                        {isE2ee ? (
+                          <span
+                            className={`msg-e2ee-mark${e2eeInfo?.senderVerified ? ' verified' : ''}`}
+                            title={
+                              e2eeInfo?.senderVerified
+                                ? 'Verified end-to-end encrypted'
+                                : 'End-to-end encrypted (unverified)'
+                            }
+                          >
+                            {e2eeInfo?.senderVerified ? (
+                              <ShieldCheckIcon size={11} />
+                            ) : (
+                              <LockIcon size={11} />
+                            )}
+                          </span>
+                        ) : (
+                          conversationEpoch > 0 && (
+                            <span
+                              className="msg-e2ee-mark unencrypted"
+                              title="Unencrypted message"
+                            >
+                              <LockOpenIcon size={11} />
+                            </span>
+                          )
+                        )}
                         <time dateTime={msg.created_at}>{timeLabel}</time>
                         {outgoing && receipt && <span className={receiptClass}>{receipt}</span>}
                         {outgoing && failed && (

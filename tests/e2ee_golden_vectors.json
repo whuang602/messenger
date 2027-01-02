@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "description": "Cross-platform E2EE golden test vectors shared by WebCrypto (web/src/e2ee/) and Rust (src/e2ee.rs + CLI).",
+  "ids": {
+    "alice_user_id": "11111111-1111-4111-8111-111111111111",
+    "bob_user_id": "22222222-2222-4222-8222-222222222222",
+    "alice_device_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "bob_device_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "conversation_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    "attachment_id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+  },
+  "identities": {
+    "alice": {
+      "root_priv_d": "VWlNozajmDCzzRmlYNdRiahBsvZOcRgIWJbcBHxn6Mo=",
+      "root_pub": "BD4ZYDnaFpqkeB697T4IOFmxKDPheSIHjpITwSQQepjdPdfcShpcJ8oKVSqwyrOlRGmbeVlE/mz9v6YL12ZBaAU="
+    },
+    "bob": {
+      "root_priv_d": "jbSNAoaWGVC8YB6BFMdt4aWoxUQymXKI088I6W6mooc=",
+      "root_pub": "BDv+zL0HHO0XS3xEhY3UoofoPW4APPbDGSGDHmXI91J7jTgqmrIAkjXhXTQPXcLU3QqtELUQtEWz4/5K/RWQs0M="
+    },
+    "safety_number": "04278 60470 24173 79750 62233 94612 70981 05250 91241 07048 48323 54661",
+    "alice_qr_payload": "messenger:id:v1:11111111-1111-4111-8111-111111111111:BD4ZYDnaFpqkeB697T4IOFmxKDPheSIHjpITwSQQepjdPdfcShpcJ8oKVSqwyrOlRGmbeVlE/mz9v6YL12ZBaAU="
+  },
+  "devices": {
+    "alice": {
+      "device_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "sign_priv_d": "lPONzvHeNKmSfwJaF59Uf+b6ZRCbv66AfLhFv4s0dok=",
+      "sign_pub": "BAZBwc64Rli2fDydWXXNJcNaNzwXIJFTZ/WzO3HGdoKYkQjgx4kgkDJZP3h9viKzqoEQ7VBtrFrDz1lkutQfkq0=",
+      "dh_priv_d": "38A9KsuJVTg3BhoOI3MUYV/s4lIgptYR4VtNthM31AU=",
+      "dh_pub": "BPYLZA/Y7CQ84qj6LYmGpH4PIrsrfwHz3/zvPGSuGQA7PjGoD0rTSfj+50mFcN86gkCqHQJNAbwABroSJVqc5SU=",
+      "root_sig_message": "messenger:device:v1:11111111-1111-4111-8111-111111111111:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:BAZBwc64Rli2fDydWXXNJcNaNzwXIJFTZ/WzO3HGdoKYkQjgx4kgkDJZP3h9viKzqoEQ7VBtrFrDz1lkutQfkq0=:BPYLZA/Y7CQ84qj6LYmGpH4PIrsrfwHz3/zvPGSuGQA7PjGoD0rTSfj+50mFcN86gkCqHQJNAbwABroSJVqc5SU=",
+      "root_signature": "B4vyUzRTSDoGvRWF9+pZpRgy1mrJiyyV+P7ILyH2KZvwIJ490Pns5q2xDeRJJ6TKSXCBCQDM643FO9jyE2AsEg=="
+    },
+    "bob": {
+      "device_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "sign_priv_d": "O+bwsyTuERJ1p+tbI8C4jmaQDslm1KYF+fFlobf++8Y=",
+      "sign_pub": "BBFbZua1KX14tOfdcozULAmYI/clUOCYOVqIgey38trwycWwfunBkQRycLJpTVJmfzCP77g6EN5b+453SWeS1/8=",
+      "dh_priv_d": "BkjXPjOT26+BUxnsse5VQD/ofcD/8HjovDwQcaTQSg8=",
+      "dh_pub": "BPQHyn8HuH6/tkxoe2EC5nx4IofdagZb+tI6OnX1M7GKnFGbklHADjv5qxAzow5IbJnE7hmxUhIh9wiZTeNQj6Y=",
+      "root_sig_message": "messenger:device:v1:22222222-2222-4222-8222-222222222222:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:BBFbZua1KX14tOfdcozULAmYI/clUOCYOVqIgey38trwycWwfunBkQRycLJpTVJmfzCP77g6EN5b+453SWeS1/8=:BPQHyn8HuH6/tkxoe2EC5nx4IofdagZb+tI6OnX1M7GKnFGbklHADjv5qxAzow5IbJnE7hmxUhIh9wiZTeNQj6Y=",
+      "root_signature": "pd4h/qLhgEVYd3TpdDdTph9NJhrovY6xme1Z10vhWX2Vi2bRgUbddkw7GbQ1eRmfHvzFae/o4goVe0bKP/mIvg=="
+    }
+  },
+  "epoch_wrap": {
+    "epoch": 1,
+    "epoch_key_b64": "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw=",
+    "ephemeral_priv_d": "FokVIA6rkIM3750g1WDidZpljAYnkn3+Gl7EdHbT1NE=",
+    "ephemeral_pub": "BAKAaLr/pmmGXtpcuT9v5lAWfY0FOS8NV/fiPi4lznItHTvf/Cz9Y5W90OBlcsFY6/TRQgyXNjgK10U37lg0B1Y=",
+    "wrap_nonce_b64": "EBESExQVFhcYGRob",
+    "wrapped_key": "EBESExQVFhcYGRobje2X0f7hzsGH89E15SeP9MaMZq1LsPba5s3ObhhCVuOj4qhf636qu0KEFhUHDSpt",
+    "signature_message": "messenger:env:v1:cccccccc-cccc-4ccc-8ccc-cccccccccccc:1:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:BAKAaLr/pmmGXtpcuT9v5lAWfY0FOS8NV/fiPi4lznItHTvf/Cz9Y5W90OBlcsFY6/TRQgyXNjgK10U37lg0B1Y=:EBESExQVFhcYGRobje2X0f7hzsGH89E15SeP9MaMZq1LsPba5s3ObhhCVuOj4qhf636qu0KEFhUHDSpt",
+    "signature": "paAf/2+EeEm/V2wcIsvTuDFkCyDBpN8uL2Wyy1kOFP2wyf4Pml8ojQ+gL46GoPbYKDRg5MfnO7zV9CXynQsnxA==",
+    "aad": "e2ee:env:v1:cccccccc-cccc-4ccc-8ccc-cccccccccccc:1:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:BAKAaLr/pmmGXtpcuT9v5lAWfY0FOS8NV/fiPi4lznItHTvf/Cz9Y5W90OBlcsFY6/TRQgyXNjgK10U37lg0B1Y=",
+    "hkdf_salt": "messenger:wrap:v1:cccccccc-cccc-4ccc-8ccc-cccccccccccc:1:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "hkdf_info": "messenger:wrap:key:v1"
+  },
+  "message": {
+    "content_type": "application/x-e2ee-v1",
+    "aad": "e2ee:msg:v1:cccccccc-cccc-4ccc-8ccc-cccccccccccc:1:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "nonce_b64": "ICEiIyQlJicoKSor",
+    "plaintext": {
+      "text": "Hello Bob — verified E2EE golden vector! 🔐",
+      "attachment": {
+        "attachment_id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "file_key": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=",
+        "file_nonce": "paWlpaWlpaWlpaWl",
+        "mime_type": "image/png",
+        "filename": "pixel.png",
+        "byte_size": 67,
+        "plaintext_sha256": "ebf4f635a17d10d6eb46ba680b70142419aa3220f228001a036d311a22ee9d2a",
+        "ciphertext_sha256": "387d54810365fdc4bf36b82ae6d1893c387868398b36619e1733d472d355fc9c"
+      }
+    },
+    "wire_body": "{\"v\":1,\"epoch\":1,\"sender_device_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"nonce\":\"ICEiIyQlJicoKSor\",\"ct\":\"N12x4T2ahoHAr6rDz8ximGxeVs4RiWKNy4K1CbVfvF0PDBz7j9xCGytaBkJRDeYlctgYE2+2YAJOmxpF3iNMZTf5PuqPhzadL+E5fzhFDraMO3Umtg3Vldgx4aRuRVSigSgjaj0Cwy5CmW94arxK6Ii6+VhLB9DynsjUj1u788ERN6o8+ktxsjQOQVS8zIffmxyUgVORntLZG8UhLPaeGN5WXfNsTQF/NBz43wBWlxZ60r4EbyQZk3UFtM929A+k/MuFRtSgsLw0tFeB/48kvmAM10EVTOOdcRZkME8QTSm7Dwl+K6nB/PHjIMKk7xMZw8VjuV7EkB5J1TH5sNzg4x04NGKrlvOK49PGwTNgFNQ06ZDFANfWN6iBNdpNTBFjRqKkS17LeJforVRlFPOmoCq+7+aZPN1I+qTOeeNp+dpthgFv4U7j0V0dceAk8vShGom02VxG1gsLyQGl0g2EahshodS4uykImJmKjPnbddSHUn3npPUrkz09YIoRcKYoPzd43mVnKihIYsLp4StqK2vtdQ6xOE3RSmb7FWeCMXb2smvUJ/lsNTJzHWV6wGM/Rbhm0z6AXJXcfBEqhYZL3Fm17uNkmFA3j7VVSOtOp0DtI8XMwQ==\"}"
+  },
+  "attachment_blob": {
+    "aad": "e2ee:blob:v1:cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    "plaintext_b64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==",
+    "ciphertext_b64": "yG0/sHsRVrm448wLvgJeBnMVgI4pdrFUvzLyvvrtVylQMRdVDs0TJu7/VMpd3JMddj4eH9UVxUoJCq5zBjmRqEgMKBBUvCT7uSVy+btX1gMGi6Y=",
+    "descriptor": {
+      "attachment_id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      "file_key": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=",
+      "file_nonce": "paWlpaWlpaWlpaWl",
+      "mime_type": "image/png",
+      "filename": "pixel.png",
+      "byte_size": 67,
+      "plaintext_sha256": "ebf4f635a17d10d6eb46ba680b70142419aa3220f228001a036d311a22ee9d2a",
+      "ciphertext_sha256": "387d54810365fdc4bf36b82ae6d1893c387868398b36619e1733d472d355fc9c"
+    }
+  },
+  "recovery_backup": {
+    "recovery_key_raw_b64": "BRIfLDlGU2BteoeUoa67yNXi7/wJFiMwPUpXZHF+i5g=",
+    "recovery_key_formatted": "0M91-YB1S-8S9P-0VBT-GYAA-3BNV-S3AY-5VZW-14B2-6C1X-99BP-8WBY-HEC0",
+    "hkdf_salt": "messenger:backup:v1:11111111-1111-4111-8111-111111111111",
+    "hkdf_info": "messenger:backup:key:v1",
+    "aad": "e2ee:backup:v1:11111111-1111-4111-8111-111111111111",
+    "nonce": "MDEyMzQ1Njc4OTo7",
+    "ciphertext": "qEPMDA8M3l+qMZGjwbwyi1ylPmMBe9h4C0/gA1CgiKeOyL4+nTN9YHguAsVq9cHj50E1aaKBD/wvInnrf9pmOQ6GXK8/sdxVDdyg8l9wcMZS6ZrYbY9dE4x3uslmoPsnnzIBDwRSxjqSoZhYiIEgaOaXvkhjz+5uEfSZXSbvmLtVHgueA/8H4vo6ril/Cy7XAAnHIkAgV3NU0gpDPqMabd7+8U+IU9cH8UQebLBw+Kurg7Zkq5N5jx5OzOusSRWHcdBgXi9G/rtehQd3gyybc6Q0MnHnLW3z9KJB6Bwiks+hqs1qDfHHV3sjabPrMHXh4Z6LwbPN8E0/OIQ4HqH1p6gGuLISMBrkDJ6QAyGfiWe4ZAWf9AlaYxOTxuBRb+0XqQGC1yWjQGqG7nIv0aeDWjEq7dNBpnzcd60ED0a7JDLRW7lHKqlou3o87/yfZMSeZWdzlag51YorjJe9Y2uQjlxm9h+rpqizNrQA00SgAahiyF3HeatqAOyu92EZkjp3Rc09MNgcr46TNPwLCBcg+Cxj4lYI2Jmojuciv9swdT2maXmA5EPL+N5TxiKXNwCr40KHe55qGcE7esJEcSp7WBXTweuKlqcRelaXfM2VPxl7mvG1gm1UicU+kSDVq5bQgqv2AFLaRACQjQvoBVc3gLo09qnLXqpb6ZEWewwBehUFyGjGZPCnb/nJQCIw7yn7oUkUfvMasKigo/quxQjAQlJNRmNLsHC00hjvICsvVkJ5smLPilNcwm4Phqyf/j+8YsjxiFMKQhgDoH7QUD8+2FvEQJZCrX6/QdKvb3Zy/h1PejPFabsjrPeT1Tx/6Yy5aNaerkLEFNdZWqZFqOCSgsvoRAo3hpn5O5XVrzrT3XKcr1hLCf5c2o/gYA==",
+    "plaintext": {
+      "v": 1,
+      "user_id": "11111111-1111-4111-8111-111111111111",
+      "root_id_priv_d": "VWlNozajmDCzzRmlYNdRiahBsvZOcRgIWJbcBHxn6Mo=",
+      "root_id_pub": "BD4ZYDnaFpqkeB697T4IOFmxKDPheSIHjpITwSQQepjdPdfcShpcJ8oKVSqwyrOlRGmbeVlE/mz9v6YL12ZBaAU=",
+      "epochs": {
+        "cccccccc-cccc-4ccc-8ccc-cccccccccccc": {
+          "1": "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw="
+        }
+      },
+      "pinned_identities": {
+        "22222222-2222-4222-8222-222222222222": {
+          "identity_pub": "BDv+zL0HHO0XS3xEhY3UoofoPW4APPbDGSGDHmXI91J7jTgqmrIAkjXhXTQPXcLU3QqtELUQtEWz4/5K/RWQs0M=",
+          "trust": "verified",
+          "pinned_at": "2026-12-31T00:00:00.000Z",
+          "verified_at": "2026-12-31T00:01:00.000Z"
+        }
+      },
+      "strict_verified_only": false,
+      "strict_conversations": {}
+    }
+  }
+}

@@ -5,4 +5,5 @@
 @import './styles/sidebar.css';
 @import './styles/chat.css';
 @import './styles/overlays.css';
+@import './styles/e2ee.css';
 @import './styles/responsive.css';

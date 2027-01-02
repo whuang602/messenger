@@ -622,3 +622,100 @@ describe('security display and password validation helpers', () => {
     assert.equal(formatSessionTimestamp('not-a-date', now), '—')
   })
 })
+
+describe('E2EE preview, search, and state merge helpers', () => {
+  it('never leaks raw JSON ciphertext in previews or search and renders decrypted E2EE text', () => {
+    const rawCiphertext = '{"v":1,"epoch":1,"sender_device_id":"d1","nonce":"AAAA","ct":"SECRETJSON"}'
+    const lockedMsg: UiMessage = {
+      id: 'm1',
+      conversation_id: 'c1',
+      seq: 1,
+      sender_id: 'bob',
+      recipient_id: 'alice',
+      content_type: 'application/x-e2ee-v1',
+      body: rawCiphertext,
+      created_at: '2026-12-31T00:00:00Z',
+      delivered_at: null,
+    }
+    const conv: Conversation = {
+      id: 'c1',
+      kind: 'direct',
+      direct_key: 'alice:bob',
+      members: ['alice', 'bob'],
+      last_seq: 1,
+      current_e2ee_epoch: 1,
+      created_at: '2026-12-31T00:00:00Z',
+    }
+    const users = {
+      alice: { id: 'alice', username: 'alice', created_at: '2026-12-31T00:00:00Z' },
+      bob: { id: 'bob', username: 'bob', created_at: '2026-12-31T00:00:00Z' },
+    }
+
+    assert.equal(
+      formatConversationPreview(undefined, lockedMsg, 'alice', 1, { kind: 'direct', usersById: users }).text,
+      'Encrypted message',
+    )
+    assert.equal(matchesConversationQuery(conv, 'SECRETJSON', 'alice', users, lockedMsg, undefined), false)
+
+    const decryptedMsg: UiMessage = {
+      ...lockedMsg,
+      e2ee: {
+        status: 'decrypted',
+        epoch: 1,
+        senderDeviceId: 'd1',
+        text: 'Meet at 5pm',
+        senderVerified: true,
+      },
+    }
+    assert.equal(
+      formatConversationPreview(undefined, decryptedMsg, 'alice', 1, { kind: 'direct', usersById: users }).text,
+      'Meet at 5pm',
+    )
+    assert.equal(matchesConversationQuery(conv, '5pm', 'alice', users, decryptedMsg, undefined), true)
+  })
+
+  it('merges current_e2ee_epoch monotonically and preserves optimistic decrypted e2ee view on ack', () => {
+    const c1: Conversation = {
+      id: 'c1',
+      kind: 'direct',
+      direct_key: 'a:b',
+      members: ['a', 'b'],
+      last_seq: 2,
+      current_e2ee_epoch: 3,
+      created_at: '2026-12-31T00:00:00Z',
+    }
+    const stale: Conversation = { ...c1, current_e2ee_epoch: 1 }
+    assert.equal(upsertConversation([c1], stale)[0].current_e2ee_epoch, 3)
+
+    const optimistic: UiMessage = {
+      id: 'optimistic:cid-1',
+      client_msg_id: 'cid-1',
+      conversation_id: 'c1',
+      seq: 0,
+      sender_id: 'a',
+      recipient_id: 'b',
+      content_type: 'application/x-e2ee-v1',
+      body: '{"v":1}',
+      e2ee: { status: 'decrypted', epoch: 3, senderDeviceId: 'd1', text: 'hello', senderVerified: true },
+      local_status: 'sending',
+      created_at: '2026-12-31T00:00:00Z',
+      delivered_at: null,
+    }
+    const acked: UiMessage = {
+      id: 'real-msg-1',
+      client_msg_id: 'cid-1',
+      conversation_id: 'c1',
+      seq: 5,
+      sender_id: 'a',
+      recipient_id: 'b',
+      content_type: 'application/x-e2ee-v1',
+      body: '{"v":1}',
+      created_at: '2026-12-31T00:00:01Z',
+      delivered_at: null,
+    }
+    const merged = mergeMessages([optimistic], [acked])
+    assert.equal(merged.length, 1)
+    assert.equal(merged[0].id, 'real-msg-1')
+    assert.equal(merged[0].e2ee?.text, 'hello')
+  })
+})
