@@ -635,6 +635,120 @@ impl PostgresStore {
 
     // ---- Conversation Epochs & Envelopes ----
 
+    /// Pre-loads `sender_device.sign_pub` (after verifying conversation existence,
+    /// membership, optional epoch preconditions, and active device ownership without
+    /// acquiring `FOR UPDATE` / `FOR SHARE` row locks) and verifies all envelope ECDSA
+    /// P-256 signatures on Tokio's blocking pool.
+    ///
+    /// Returns the verified `sender_device.sign_pub` so the subsequent `FOR UPDATE`
+    /// transaction can re-assert `(owner == actor_id, revoked_at IS NULL, sign_pub == verified)`
+    /// without blocking Tokio worker threads or holding `lock_conversation` / PG locks
+    /// during O(N) ECDSA math.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn preverify_conversation_envelopes(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        sender_device_id: Uuid,
+        expected_current_epoch: Option<i32>,
+        require_active_epoch: bool,
+        new_epoch_envelopes: &[NewKeyEnvelope],
+        historical_envelopes: &[NewKeyEnvelope],
+    ) -> StorageResult<String> {
+        let conv_check = sqlx::query(
+            "SELECT
+                 c.current_e2ee_epoch,
+                 EXISTS(
+                     SELECT 1 FROM conversation_members cm
+                     WHERE cm.conversation_id = c.id AND cm.user_id = $2
+                 ) AS is_member
+             FROM conversations c
+             WHERE c.id = $1",
+        )
+        .bind(conversation_id)
+        .bind(actor_id)
+        .fetch_optional(self.pool())
+        .await?;
+
+        let Some(conv_row) = conv_check else {
+            return Err(StorageError::NotFound("conversation not found".into()));
+        };
+        let is_member: bool = conv_row.get("is_member");
+        if !is_member {
+            return Err(StorageError::Forbidden(
+                "you are not a member of this conversation".into(),
+            ));
+        }
+        let current_epoch: i32 = conv_row.get("current_e2ee_epoch");
+        if let Some(expected) = expected_current_epoch
+            && expected != current_epoch
+        {
+            return Err(StorageError::AlreadyExists(format!(
+                "epoch conflict: expected {expected}, current is {current_epoch}"
+            )));
+        }
+        if require_active_epoch && current_epoch <= 0 {
+            return Err(StorageError::InvalidInput(
+                "conversation has no active E2EE epoch yet".into(),
+            ));
+        }
+
+        let dev_row = sqlx::query(
+            "SELECT user_id, revoked_at, sign_pub
+             FROM user_devices
+             WHERE device_id = $1",
+        )
+        .bind(sender_device_id)
+        .fetch_optional(self.pool())
+        .await?;
+        let sender_sign_pub: String = match dev_row {
+            Some(row) => {
+                let owner_id: Uuid = row.get("user_id");
+                let revoked_at: Option<OffsetDateTime> = row.get("revoked_at");
+                if owner_id != actor_id || revoked_at.is_some() {
+                    return Err(StorageError::Forbidden(
+                        "sender_device_id is not an active device belonging to you".into(),
+                    ));
+                }
+                row.get("sign_pub")
+            }
+            None => {
+                return Err(StorageError::Forbidden(
+                    "sender_device_id is not an active device belonging to you".into(),
+                ));
+            }
+        };
+
+        let mut to_verify: Vec<NewKeyEnvelope> =
+            Vec::with_capacity(new_epoch_envelopes.len() + historical_envelopes.len());
+        to_verify.extend_from_slice(new_epoch_envelopes);
+        to_verify.extend_from_slice(historical_envelopes);
+
+        let sign_pub_for_task = sender_sign_pub.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let verifying_key =
+                parse_p256_verifying_key_b64(&sign_pub_for_task, "sender_device.sign_pub")?;
+            for env in &to_verify {
+                verify_envelope_signature_with_key(
+                    &verifying_key,
+                    conversation_id,
+                    env.epoch,
+                    sender_device_id,
+                    env.target_device_id,
+                    &env.ephemeral_pub,
+                    &env.wrapped_key,
+                    &env.signature,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| StorageError::Join(err.to_string()))?
+        .map_err(StorageError::InvalidInput)?;
+
+        Ok(sender_sign_pub)
+    }
+
     /// Atomically advances a conversation's `current_e2ee_epoch` from
     /// `expected_current_epoch` to `expected_current_epoch + 1` under a `FOR UPDATE`
     /// conversation lock, enforcing:
@@ -650,6 +764,52 @@ impl PostgresStore {
         expected_current_epoch: i32,
         new_epoch_envelopes: &[NewKeyEnvelope],
         historical_envelopes: &[NewKeyEnvelope],
+        now: OffsetDateTime,
+    ) -> StorageResult<EpochRotationResult> {
+        if new_epoch_envelopes.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "at least one key envelope is required to rotate an E2EE epoch".into(),
+            ));
+        }
+        if expected_current_epoch < 0 {
+            return Err(StorageError::InvalidInput(
+                "expected_current_epoch must be non-negative".into(),
+            ));
+        }
+        let verified_sender_sign_pub = self
+            .preverify_conversation_envelopes(
+                conversation_id,
+                actor_id,
+                sender_device_id,
+                Some(expected_current_epoch),
+                false,
+                new_epoch_envelopes,
+                historical_envelopes,
+            )
+            .await?;
+        self.create_conversation_e2ee_epoch_preverified(
+            conversation_id,
+            actor_id,
+            sender_device_id,
+            expected_current_epoch,
+            new_epoch_envelopes,
+            historical_envelopes,
+            &verified_sender_sign_pub,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_conversation_e2ee_epoch_preverified(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        sender_device_id: Uuid,
+        expected_current_epoch: i32,
+        new_epoch_envelopes: &[NewKeyEnvelope],
+        historical_envelopes: &[NewKeyEnvelope],
+        verified_sender_sign_pub: &str,
         now: OffsetDateTime,
     ) -> StorageResult<EpochRotationResult> {
         if new_epoch_envelopes.is_empty() {
@@ -747,25 +907,24 @@ impl PostgresStore {
             .map(|r| (r.get("device_id"), (r.get("user_id"), r.get("sign_pub"))))
             .collect();
 
-        // Validate sender_device_id belongs to actor_id and is active, and parse its
-        // P-256 signing key once for server-side envelope signature verification.
-        let sender_sign_pub = match active_devices.get(&sender_device_id) {
-            Some((owner_id, sign_pub)) if *owner_id == actor_id => sign_pub.as_str(),
+        // Re-assert under FOR SHARE that sender_device_id is still active, owned by
+        // actor_id, and bound to the exact `sign_pub` verified off-thread.
+        match active_devices.get(&sender_device_id) {
+            Some((owner_id, sign_pub)) if *owner_id == actor_id => {
+                if sign_pub != verified_sender_sign_pub {
+                    tx.rollback().await?;
+                    return Err(StorageError::Forbidden(
+                        "sender_device_id signing key changed during verification; retry".into(),
+                    ));
+                }
+            }
             _ => {
                 tx.rollback().await?;
                 return Err(StorageError::Forbidden(
                     "sender_device_id is not an active device belonging to you".into(),
                 ));
             }
-        };
-        let sender_verifying_key =
-            match parse_p256_verifying_key_b64(sender_sign_pub, "sender_device.sign_pub") {
-                Ok(vk) => vk,
-                Err(msg) => {
-                    tx.rollback().await?;
-                    return Err(StorageError::InvalidInput(msg));
-                }
-            };
+        }
 
         let mut seen_keys: HashSet<(i32, Uuid)> = HashSet::new();
         let mut covered_new_epoch_devices: HashSet<Uuid> =
@@ -788,19 +947,6 @@ impl PostgresStore {
                 return Err(StorageError::InvalidInput(
                     "every target_device_id must be an active device of a current conversation member".into(),
                 ));
-            }
-            if let Err(msg) = verify_envelope_signature_with_key(
-                &sender_verifying_key,
-                conversation_id,
-                env.epoch,
-                sender_device_id,
-                env.target_device_id,
-                &env.ephemeral_pub,
-                &env.wrapped_key,
-                &env.signature,
-            ) {
-                tx.rollback().await?;
-                return Err(StorageError::InvalidInput(msg));
             }
             covered_new_epoch_devices.insert(env.target_device_id);
         }
@@ -859,19 +1005,6 @@ impl PostgresStore {
                         "every target_device_id must be an active device of a current conversation member".into(),
                     ));
                 }
-            }
-            if let Err(msg) = verify_envelope_signature_with_key(
-                &sender_verifying_key,
-                conversation_id,
-                env.epoch,
-                sender_device_id,
-                env.target_device_id,
-                &env.ephemeral_pub,
-                &env.wrapped_key,
-                &env.signature,
-            ) {
-                tx.rollback().await?;
-                return Err(StorageError::InvalidInput(msg));
             }
         }
 
@@ -952,7 +1085,9 @@ impl PostgresStore {
     /// `current_e2ee_epoch` (e.g., when a member links a new device or receives shared history).
     ///
     /// - Enforces per-member `min_e2ee_epoch` (PR33-H4).
-    /// - Verifies each envelope's ECDSA P-256 signature against `sender_device.sign_pub`.
+    /// - Verifies each envelope's ECDSA P-256 signature against `sender_device.sign_pub`
+    ///   off-thread in `spawn_blocking` before acquiring DB locks, then re-asserts
+    ///   `(owner, active, sign_pub)` unchanged under `FOR SHARE`.
     /// - When a user backfills their own device (`target_owner == actor_id`), allows
     ///   overwriting an existing third-party-sent envelope so a malicious peer cannot
     ///   permanently squat a device's `(conv, epoch, target_device_id)` slot (PR33-H5).
@@ -962,6 +1097,42 @@ impl PostgresStore {
         actor_id: Uuid,
         sender_device_id: Uuid,
         envelopes: &[NewKeyEnvelope],
+        now: OffsetDateTime,
+    ) -> StorageResult<Vec<ConversationKeyEnvelope>> {
+        if envelopes.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "at least one key envelope is required".into(),
+            ));
+        }
+        let verified_sender_sign_pub = self
+            .preverify_conversation_envelopes(
+                conversation_id,
+                actor_id,
+                sender_device_id,
+                None,
+                true,
+                &[],
+                envelopes,
+            )
+            .await?;
+        self.insert_conversation_e2ee_envelopes_preverified(
+            conversation_id,
+            actor_id,
+            sender_device_id,
+            envelopes,
+            &verified_sender_sign_pub,
+            now,
+        )
+        .await
+    }
+
+    pub(crate) async fn insert_conversation_e2ee_envelopes_preverified(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+        sender_device_id: Uuid,
+        envelopes: &[NewKeyEnvelope],
+        verified_sender_sign_pub: &str,
         now: OffsetDateTime,
     ) -> StorageResult<Vec<ConversationKeyEnvelope>> {
         if envelopes.is_empty() {
@@ -1044,23 +1215,24 @@ impl PostgresStore {
             })
             .collect();
 
-        let sender_sign_pub = match device_info.get(&sender_device_id) {
-            Some((owner_id, None, sign_pub)) if *owner_id == actor_id => sign_pub.as_str(),
+        // Re-assert under FOR SHARE that sender_device_id is still active, owned by
+        // actor_id, and bound to the exact `sign_pub` verified off-thread.
+        match device_info.get(&sender_device_id) {
+            Some((owner_id, None, sign_pub)) if *owner_id == actor_id => {
+                if sign_pub != verified_sender_sign_pub {
+                    tx.rollback().await?;
+                    return Err(StorageError::Forbidden(
+                        "sender_device_id signing key changed during verification; retry".into(),
+                    ));
+                }
+            }
             _ => {
                 tx.rollback().await?;
                 return Err(StorageError::Forbidden(
                     "sender_device_id is not an active device belonging to you".into(),
                 ));
             }
-        };
-        let sender_verifying_key =
-            match parse_p256_verifying_key_b64(sender_sign_pub, "sender_device.sign_pub") {
-                Ok(vk) => vk,
-                Err(msg) => {
-                    tx.rollback().await?;
-                    return Err(StorageError::InvalidInput(msg));
-                }
-            };
+        }
 
         let sender_min_epoch = *min_epoch_by_user.get(&actor_id).unwrap_or(&1);
         let is_group_owner = creator_id == Some(actor_id);
@@ -1092,19 +1264,6 @@ impl PostgresStore {
             match device_info.get(&env.target_device_id) {
                 Some((owner_id, None, _)) => match min_epoch_by_user.get(owner_id) {
                     Some(&min_ep) if env.epoch >= min_ep => {
-                        if let Err(msg) = verify_envelope_signature_with_key(
-                            &sender_verifying_key,
-                            conversation_id,
-                            env.epoch,
-                            sender_device_id,
-                            env.target_device_id,
-                            &env.ephemeral_pub,
-                            &env.wrapped_key,
-                            &env.signature,
-                        ) {
-                            tx.rollback().await?;
-                            return Err(StorageError::InvalidInput(msg));
-                        }
                         if *owner_id == actor_id {
                             self_envelopes.push(env);
                         } else if is_group_owner {

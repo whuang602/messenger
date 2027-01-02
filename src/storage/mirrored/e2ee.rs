@@ -99,7 +99,6 @@ impl MirroredStore {
                     identity: result.identity.clone(),
                     revoked_devices: result.revoked_devices.clone(),
                     evicted_device_ids: result.evicted_device_ids.clone(),
-                    evicted_envelopes: evicted_envelopes.clone(),
                     delete_backup: result.deleted_backup,
                 })
                 .await;
@@ -155,12 +154,11 @@ impl MirroredStore {
             let reg = this.postgres.register_user_device(&device).await?;
             let pg_elapsed = t0.elapsed();
 
-            let evicted_envelopes = reg.evicted_envelopes.clone();
+            let evicted_envelopes = reg.evicted_envelopes;
             let pending = this
                 .enqueue_mirror_write(MirrorWrite::PutUserDevice {
                     device: reg.device.clone(),
                     evicted_device_ids: reg.evicted_device_ids,
-                    evicted_envelopes: reg.evicted_envelopes,
                 })
                 .await;
             drop(_lock);
@@ -262,7 +260,6 @@ impl MirroredStore {
                     this.enqueue_mirror_write(MirrorWrite::PutUserDevice {
                         device: dev.clone(),
                         evicted_device_ids: Vec::new(),
-                        evicted_envelopes: Vec::new(),
                     })
                     .await
                 }
@@ -297,6 +294,31 @@ impl MirroredStore {
         historical_envelopes: Vec<NewKeyEnvelope>,
         now: OffsetDateTime,
     ) -> StorageResult<EpochRotationResult> {
+        if new_epoch_envelopes.is_empty() {
+            return Err(crate::storage::StorageError::InvalidInput(
+                "at least one key envelope is required to rotate an E2EE epoch".into(),
+            ));
+        }
+        if expected_current_epoch < 0 {
+            return Err(crate::storage::StorageError::InvalidInput(
+                "expected_current_epoch must be non-negative".into(),
+            ));
+        }
+        // Pre-verify all ECDSA P-256 envelope signatures on Tokio's blocking pool BEFORE
+        // acquiring `lock_conversation` or opening a PostgreSQL `FOR UPDATE` transaction.
+        let verified_sender_sign_pub = self
+            .postgres
+            .preverify_conversation_envelopes(
+                conversation_id,
+                actor_id,
+                sender_device_id,
+                Some(expected_current_epoch),
+                false,
+                &new_epoch_envelopes,
+                &historical_envelopes,
+            )
+            .await?;
+
         let this = self.clone();
         let now = truncate_to_utc_micros(now);
         detached(async move {
@@ -304,13 +326,14 @@ impl MirroredStore {
             let t0 = Instant::now();
             let result = this
                 .postgres
-                .create_conversation_e2ee_epoch(
+                .create_conversation_e2ee_epoch_preverified(
                     conversation_id,
                     actor_id,
                     sender_device_id,
                     expected_current_epoch,
                     &new_epoch_envelopes,
                     &historical_envelopes,
+                    &verified_sender_sign_pub,
                     now,
                 )
                 .await?;
@@ -346,6 +369,26 @@ impl MirroredStore {
         envelopes: Vec<NewKeyEnvelope>,
         now: OffsetDateTime,
     ) -> StorageResult<Vec<ConversationKeyEnvelope>> {
+        if envelopes.is_empty() {
+            return Err(crate::storage::StorageError::InvalidInput(
+                "at least one key envelope is required".into(),
+            ));
+        }
+        // Pre-verify all ECDSA P-256 envelope signatures on Tokio's blocking pool BEFORE
+        // acquiring `lock_conversation` or opening a PostgreSQL `FOR UPDATE` transaction.
+        let verified_sender_sign_pub = self
+            .postgres
+            .preverify_conversation_envelopes(
+                conversation_id,
+                actor_id,
+                sender_device_id,
+                None,
+                true,
+                &[],
+                &envelopes,
+            )
+            .await?;
+
         let this = self.clone();
         let now = truncate_to_utc_micros(now);
         detached(async move {
@@ -353,11 +396,12 @@ impl MirroredStore {
             let t0 = Instant::now();
             let inserted = this
                 .postgres
-                .insert_conversation_e2ee_envelopes(
+                .insert_conversation_e2ee_envelopes_preverified(
                     conversation_id,
                     actor_id,
                     sender_device_id,
                     &envelopes,
+                    &verified_sender_sign_pub,
                     now,
                 )
                 .await?;

@@ -1186,29 +1186,26 @@ pub(crate) fn delete_orphan_attachment(engine: &Engine, attachment_id: Uuid) -> 
 
 // ---- E2EE Identities, Devices, Envelopes, and Backups ----
 
-fn stage_evict_devices_and_envelopes(
+fn stage_evict_devices(
     engine: &Engine,
     batch: &mut WriteBatch,
     user_id: Uuid,
     evicted_device_ids: &[Uuid],
-    evicted_envelopes: &[(Uuid, i32, Uuid)],
-) {
+) -> StorageResult<()> {
     for &dev_id in evicted_device_ids {
         let dev_key = e2ee_dev_key(user_id, dev_id);
         if engine.contains_key(dev_key.as_bytes()) {
             batch.delete(dev_key.into_bytes());
         }
+        // Only delete the secondary `e2ee_dev_by_id` index if it still points to `user_id`,
+        // preventing a delayed eviction mirror write from clobbering another user's live
+        // index if an evicted `device_id` was reused immediately after PG commit.
         let idx_key = e2ee_dev_by_id_key(dev_id);
-        if engine.contains_key(idx_key.as_bytes()) {
+        if get_uuid(engine, &idx_key)? == Some(user_id) {
             batch.delete(idx_key.into_bytes());
         }
     }
-    for &(conv_id, epoch, target_dev_id) in evicted_envelopes {
-        let env_key = e2ee_env_key(conv_id, epoch, target_dev_id);
-        if engine.contains_key(env_key.as_bytes()) {
-            batch.delete(env_key.into_bytes());
-        }
-    }
+    Ok(())
 }
 
 pub(super) fn put_user_identity(
@@ -1216,7 +1213,6 @@ pub(super) fn put_user_identity(
     identity: &UserIdentity,
     revoked_devices: &[UserDevice],
     evicted_device_ids: &[Uuid],
-    evicted_envelopes: &[(Uuid, i32, Uuid)],
     delete_backup: bool,
 ) -> StorageResult<()> {
     let mut batch = WriteBatch::new();
@@ -1232,13 +1228,7 @@ pub(super) fn put_user_identity(
             device.user_id.to_string().into_bytes(),
         );
     }
-    stage_evict_devices_and_envelopes(
-        engine,
-        &mut batch,
-        identity.user_id,
-        evicted_device_ids,
-        evicted_envelopes,
-    );
+    stage_evict_devices(engine, &mut batch, identity.user_id, evicted_device_ids)?;
     if delete_backup {
         let meta_key = e2ee_bak_meta_key(identity.user_id);
         if engine.contains_key(meta_key.as_bytes()) {
@@ -1273,7 +1263,6 @@ pub(super) fn put_user_device(
     engine: &Engine,
     device: &UserDevice,
     evicted_device_ids: &[Uuid],
-    evicted_envelopes: &[(Uuid, i32, Uuid)],
 ) -> StorageResult<()> {
     let mut to_store = device.clone();
     // Preserve `revoked_at` monotonously so a stale write can never un-revoke an
@@ -1290,13 +1279,7 @@ pub(super) fn put_user_device(
     let mut batch = WriteBatch::new();
     // Match PostgreSQL's evict-then-insert order so an eviction can never erase the
     // newly registered device if keys ever overlap.
-    stage_evict_devices_and_envelopes(
-        engine,
-        &mut batch,
-        to_store.user_id,
-        evicted_device_ids,
-        evicted_envelopes,
-    );
+    stage_evict_devices(engine, &mut batch, to_store.user_id, evicted_device_ids)?;
     batch_put_json(&mut batch, &dev_key, &to_store)?;
     batch.set(
         e2ee_dev_by_id_key(to_store.device_id).into_bytes(),
