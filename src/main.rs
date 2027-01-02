@@ -135,7 +135,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || summary.conversations > 0
                 || summary.messages > 0
                 || summary.read_cursors > 0
-                || summary.attachments > 0)
+                || summary.attachments > 0
+                || summary.e2ee_identities > 0
+                || summary.e2ee_devices > 0
+                || summary.e2ee_envelopes > 0
+                || summary.e2ee_backups > 0)
         {
             tracing::info!(
                 users = summary.users,
@@ -144,6 +148,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 messages = summary.messages,
                 read_cursors = summary.read_cursors,
                 attachments = summary.attachments,
+                e2ee_identities = summary.e2ee_identities,
+                e2ee_devices = summary.e2ee_devices,
+                e2ee_envelopes = summary.e2ee_envelopes,
+                e2ee_backups = summary.e2ee_backups,
                 "backfilled empty custom db from postgres"
             );
         }

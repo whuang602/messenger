@@ -1,5 +1,6 @@
 mod audit;
 mod backfill;
+mod e2ee;
 mod reencrypt;
 mod telemetry;
 
@@ -701,11 +702,12 @@ impl MirroredStore {
                 .await?;
             let pg_elapsed = t0.elapsed();
             let pending = match updated.as_ref() {
-                Some((canonical, Some(visible_from_seq))) => {
+                Some((canonical, Some((visible_from_seq, min_e2ee_epoch)))) => {
                     this.enqueue_mirror_write(MirrorWrite::AddConversationMember {
                         conversation: canonical.clone(),
                         added_user_id: target_user_id,
                         visible_from_seq: *visible_from_seq,
+                        min_e2ee_epoch: *min_e2ee_epoch,
                     })
                     .await
                 }
@@ -746,10 +748,11 @@ impl MirroredStore {
                 .await?;
             let pg_elapsed = t0.elapsed();
             let pending = match updated.as_ref() {
-                Some(canonical) => {
+                Some(res) => {
                     this.enqueue_mirror_write(MirrorWrite::RemoveConversationMember {
-                        conversation: canonical.clone(),
+                        conversation: res.conversation.clone(),
                         removed_user_id: target_user_id,
+                        purged_envelopes: res.purged_envelopes.clone(),
                     })
                     .await
                 }
@@ -765,7 +768,7 @@ impl MirroredStore {
                 )
                 .await;
             }
-            Ok(updated)
+            Ok(updated.map(|r| r.conversation))
         })
         .await
     }
@@ -1209,7 +1212,7 @@ impl MirroredStore {
                     ring.encrypt_attachment_bytes(id, conversation_id, &body)
                         .map_err(StorageError::Encryption)?
                 } else {
-                    Vec::from(body)
+                    crate::crypto::escape_plaintext_attachment_bytes(&body)
                 };
                 Ok((sha256, data))
             };
@@ -1235,6 +1238,23 @@ impl MirroredStore {
             },
             data,
         };
+        self.persist_prepared_attachment_with_quota(att, max_total_bytes)
+            .await
+    }
+
+    /// Encrypts (or `MRAW\x01`-escapes) a pre-built attachment and persists it under quota.
+    pub async fn create_attachment_with_quota(
+        &self,
+        mut att: Attachment,
+        max_total_bytes: u64,
+    ) -> StorageResult<AttachmentMeta> {
+        if let Some(ref key_ring) = self.key_ring {
+            att.data = key_ring
+                .encrypt_attachment_bytes(att.meta.id, att.meta.conversation_id, &att.data)
+                .map_err(StorageError::Encryption)?;
+        } else {
+            att.data = crate::crypto::escape_plaintext_attachment_bytes(&att.data);
+        }
         self.persist_prepared_attachment_with_quota(att, max_total_bytes)
             .await
     }

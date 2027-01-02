@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::models::{
-    AttachmentMeta, MAX_IMAGE_BYTES, detect_image_content_type, sanitize_attachment_filename,
-    utc_now_micros,
+    AttachmentMeta, MAX_ENCRYPTED_BLOB_BYTES, MAX_IMAGE_BYTES, MIN_ENCRYPTED_BLOB_BYTES,
+    detect_image_content_type, sanitize_attachment_filename, utc_now_micros,
 };
 use crate::storage::{AttachmentAccess, IfNoneMatch};
 
@@ -30,9 +30,14 @@ pub(super) async fn upload_conversation_image(
 ) -> Result<(StatusCode, Json<AttachmentMeta>), AppError> {
     state.check_attachment_rate_limit(auth.user.id)?;
 
-    state
+    let conv = state
         .require_conversation_member(conversation_id, auth.user.id)
         .await?;
+    if conv.current_e2ee_epoch > 0 {
+        return Err(AppError::E2eeRequired(
+            "this conversation has end-to-end encryption enabled; upload encrypted blobs via /blobs instead".into(),
+        ));
+    }
 
     if body.is_empty() {
         return Err(AppError::BadRequest("image payload cannot be empty".into()));
@@ -64,6 +69,51 @@ pub(super) async fn upload_conversation_image(
             auth.user.id,
             detected_type.to_string(),
             filename,
+            utc_now_micros(),
+            body,
+            state.max_total_attachment_bytes,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// Stores an opaque client-encrypted attachment blob (`16..=MAX_ENCRYPTED_BLOB_BYTES`)
+/// without raster magic-byte sniffing, using generic placeholder metadata
+/// (`application/octet-stream`, `encrypted.bin`) so plaintext filenames and MIME types
+/// never reach the server.
+pub(super) async fn upload_conversation_blob(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(conversation_id): Path<Uuid>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<AttachmentMeta>), AppError> {
+    state.check_attachment_rate_limit(auth.user.id)?;
+
+    state
+        .require_conversation_member(conversation_id, auth.user.id)
+        .await?;
+
+    if body.len() < MIN_ENCRYPTED_BLOB_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "encrypted blob must be at least {MIN_ENCRYPTED_BLOB_BYTES} bytes"
+        )));
+    }
+    if body.len() > MAX_ENCRYPTED_BLOB_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "encrypted blob exceeds maximum size of {MAX_ENCRYPTED_BLOB_BYTES} bytes"
+        )));
+    }
+
+    state.acquire_attachment_rate_limit_slot(auth.user.id)?;
+
+    let created = state
+        .store
+        .create_attachment_from_bytes_with_quota(
+            Uuid::new_v4(),
+            conversation_id,
+            auth.user.id,
+            "application/octet-stream".to_string(),
+            "encrypted.bin".to_string(),
             utc_now_micros(),
             body,
             state.max_total_attachment_bytes,
@@ -109,7 +159,7 @@ fn extract_if_none_match(headers: &HeaderMap) -> Option<IfNoneMatch> {
     }
 }
 
-/// Streams exact stored image bytes back to authorized conversation members with
+/// Streams exact stored attachment bytes back to authorized conversation members with
 /// SHA-256 verification headers and strict sandboxed content headers.
 pub(super) async fn download_attachment(
     State(state): State<AppState>,
@@ -174,7 +224,11 @@ pub(super) async fn download_attachment(
             }
         })
         .collect();
-    let disposition = format!("inline; filename=\"{ascii_name}\"");
+    let disposition = if attachment.meta.content_type == "application/octet-stream" {
+        format!("attachment; filename=\"{ascii_name}\"")
+    } else {
+        format!("inline; filename=\"{ascii_name}\"")
+    };
     let etag = format!("\"{}\"", attachment.meta.sha256);
 
     let mut resp = Response::builder()

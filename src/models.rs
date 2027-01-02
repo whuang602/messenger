@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub use crate::e2ee::*;
+
 /// Maximum accepted raw image upload size (10 MiB).
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum number of members allowed in a group conversation.
@@ -195,7 +197,7 @@ pub fn normalize_group_name(raw: &str) -> Result<String, String> {
     if !has_visible_message_content(trimmed) {
         return Err("group name cannot be empty".into());
     }
-    if trimmed.chars().any(is_disallowed_group_name_char) {
+    if trimmed.chars().any(is_disallowed_label_char) {
         return Err(
             "group name contains disallowed control, BiDi, or invisible formatting characters"
                 .into(),
@@ -213,7 +215,7 @@ pub fn normalize_group_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn is_disallowed_group_name_char(c: char) -> bool {
+pub(crate) fn is_disallowed_label_char(c: char) -> bool {
     c == '\0'
         || c.is_control()
         || matches!(
@@ -244,6 +246,9 @@ fn is_disallowed_group_name_char(c: char) -> bool {
                 | '\u{FFA0}'
                 // BOM / Zero-Width No-Break Space
                 | '\u{FEFF}'
+                // Unicode Tags and Variation Selectors Supplement (invisible spoofing chars)
+                | '\u{E0000}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}'
         )
 }
 
@@ -291,7 +296,7 @@ pub const MAX_USER_AGENT_BYTES: usize = 256;
 
 fn is_disallowed_user_agent_char(c: char) -> bool {
     c.is_control()
-        || is_disallowed_group_name_char(c)
+        || is_disallowed_label_char(c)
         || matches!(
             c,
             '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0000}'..='\u{E01EF}'
@@ -471,6 +476,8 @@ pub struct Conversation {
     pub creator_id: Option<Uuid>,
     #[serde(default)]
     pub share_history_with_new_members: bool,
+    #[serde(default)]
+    pub current_e2ee_epoch: i32,
     /// Always kept sorted ascending so comparisons across storage engines are deterministic.
     pub members: Vec<Uuid>,
     pub last_seq: i64,
@@ -498,11 +505,17 @@ pub struct ReadCursor {
     pub last_read_seq: i64,
 }
 
+fn default_min_e2ee_epoch() -> i32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberVisibility {
     pub conversation_id: Uuid,
     pub user_id: Uuid,
     pub visible_from_seq: i64,
+    #[serde(default = "default_min_e2ee_epoch")]
+    pub min_e2ee_epoch: i32,
 }
 
 /// API projection of a [`Conversation`] enriched with caller-specific read state
@@ -627,6 +640,20 @@ pub enum ServerWsMessage {
     },
     ConversationRemoved {
         conversation_id: Uuid,
+    },
+    EpochRotated {
+        conversation_id: Uuid,
+        epoch: i32,
+        sender_device_id: Uuid,
+    },
+    E2eeIdentityChanged {
+        user_id: Uuid,
+        identity_pub: String,
+    },
+    E2eeDeviceChanged {
+        user_id: Uuid,
+        device_id: Uuid,
+        action: String,
     },
     Pong,
     Error {

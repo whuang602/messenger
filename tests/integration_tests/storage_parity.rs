@@ -1985,6 +1985,7 @@ async fn migrate_v8_escapes_pre_v2_plaintext_prefixes_across_postgres_and_custom
                 name: None,
                 creator_id: None,
                 share_history_with_new_members: false,
+                current_e2ee_epoch: 0,
                 members,
                 last_seq: 6,
                 created_at: now,

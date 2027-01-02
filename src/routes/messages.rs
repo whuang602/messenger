@@ -7,7 +7,8 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::hub::ConnId;
 use crate::models::{
-    ConversationKind, Message, ServerWsMessage, has_visible_message_content, utc_now_micros,
+    ConversationKind, E2EE_MESSAGE_CONTENT_TYPE, MAX_E2EE_MESSAGE_BYTES, Message, ServerWsMessage,
+    has_visible_message_content, utc_now_micros,
 };
 use crate::storage::ValidatedMessageInput;
 
@@ -87,17 +88,35 @@ impl AppState {
                 "message caption cannot be whitespace or invisible characters only".into(),
             ));
         }
-        if input.body.len() > MAX_MESSAGE_BYTES {
+        let is_e2ee = input
+            .content_type
+            .as_deref()
+            .is_some_and(crate::models::is_e2ee_message_content_type);
+        if is_e2ee && !input.body.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            return Err(AppError::BadRequest(
+                "E2EE message body must contain printable ASCII characters only".into(),
+            ));
+        }
+        let max_body_bytes = if is_e2ee {
+            MAX_E2EE_MESSAGE_BYTES
+        } else {
+            MAX_MESSAGE_BYTES
+        };
+        if input.body.len() > max_body_bytes {
             return Err(AppError::BadRequest(format!(
-                "message body exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
+                "message body exceeds maximum size of {max_body_bytes} bytes"
             )));
         }
 
-        let explicit_content_type = input
-            .content_type
-            .as_deref()
-            .map(validate_content_type)
-            .transpose()?;
+        let explicit_content_type = if is_e2ee {
+            Some(E2EE_MESSAGE_CONTENT_TYPE.to_string())
+        } else {
+            input
+                .content_type
+                .as_deref()
+                .map(validate_content_type)
+                .transpose()?
+        };
 
         let create_res: Result<(ConversationKind, Message, Vec<Uuid>), AppError> =
             match (input.conversation_id, input.recipient_id) {

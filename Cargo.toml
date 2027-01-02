@@ -24,6 +24,7 @@ db-engine = { git = "https://github.com/whuang602/database.git", rev = "9211ed5d
 futures-util = "=0.3.34"
 hyper = { version = "=1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls"] }
 ring = "=0.17.14"
 rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
