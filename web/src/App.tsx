@@ -149,11 +149,12 @@ export function App() {
   }, [resetConversations, resetE2ee, resetMessages, resetNavigation, resetWebSocket])
 
   const selectedConv = convs.selectedConv
-  const { fetchAndVerifyBundles } = e2ee
+  const { fetchAndVerifyBundles, resetConversationSyncCache } = e2ee
   const handleRefreshSelectedBundles = useCallback(async () => {
     if (!selectedConv) return
     await fetchAndVerifyBundles(selectedConv.members)
-  }, [fetchAndVerifyBundles, selectedConv])
+    resetConversationSyncCache(selectedConv.id)
+  }, [fetchAndVerifyBundles, resetConversationSyncCache, selectedConv])
   const rawSelectedMessages = useMemo(
     () => (selectedConv ? (msgs.messagesByConv[selectedConv.id] ?? []) : []),
     [msgs.messagesByConv, selectedConv],
@@ -282,6 +283,7 @@ export function App() {
           onLoadOlder={msgs.handleLoadOlder}
           onRefresh={async () => {
             if (selectedConv) {
+              resetConversationSyncCache(selectedConv.id)
               await msgs.syncConversation(selectedConv.id, activeSession.token)
             }
           }}

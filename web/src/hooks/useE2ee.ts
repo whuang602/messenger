@@ -88,6 +88,7 @@ export interface E2eeController {
     convContext?: { id: string; members: readonly string[] },
   ) => Promise<void>
   applyDecryptedView: (msg: UiMessage) => UiMessage
+  resetConversationSyncCache: (convId: string) => void
   onEpochRotated: (convId: string, epoch: number, memberIds: readonly string[]) => void
   onPeerE2eeChanged: (userId: string) => void
   resetE2ee: () => void
@@ -179,6 +180,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
   const failedDecryptRevisionRef = useRef<Map<string, number>>(new Map())
   const decryptInFlightRef = useRef<Set<string>>(new Set())
   const syncedEpochAttemptRef = useRef<Set<string>>(new Set())
+  const pendingResetConvsRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
     decryptedRef.current = decryptedByMsgId
@@ -193,24 +195,46 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
   const sessionUserId = activeSession?.user.id ?? null
   useEffect(() => {
     if (!sessionKey || !sessionUserId) {
+      engineRef.current?.dispose()
       engineRef.current = null
       decryptedRef.current = {}
       failedDecryptRevisionRef.current.clear()
       syncedEpochAttemptRef.current.clear()
+      pendingResetConvsRef.current.clear()
       return
     }
 
     const epoch = sessionEpochRef.current
+    const expectedUserId = sessionUserId
     const controller = new AbortController()
     const engine = new E2eeEngine({
       api,
       serverUrl,
-      userId: sessionUserId,
-      getToken: () => sessionRef.current?.token ?? null,
+      userId: expectedUserId,
+      getToken: () => {
+        if (
+          epoch !== sessionEpochRef.current ||
+          controller.signal.aborted ||
+          sessionRef.current?.user.id !== expectedUserId
+        ) {
+          throw new DOMException('E2EE session invalidated', 'AbortError')
+        }
+        return sessionRef.current?.token ?? null
+      },
       store: createDefaultE2eeVaultStore(),
       onChange: () => {
-        if (epoch !== sessionEpochRef.current || controller.signal.aborted) return
-        setSnapshot(readEngineSnapshot(engine))
+        if (epoch !== sessionEpochRef.current || controller.signal.aborted || engine.isDisposed()) {
+          return
+        }
+        const nextSnap = readEngineSnapshot(engine)
+        if (nextSnap.status !== 'ready') {
+          decryptedRef.current = {}
+          failedDecryptRevisionRef.current.clear()
+          syncedEpochAttemptRef.current.clear()
+          pendingResetConvsRef.current.clear()
+          setDecryptedByMsgId({})
+        }
+        setSnapshot(nextSnap)
         setRevision((n) => {
           const next = n + 1
           revisionRef.current = next
@@ -223,7 +247,9 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
     void engine
       .bootstrap(controller.signal)
       .then(() => {
-        if (epoch !== sessionEpochRef.current || controller.signal.aborted) return
+        if (epoch !== sessionEpochRef.current || controller.signal.aborted || engine.isDisposed()) {
+          return
+        }
         setBootstrapError(null)
         setSnapshot(readEngineSnapshot(engine))
         setRevision((n) => {
@@ -233,7 +259,12 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
         })
       })
       .catch((err: unknown) => {
-        if (epoch !== sessionEpochRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (
+          epoch !== sessionEpochRef.current ||
+          controller.signal.aborted ||
+          engine.isDisposed() ||
+          isAbortError(err)
+        ) {
           return
         }
         if (handleAuthError(err, epoch)) return
@@ -242,7 +273,11 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       })
 
     return () => {
+      engine.dispose()
       controller.abort()
+      if (engineRef.current === engine) {
+        engineRef.current = null
+      }
     }
   }, [api, handleAuthError, serverUrl, sessionEpochRef, sessionKey, sessionRef, sessionUserId])
 
@@ -263,6 +298,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       const res = await getEngine().setupNewIdentity(label, sessionAbortRef.current.signal)
       syncedEpochAttemptRef.current.clear()
       failedDecryptRevisionRef.current.clear()
+      pendingResetConvsRef.current.clear()
       decryptedRef.current = {}
       setDecryptedByMsgId({})
       return res
@@ -279,6 +315,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       )
       syncedEpochAttemptRef.current.clear()
       failedDecryptRevisionRef.current.clear()
+      pendingResetConvsRef.current.clear()
       decryptedRef.current = {}
       setDecryptedByMsgId({})
       return res
@@ -295,6 +332,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       )
       syncedEpochAttemptRef.current.clear()
       failedDecryptRevisionRef.current.clear()
+      pendingResetConvsRef.current.clear()
       decryptedRef.current = {}
       setDecryptedByMsgId({})
       return res
@@ -313,6 +351,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       if (res.revokedSelf) {
         syncedEpochAttemptRef.current.clear()
         failedDecryptRevisionRef.current.clear()
+        pendingResetConvsRef.current.clear()
         decryptedRef.current = {}
         setDecryptedByMsgId({})
       }
@@ -325,6 +364,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
     await getEngine().clearLocalVault()
     syncedEpochAttemptRef.current.clear()
     failedDecryptRevisionRef.current.clear()
+    pendingResetConvsRef.current.clear()
     decryptedRef.current = {}
     setDecryptedByMsgId({})
   }, [getEngine])
@@ -468,9 +508,16 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       convContext?: { id: string; members: readonly string[] },
     ) => {
       const engine = engineRef.current
-      if (!engine) return
+      if (!engine || engine.isDisposed()) return
       const sessionEpoch = sessionEpochRef.current
       const currentRevision = revisionRef.current
+      const startStatus = engine.getStatus()
+
+      const isStale = () =>
+        sessionEpoch !== sessionEpochRef.current ||
+        engine !== engineRef.current ||
+        engine.isDisposed() ||
+        (startStatus === 'ready' && engine.getStatus() !== 'ready')
 
       const candidates = messages.filter((m) => {
         if (m.content_type !== E2EE_MESSAGE_CONTENT_TYPE) return false
@@ -490,6 +537,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       if (candidates.length === 0) return
 
       const candidateKeys = candidates.map((m) => decryptCacheKey(m))
+      const touchedConvIds = new Set(candidates.map((m) => m.conversation_id))
       for (const key of candidateKeys) decryptInFlightRef.current.add(key)
       try {
         const updates: Record<string, DecryptedMessageInfo> = {}
@@ -499,7 +547,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
         for (const msg of candidates) {
           const key = decryptCacheKey(msg)
           const info = await engine.decryptMessage(msg)
-          if (sessionEpoch !== sessionEpochRef.current) return
+          if (isStale()) return
           if (!info) continue
           if (
             info.status === 'failed' &&
@@ -529,27 +577,32 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
                 : undefined,
             )
             .catch(() => 0)
-          if (sessionEpoch !== sessionEpochRef.current) return
+          if (isStale()) return
           if (newlyUnwrapped > 0) {
             for (const msg of candidates) {
               const key = decryptCacheKey(msg)
               if (updates[key]?.status === 'failed') {
                 const retryInfo = await engine.decryptMessage(msg)
+                if (isStale()) return
                 if (retryInfo) updates[key] = retryInfo
               }
             }
           }
         }
 
+        if (isStale()) return
+
         for (const [key, info] of Object.entries(updates)) {
           if (info.status === 'failed') {
-            failedDecryptRevisionRef.current.set(key, revisionRef.current)
+            // Stamp failures with the revision captured when this pass started so a
+            // concurrent manual Refresh (`resetConversationSyncCache`) is never suppressed.
+            failedDecryptRevisionRef.current.set(key, currentRevision)
           } else {
             failedDecryptRevisionRef.current.delete(key)
           }
         }
 
-        if (Object.keys(updates).length > 0 && sessionEpoch === sessionEpochRef.current) {
+        if (Object.keys(updates).length > 0 && !isStale()) {
           setDecryptedByMsgId((prev) => {
             let changed = false
             for (const [key, info] of Object.entries(updates)) {
@@ -563,6 +616,29 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
         }
       } finally {
         for (const key of candidateKeys) decryptInFlightRef.current.delete(key)
+        let shouldRebump = false
+        for (const cid of touchedConvIds) {
+          if (!pendingResetConvsRef.current.has(cid)) continue
+          shouldRebump = true
+          const prefix = `${cid}:`
+          let stillInFlight = false
+          for (const key of decryptInFlightRef.current) {
+            if (key.startsWith(prefix)) {
+              stillInFlight = true
+              break
+            }
+          }
+          if (!stillInFlight) {
+            pendingResetConvsRef.current.delete(cid)
+          }
+        }
+        if (shouldRebump && !isStale()) {
+          setRevision((n) => {
+            const next = n + 1
+            revisionRef.current = next
+            return next
+          })
+        }
       }
     },
     [sessionAbortRef, sessionEpochRef],
@@ -583,6 +659,42 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
     },
     [decryptedByMsgId],
   )
+
+  const resetConversationSyncCache = useCallback((convId: string) => {
+    const prefix = `${convId}:`
+    for (const key of syncedEpochAttemptRef.current) {
+      if (key.startsWith(prefix)) syncedEpochAttemptRef.current.delete(key)
+    }
+    for (const key of failedDecryptRevisionRef.current.keys()) {
+      if (key.startsWith(prefix)) failedDecryptRevisionRef.current.delete(key)
+    }
+    // If a decryption pass for `convId` is already in flight, queue a follow-up revision
+    // bump once it exits `decryptInFlightRef` so manual Refresh is never swallowed.
+    for (const key of decryptInFlightRef.current) {
+      if (key.startsWith(prefix)) {
+        pendingResetConvsRef.current.add(convId)
+        break
+      }
+    }
+    setDecryptedByMsgId((prev) => {
+      let changed = false
+      const next: Record<string, DecryptedMessageInfo> = {}
+      for (const [key, info] of Object.entries(prev)) {
+        if (key.startsWith(prefix) && info.status === 'failed') {
+          changed = true
+        } else {
+          next[key] = info
+        }
+      }
+      if (changed) decryptedRef.current = next
+      return changed ? next : prev
+    })
+    setRevision((n) => {
+      const next = n + 1
+      revisionRef.current = next
+      return next
+    })
+  }, [])
 
   const onEpochRotated = useCallback(
     (convId: string, epoch: number, memberIds: readonly string[]) => {
@@ -605,12 +717,14 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
   )
 
   const resetE2ee = useCallback(() => {
+    engineRef.current?.dispose()
     engineRef.current = null
     revisionRef.current = 0
     decryptedRef.current = {}
     failedDecryptRevisionRef.current.clear()
     decryptInFlightRef.current.clear()
     syncedEpochAttemptRef.current.clear()
+    pendingResetConvsRef.current.clear()
     setDecryptedByMsgId({})
     setPendingPlaintext(null)
     setSetupModalOpen(false)
@@ -661,6 +775,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       rotateAfterMembershipChange,
       ensureMessagesDecrypted,
       applyDecryptedView,
+      resetConversationSyncCache,
       onEpochRotated,
       onPeerE2eeChanged,
       resetE2ee,
@@ -687,6 +802,7 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
       openVerifyModal,
       pendingPlaintext,
       refreshMyDevices,
+      resetConversationSyncCache,
       resetE2ee,
       resetIdentity,
       restoreFromRecoveryKey,

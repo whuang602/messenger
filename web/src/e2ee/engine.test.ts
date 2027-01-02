@@ -5,6 +5,7 @@ import type { AttachmentMeta, Conversation, Message } from '../types.ts'
 import {
   computeSafetyNumber,
   encodeBase64,
+  formatQrIdentityPayload,
   generateDeviceKeyMaterial,
   generateEpochKey,
   randomUuid,
@@ -44,6 +45,7 @@ class MockE2eeBackend {
   convEpochs = new Map<string, number>()
   envelopes: ConversationKeyEnvelope[] = []
   blobs = new Map<string, { bytes: Uint8Array; meta: AttachmentMeta }>()
+  conversations = new Map<string, Conversation>()
   restrictedBackfillDeviceIds = new Set<string>()
   backfillCalls = 0
   lastResetPassword: string | undefined
@@ -53,6 +55,11 @@ class MockE2eeBackend {
 
   apiFor(userId: string): MessengerApi {
     const partial: Partial<MessengerApi> = {
+      listConversations: async () =>
+        Array.from(this.conversations.values()).map((c) => ({
+          ...c,
+          current_e2ee_epoch: this.convEpochs.get(c.id) ?? c.current_e2ee_epoch ?? 0,
+        })),
       putE2eeIdentity: async (_t, { identity_pub, reset, current_password }) => {
         const existing = this.identities.get(userId)
         if (existing && existing.identity_pub !== identity_pub && !reset) {
@@ -1242,5 +1249,360 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
     await aliceTab3.resetIdentity('alice-password-123', 'Alice Reset Tab 3')
     await aliceTab2.fetchAndVerifyBundles([aliceId])
     assert.equal(aliceTab2.getStatus(), 'needs_recovery')
+  })
+
+  it('prevents orphaned backup overwrite on dispose, survives clock skew, avoids archiving MitM keys, clears stale caches, and recovers 409 without winning envelope', async () => {
+    const backend = new MockE2eeBackend()
+    const aliceId = randomUuid()
+    const bobId = randomUuid()
+    const carolId = randomUuid()
+    const convId = randomUuid()
+
+    // 1. Dispose cancels queued backup sync so logout/account-switch never overwrites User B's backup.
+    const aliceStore = new MemoryE2eeVaultStore()
+    let backupWritesAfterDispose = 0
+    const rawAliceApi = backend.apiFor(aliceId)
+    let disposedFlag = false
+    const instrumentedApi = {
+      ...rawAliceApi,
+      putE2eeBackup: async (
+        token: string | null | undefined,
+        req: PutBackupRequest,
+        signal?: AbortSignal,
+      ) => {
+        if (disposedFlag) backupWritesAfterDispose += 1
+        return rawAliceApi.putE2eeBackup(token, req, signal)
+      },
+    } as unknown as MessengerApi
+    const alice = new E2eeEngine({
+      api: instrumentedApi,
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: aliceStore,
+    })
+    const aliceSetup = await alice.setupNewIdentity('Alice 1')
+    const bob = new E2eeEngine({
+      api: backend.apiFor(bobId),
+      serverUrl: '',
+      userId: bobId,
+      getToken: () => 'tok-bob',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await bob.setupNewIdentity('Bob 1')
+    const carol = new E2eeEngine({
+      api: backend.apiFor(carolId),
+      serverUrl: '',
+      userId: carolId,
+      getToken: () => 'tok-carol',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await carol.setupNewIdentity('Carol 1')
+
+    // Queue a backup sync and immediately dispose before microtask executes.
+    disposedFlag = true
+    alice.scheduleBackupSync()
+    alice.dispose()
+    await alice.flushBackupSync()
+    assert.equal(alice.isDisposed(), true)
+    assert.equal(backupWritesAfterDispose, 0)
+
+    // 2. Clock-skewed on-disk vault cannot wipe QR mismatch_alarm or Strict Mode toggles in persistVault.
+    const fakeClockMs = Date.now()
+    const skewStore = new MemoryE2eeVaultStore()
+    const aliceSkew = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: skewStore,
+      now: () => fakeClockMs,
+    })
+    await aliceSkew.restoreFromRecoveryKey(aliceSetup.recoveryKey, 'Alice Skew')
+    await aliceSkew.fetchAndVerifyBundles([bobId])
+    await aliceSkew.markContactVerified(bobId)
+    await aliceSkew.setStrictVerifiedOnly(true)
+    await aliceSkew.setStrictVerifiedOnly(true, convId)
+
+    // Simulate another device's clock being +5 minutes ahead on disk!
+    const skewedRecord = await skewStore.get(`same-origin::${aliceId.toLowerCase()}`)
+    assert.ok(skewedRecord)
+    const futureIso = new Date(fakeClockMs + 5 * 60_000).toISOString()
+    skewedRecord.pinnedIdentities[bobId].verified_at = futureIso
+    skewedRecord.pinnedIdentities[bobId].pinned_at = futureIso
+    skewedRecord.strictUpdatedAt = futureIso
+    skewedRecord.strictConversationsUpdatedAt = { [convId]: futureIso }
+    await skewStore.put(skewedRecord)
+
+    // Scan a mismatching QR code (Carol's key formatted as Bob's userId -> QR mismatch alarm).
+    const mismatchQr = formatQrIdentityPayload(bobId, carol.getIdentityPub()!)
+    const qrRes = await aliceSkew.verifyContactByQr(mismatchQr, bobId)
+    assert.equal(qrRes.outcome, 'mismatch_alarm')
+    const afterAlarmDisk = await skewStore.get(`same-origin::${aliceId.toLowerCase()}`)
+    assert.ok(
+      afterAlarmDisk?.pinnedIdentities[bobId]?.mismatch_alarm,
+      'mismatch_alarm must survive persistVault even when on-disk verified_at is clock-skewed ahead',
+    )
+    assert.ok(
+      Date.parse(afterAlarmDisk!.pinnedIdentities[bobId].mismatch_alarm!.detected_at) >
+        Date.parse(futureIso),
+    )
+
+    // Disable global + per-conv strict mode under clock skew -> must persist false, not revert to true!
+    await aliceSkew.setStrictVerifiedOnly(false)
+    await aliceSkew.setStrictVerifiedOnly(false, convId)
+    assert.equal(aliceSkew.getStrictVerifiedOnly(), false)
+    assert.equal(aliceSkew.isStrictForConversation(convId), false)
+    const afterStrictDisk = await skewStore.get(`same-origin::${aliceId.toLowerCase()}`)
+    assert.equal(afterStrictDisk?.strictVerifiedOnly, false)
+    assert.equal(Boolean(afterStrictDisk?.strictConversations[convId]), false)
+
+    // 3. Resolving QR mismatch_alarm to the scanned QR key must NOT archive the rejected TOFU/MitM key.
+    const rejectedKey = aliceSkew.getPinnedIdentities()[bobId].identity_pub
+    await aliceSkew.acceptKeyChange(bobId, carol.getIdentityPub()!, true)
+    const resolvedPin = aliceSkew.getPinnedIdentities()[bobId]
+    assert.equal(resolvedPin.identity_pub, carol.getIdentityPub()!)
+    assert.equal(resolvedPin.mismatch_alarm, null)
+    assert.equal(
+      resolvedPin.previous_identity_pubs?.includes(rejectedKey) ?? false,
+      false,
+      'rejected MitM/TOFU key must NOT be archived in previous_identity_pubs',
+    )
+
+    // 4. Historical messages authenticated via previous_identity_pubs decrypt cleanly,
+    //    but MUST report senderVerified: false even if the contact's NEW identity is Verified ✓!
+    const daveId = randomUuid()
+    const dave = new E2eeEngine({
+      api: backend.apiFor(daveId),
+      serverUrl: '',
+      userId: daveId,
+      getToken: () => 'tok-dave',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await dave.setupNewIdentity('Dave 1')
+    const aliceHist = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await aliceHist.restoreFromRecoveryKey(aliceSetup.recoveryKey, 'Alice Hist')
+    const dm: Conversation = {
+      id: convId,
+      kind: 'direct',
+      name: null,
+      direct_key: `${aliceId}:${daveId}`,
+      members: [aliceId, daveId],
+      last_seq: 0,
+      current_e2ee_epoch: 0,
+      created_at: new Date().toISOString(),
+    }
+    backend.conversations.set(convId, dm)
+    const daveFirst = await dave.encryptOutgoingMessage(dm, 'Before reset')
+    dm.current_e2ee_epoch = daveFirst.epoch
+    await aliceHist.syncConversationEnvelopes(convId, dm.members)
+    const histMsg: Message = {
+      id: randomUuid(),
+      conversation_id: convId,
+      seq: 1,
+      sender_id: daveId,
+      recipient_id: aliceId,
+      content_type: E2EE_MESSAGE_CONTENT_TYPE,
+      body: daveFirst.wireBody,
+      created_at: new Date().toISOString(),
+      delivered_at: null,
+    }
+    // Dave resets his identity -> Alice accepts & marks Dave's NEW key Verified ✓.
+    await dave.resetIdentity('dave-password-123', 'Dave Reset')
+    await aliceHist.fetchAndVerifyBundles([daveId])
+    assert.equal(aliceHist.getVerifiedContact(daveId)?.status, 'key_changed')
+    await aliceHist.acceptKeyChange(daveId, dave.getIdentityPub()!, true)
+    assert.equal(aliceHist.getVerifiedContact(daveId)?.status, 'verified')
+
+    const decOld = await aliceHist.decryptMessage(histMsg)
+    assert.equal(decOld?.status, 'decrypted')
+    assert.equal(decOld?.text, 'Before reset')
+    assert.equal(
+      decOld?.senderVerified,
+      false,
+      'message verified only via archived previous_identity_pubs must not display as Verified',
+    )
+
+    // 5. Stale verifiedContacts cache populated BEFORE restoreFromRecoveryKey MUST be cleared on restore
+    //    (and on transitionToSelfRevokedOrReset).
+    const preRestoreTab = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: new MemoryE2eeVaultStore(),
+    })
+    // Populate verifiedContacts before vault init (e.g., user opened Encryption Info modal first).
+    await preRestoreTab.fetchAndVerifyBundles([bobId])
+    assert.ok(preRestoreTab.getVerifiedContact(bobId))
+    await preRestoreTab.restoreFromRecoveryKey(aliceSetup.recoveryKey, 'Alice PreRestore')
+    assert.equal(
+      preRestoreTab.getVerifiedContact(bobId),
+      null,
+      'verifiedContacts cache must be cleared on restoreFromRecoveryKey',
+    )
+
+    // Remote self-revocation also clears verifiedContacts cache.
+    await preRestoreTab.fetchAndVerifyBundles([bobId])
+    assert.ok(preRestoreTab.getVerifiedContact(bobId))
+    await aliceHist.revokeDevice(preRestoreTab.getDeviceId()!)
+    await preRestoreTab.refreshMyDevices()
+    assert.equal(preRestoreTab.getStatus(), 'device_revoked')
+    assert.equal(
+      preRestoreTab.getVerifiedContact(bobId),
+      null,
+      'verifiedContacts cache must be cleared on transitionToSelfRevokedOrReset',
+    )
+
+    // 6. 409 recovery when server advanced epoch AND this device has NO envelope for the winning epoch:
+    //    `ensureWritableEpoch` refreshes server conversation state via `listConversations` instead
+    //    of stalling on stale `expected_current_epoch`.
+    const curEpoch = backend.convEpochs.get(convId) ?? 1
+    backend.convEpochs.set(convId, curEpoch + 1) // Server advanced without an envelope for aliceHist!
+    const staleConvView: Conversation = {
+      ...dm,
+      current_e2ee_epoch: curEpoch,
+    }
+    const recovered = await aliceHist.ensureWritableEpoch(staleConvView, { forceRotate: true })
+    assert.equal(recovered.rotated, true)
+    assert.equal(recovered.epoch, curEpoch + 2)
+  })
+
+  it('preserves local QR mismatch alarm on 409 clock skew, never re-archives rejected MitM keys on merge, and clears clock-skewed disk alarms on Keep Server Key', async () => {
+    const backend = new MockE2eeBackend()
+    const aliceId = randomUuid()
+    const bobId = randomUuid()
+    const carolId = randomUuid()
+
+    const baseMs = Date.UTC(2027, 0, 1, 14, 0, 0)
+    const fastClockMs = baseMs + 5 * 60 * 1000 // +5m skewed sibling device
+
+    const aliceFastStore = new MemoryE2eeVaultStore()
+    const aliceSlowStore = new MemoryE2eeVaultStore()
+    const aliceFast = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: aliceFastStore,
+      now: () => fastClockMs,
+    })
+    const bob = new E2eeEngine({
+      api: backend.apiFor(bobId),
+      serverUrl: '',
+      userId: bobId,
+      getToken: () => 'tok-bob',
+      store: new MemoryE2eeVaultStore(),
+      now: () => baseMs,
+    })
+    const carol = new E2eeEngine({
+      api: backend.apiFor(carolId),
+      serverUrl: '',
+      userId: carolId,
+      getToken: () => 'tok-carol',
+      store: new MemoryE2eeVaultStore(),
+      now: () => baseMs,
+    })
+
+    const aliceSetup = await aliceFast.setupNewIdentity('Alice Fast')
+    await bob.setupNewIdentity('Bob')
+    await carol.setupNewIdentity('Carol')
+
+    // Alice Slow restores from Recovery Key at backup version 1, then both pin Bob via TOFU.
+    const aliceSlow = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: aliceSlowStore,
+      now: () => baseMs,
+    })
+    await aliceSlow.restoreFromRecoveryKey(aliceSetup.recoveryKey, 'Alice Slow')
+    await aliceSlow.fetchAndVerifyBundles([bobId])
+    await aliceSlow.flushBackupSync()
+
+    // Alice Fast (clock +5m) marks Bob verified and uploads backup (advancing server backup version).
+    await aliceFast.fetchAndVerifyBundles([bobId])
+    await aliceFast.markContactVerified(bobId)
+    await aliceFast.flushBackupSync()
+
+    // 1. Alice Slow (stale backupVersion + slower clock) scans Carol's key as Bob's QR -> raises
+    //    mismatch_alarm -> backup upload hits 409 and merges Alice Fast's +5m verified_at.
+    //    The locally raised QR mismatch alarm MUST survive the 409 merge!
+    const bobQrDifferentKey = formatQrIdentityPayload(bobId, carol.getIdentityPub()!)
+    const qrRes = await aliceSlow.verifyContactByQr(bobQrDifferentKey, bobId)
+    assert.equal(qrRes.outcome, 'mismatch_alarm')
+    await aliceSlow.flushBackupSync()
+
+    const pinAfter409 = aliceSlow.getPinnedIdentities()[bobId]
+    assert.ok(
+      pinAfter409?.mismatch_alarm,
+      'locally raised QR mismatch alarm must survive 409 merge with clock-skewed remote verified_at',
+    )
+    assert.equal(pinAfter409?.mismatch_alarm?.qr_identity_pub, carol.getIdentityPub())
+
+    // 2. Alice Slow resolves the QR mismatch to the scanned QR key (Carol's key), rejecting Bob's old TOFU key.
+    //    Then Alice Fast (still holding Bob's old key) uploads a backup causing a 409 merge on Alice Slow
+    //    (or vice versa): the rejected old key must NEVER be re-archived into `previous_identity_pubs`!
+    await aliceSlow.acceptKeyChange(bobId, carol.getIdentityPub()!, true)
+    await aliceSlow.flushBackupSync()
+    assert.ok(
+      !(aliceSlow.getPinnedIdentities()[bobId]?.previous_identity_pubs ?? []).includes(
+        bob.getIdentityPub()!,
+      ),
+      'rejected MitM key must not be archived locally',
+    )
+    // Trigger merge on Alice Fast (which still has Bob's old key as its active pin) against server backup.
+    await aliceFast.setStrictVerifiedOnly(true)
+    await aliceFast.flushBackupSync()
+    assert.equal(aliceFast.getPinnedIdentities()[bobId]?.identity_pub, carol.getIdentityPub())
+    assert.ok(
+      !(aliceFast.getPinnedIdentities()[bobId]?.previous_identity_pubs ?? []).includes(
+        bob.getIdentityPub()!,
+      ),
+      'mergePinnedIdentities must never re-archive rejected MitM key into previous_identity_pubs',
+    )
+
+    // 3. Shared IndexedDB tab scenario: Tab A writes a clock-skewed (+5m) mismatch_alarm on disk;
+    //    Tab B (slower clock) clicks "Keep Server Key (Unverified)" (`acceptKeyChange(uid, sameKey, false)`).
+    //    Tab B's persistVault must bump `pinned_at` past the skewed on-disk `detected_at` so the alarm clears.
+    const sharedStore = new MemoryE2eeVaultStore()
+    const tabA = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: sharedStore,
+      now: () => fastClockMs,
+    })
+    await tabA.restoreFromRecoveryKey(aliceSetup.recoveryKey, 'Shared Tab')
+    await tabA.fetchAndVerifyBundles([carolId])
+    const tabB = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: sharedStore,
+      now: () => baseMs,
+    })
+    await tabB.bootstrap()
+    // Tab A (+5m) raises a QR mismatch alarm for Carol and writes it to sharedStore.
+    const fakeCarolQr = formatQrIdentityPayload(carolId, bob.getIdentityPub()!)
+    const tabAQr = await tabA.verifyContactByQr(fakeCarolQr, carolId)
+    assert.equal(tabAQr.outcome, 'mismatch_alarm')
+    // Tab B (baseMs) resolves by keeping server key (unverified): same identity_pub, markVerified=false.
+    await tabB.acceptKeyChange(carolId, carol.getIdentityPub()!, false)
+    assert.equal(
+      tabB.getPinnedIdentities()[carolId]?.mismatch_alarm,
+      null,
+      'Keep Server Key (Unverified) must clear a clock-skewed on-disk mismatch_alarm',
+    )
+    assert.equal(tabB.getVerifiedContact(carolId)?.status, 'tofu')
   })
 })

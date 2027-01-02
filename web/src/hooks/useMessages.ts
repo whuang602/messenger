@@ -557,11 +557,27 @@ export function useMessages({
         return 'plaintext'
       }
       await e2ee.fetchAndVerifyBundles(conv.members)
-      const fullConv = conversationsRef.current.find((c) => c.id === conv.id)
+      let fullConv = conversationsRef.current.find((c) => c.id === conv.id)
       if (!fullConv) {
         throw new Error('Conversation is no longer available.')
       }
+      // If a member joined while bundles were being fetched, fetch their bundle too before
+      // evaluating security state so an E2EE-enabled newcomer does not trigger a false block.
+      const fetchedSet = new Set(conv.members)
+      const addedMembers = fullConv.members.filter((m) => !fetchedSet.has(m))
+      if (addedMembers.length > 0) {
+        await e2ee.fetchAndVerifyBundles(addedMembers)
+        fullConv = conversationsRef.current.find((c) => c.id === conv.id)
+        if (!fullConv) {
+          throw new Error('Conversation is no longer available.')
+        }
+      }
       const sec = e2ee.inspectConversationSecurity(fullConv)
+      if (sec.kind === 'e2ee_not_ready') {
+        throw new Error(
+          'End-to-end encryption is not ready on this device (it may have been revoked or reset). Unlock or set up E2EE before sending.',
+        )
+      }
       if (sec.kind === 'downgrade_blocked') {
         throw new Error(
           'Security alarm: a previously verified contact no longer advertises an E2EE key. Sending is blocked to prevent a downgrade attack.',
@@ -606,12 +622,27 @@ export function useMessages({
     ) => {
       const current = sessionRef.current
       if (!current) return
-      const conv = conversationsRef.current.find((c) => c.id === convId)
-      if (!conv) return
+      const initialConv = conversationsRef.current.find((c) => c.id === convId)
+      if (!initialConv) return
       const epoch = sessionEpochRef.current
 
-      const mode = await resolveSendMode(conv, opts)
+      let mode = await resolveSendMode(initialConv, opts)
       if (epoch !== sessionEpochRef.current) return
+      // Re-read the latest conversation snapshot after `await` so concurrent WS membership
+      // removals/additions or epoch advances are never missed before encrypting.
+      let conv = conversationsRef.current.find((c) => c.id === convId)
+      if (!conv) return
+      if (
+        conv.members.length !== initialConv.members.length ||
+        conv.members.some((m, i) => m !== initialConv.members[i]) ||
+        (conv.current_e2ee_epoch ?? 0) !== (initialConv.current_e2ee_epoch ?? 0)
+      ) {
+        mode = await resolveSendMode(conv, opts)
+        if (epoch !== sessionEpochRef.current) return
+        conv = conversationsRef.current.find((c) => c.id === convId)
+        if (!conv) return
+      }
+
       if (typeof mode === 'object') {
         e2ee?.setPendingPlaintext({
           convId,
@@ -621,6 +652,9 @@ export function useMessages({
           replaceMsgId,
         })
         return
+      }
+      if (mode === 'plaintext' && (conv.current_e2ee_epoch ?? 0) > 0) {
+        throw new Error('This conversation is now end-to-end encrypted. Please retry sending.')
       }
 
       let wireBody = body
@@ -734,13 +768,30 @@ export function useMessages({
     ) => {
       const current = sessionRef.current
       if (!current) return
-      const conv = conversationsRef.current.find((c) => c.id === convId)
-      if (!conv) return
+      const initialConv = conversationsRef.current.find((c) => c.id === convId)
+      if (!initialConv) return
       const epoch = sessionEpochRef.current
 
       try {
-        const mode = await resolveSendMode(conv, opts)
+        let mode = await resolveSendMode(initialConv, opts)
         if (epoch !== sessionEpochRef.current) return
+        let conv = conversationsRef.current.find((c) => c.id === convId)
+        if (!conv) {
+          throw new Error('Conversation is no longer available.')
+        }
+        if (
+          conv.members.length !== initialConv.members.length ||
+          conv.members.some((m, i) => m !== initialConv.members[i]) ||
+          (conv.current_e2ee_epoch ?? 0) !== (initialConv.current_e2ee_epoch ?? 0)
+        ) {
+          mode = await resolveSendMode(conv, opts)
+          if (epoch !== sessionEpochRef.current) return
+          conv = conversationsRef.current.find((c) => c.id === convId)
+          if (!conv) {
+            throw new Error('Conversation is no longer available.')
+          }
+        }
+
         if (typeof mode === 'object') {
           e2ee?.setPendingPlaintext({
             convId,
@@ -751,14 +802,32 @@ export function useMessages({
           })
           return
         }
+        if (mode === 'plaintext' && (conv.current_e2ee_epoch ?? 0) > 0) {
+          throw new Error('This conversation is now end-to-end encrypted. Please retry sending.')
+        }
 
         const clientMsgId = generateClientMsgId()
         if (mode === 'encrypt' && e2ee) {
           const { uploaded, descriptor } = await e2ee.encryptAndUploadAttachment(conv, file)
           if (epoch !== sessionEpochRef.current) return
-          const enc = await e2ee.encryptOutgoingMessage(conv, caption, descriptor)
+          // Re-read conversation and re-validate E2EE policy AFTER multi-second blob upload
+          // so any member removal or key-change alarm arriving mid-upload forces rotation/blocking.
+          const postUploadConv = conversationsRef.current.find((c) => c.id === convId)
+          if (!postUploadConv) {
+            throw new Error('Conversation is no longer available.')
+          }
+          const postUploadMode = await resolveSendMode(postUploadConv, opts)
           if (epoch !== sessionEpochRef.current) return
-          applyEpochRotated(conv.id, enc.epoch)
+          if (postUploadMode !== 'encrypt') {
+            throw new Error('Conversation membership or security changed during upload; please retry.')
+          }
+          const finalConv = conversationsRef.current.find((c) => c.id === convId)
+          if (!finalConv) {
+            throw new Error('Conversation is no longer available.')
+          }
+          const enc = await e2ee.encryptOutgoingMessage(finalConv, caption, descriptor)
+          if (epoch !== sessionEpochRef.current) return
+          applyEpochRotated(finalConv.id, enc.epoch)
 
           const persisted = await api.sendMessageHttp(
             current.token,
@@ -794,6 +863,13 @@ export function useMessages({
           sessionAbortRef.current.signal,
         )
         if (epoch !== sessionEpochRef.current) return
+        const postPlainConv = conversationsRef.current.find((c) => c.id === convId)
+        if (!postPlainConv) {
+          throw new Error('Conversation is no longer available.')
+        }
+        if ((postPlainConv.current_e2ee_epoch ?? 0) > 0) {
+          throw new Error('This conversation is now end-to-end encrypted. Please retry sending.')
+        }
 
         const persisted = await api.sendMessageHttp(
           current.token,
