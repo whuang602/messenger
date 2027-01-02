@@ -410,8 +410,16 @@ pub(super) async fn create_conversation_epoch(
     Path(conversation_id): Path<Uuid>,
     Json(req): Json<CreateEpochRequest>,
 ) -> Result<(StatusCode, Json<EpochRotationResponse>), AppError> {
-    state.check_e2ee_write_rate_limit(auth.user.id)?;
-    state.check_e2ee_conv_epoch_rate_limit(conversation_id)?;
+    // Acquire the caller's per-user write slot BEFORE membership checks and O(N)
+    // P-256 validation so invalid trailing payloads cannot perform unthrottled CPU work.
+    state.acquire_e2ee_write_rate_limit_slot(auth.user.id)?;
+    // Verify membership BEFORE touching the shared per-conversation epoch bucket so
+    // kicked or non-member callers cannot DoS legitimate rotations or probe activity.
+    state
+        .require_conversation_member(conversation_id, auth.user.id)
+        .await?;
+    state.acquire_e2ee_conv_epoch_rate_limit_slot(conversation_id)?;
+
     if req.expected_current_epoch < 0 {
         return Err(AppError::BadRequest(
             "expected_current_epoch must be non-negative".into(),
@@ -465,9 +473,6 @@ pub(super) async fn create_conversation_epoch(
         )?);
     }
 
-    state.acquire_e2ee_write_rate_limit_slot(auth.user.id)?;
-    state.acquire_e2ee_conv_epoch_rate_limit_slot(conversation_id)?;
-
     let result = state
         .store
         .create_conversation_e2ee_epoch(
@@ -513,7 +518,8 @@ pub(super) async fn backfill_conversation_envelopes(
     Path(conversation_id): Path<Uuid>,
     Json(req): Json<BackfillEnvelopesRequest>,
 ) -> Result<Json<EnvelopesBackfillResponse>, AppError> {
-    state.check_e2ee_write_rate_limit(auth.user.id)?;
+    // Acquire the caller's per-user write slot BEFORE O(N) P-256 validation.
+    state.acquire_e2ee_write_rate_limit_slot(auth.user.id)?;
     if req.envelopes.is_empty() {
         return Err(AppError::BadRequest(
             "envelopes cannot be empty".into(),
@@ -540,8 +546,6 @@ pub(super) async fn backfill_conversation_envelopes(
             &env.signature,
         )?);
     }
-
-    state.acquire_e2ee_write_rate_limit_slot(auth.user.id)?;
 
     let inserted = state
         .store
@@ -617,13 +621,17 @@ pub(super) async fn list_conversation_envelopes(
 /// `PUT /api/v1/e2ee/backup`
 ///
 /// Creates (`expected_version = 0`) or atomically updates (`expected_version = current`)
-/// the authenticated user's opaque encrypted Recovery Key backup blob.
+/// the authenticated user's opaque encrypted Recovery Key backup blob. Note that any
+/// active authenticated session can update the backup via optimistic locking for
+/// seamless multi-device sync.
 pub(super) async fn put_backup(
     State(state): State<AppState>,
     auth: AuthContext,
     Json(req): Json<PutBackupRequest>,
 ) -> Result<(StatusCode, Json<UserKeyBackupMeta>), AppError> {
-    state.check_e2ee_backup_rate_limit(auth.user.id)?;
+    // Acquire the caller's backup rate-limit slot BEFORE 2 MiB base64 decode +
+    // canonical re-encoding so malformed payloads cannot burn unthrottled CPU/memory.
+    state.acquire_e2ee_backup_rate_limit_slot(auth.user.id)?;
     if req.expected_version < 0 {
         return Err(AppError::BadRequest(
             "expected_version must be non-negative".into(),
@@ -631,8 +639,6 @@ pub(super) async fn put_backup(
     }
     let nonce = validate_gcm_nonce_b64(&req.nonce, "nonce").map_err(AppError::BadRequest)?;
     let ciphertext = validate_backup_ciphertext_b64(&req.ciphertext).map_err(AppError::BadRequest)?;
-
-    state.acquire_e2ee_backup_rate_limit_slot(auth.user.id)?;
 
     let res = state
         .store
@@ -681,8 +687,9 @@ pub(super) async fn get_backup(
 /// `DELETE /api/v1/e2ee/backup`
 ///
 /// Deletes the authenticated user's encrypted Recovery Key backup (idempotent),
-/// requiring current-password re-authentication so a stolen session alone cannot
-/// destroy a user's recovery blob.
+/// requiring current-password re-authentication to guard against accidental
+/// deletion (note: active sessions can still `PUT` backup updates via optimistic
+/// locking for seamless multi-device sync).
 pub(super) async fn delete_backup(
     State(state): State<AppState>,
     ClientIp(client_ip): ClientIp,

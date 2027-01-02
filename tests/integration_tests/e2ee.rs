@@ -2,7 +2,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use messenger_server::models::{
     AttachmentMeta, E2EE_MESSAGE_CONTENT_TYPE, MAX_ACTIVE_DEVICES_PER_USER, UserDevice,
-    UserE2eeBundle, UserKeyBackupMeta, device_root_signature_message, sha256_hex,
+    UserE2eeBundle, UserKeyBackupMeta, device_root_signature_message, envelope_signature_message,
+    sha256_hex,
 };
 use messenger_server::routes::{
     E2eeBackupDeleteResponse, E2eeBackupResponse, E2eeBundlesResponse, E2eeDevicesResponse,
@@ -43,6 +44,82 @@ fn sign_device_root(
     let msg = device_root_signature_message(user_id, device_id, sign_pub, dh_pub);
     let sig: P256Signature = sk.sign(msg.as_bytes());
     BASE64_STD.encode(sig.to_bytes())
+}
+
+fn sign_envelope(
+    sender_seed: u8,
+    conversation_id: Uuid,
+    epoch: i32,
+    sender_device_id: Uuid,
+    target_device_id: Uuid,
+    ephemeral_pub: &str,
+    wrapped_key: &str,
+) -> String {
+    let sk = signing_key(sender_seed);
+    let msg = envelope_signature_message(
+        conversation_id,
+        epoch,
+        sender_device_id,
+        target_device_id,
+        ephemeral_pub,
+        wrapped_key,
+    );
+    let sig: P256Signature = sk.sign(msg.as_bytes());
+    BASE64_STD.encode(sig.to_bytes())
+}
+
+fn signed_new_env(
+    sender_seed: u8,
+    conversation_id: Uuid,
+    epoch: i32,
+    sender_device_id: Uuid,
+    target_device_id: Uuid,
+    ephemeral_pub: String,
+    wrapped_key: String,
+) -> serde_json::Value {
+    let signature = sign_envelope(
+        sender_seed,
+        conversation_id,
+        epoch,
+        sender_device_id,
+        target_device_id,
+        &ephemeral_pub,
+        &wrapped_key,
+    );
+    json!({
+        "target_device_id": target_device_id,
+        "ephemeral_pub": ephemeral_pub,
+        "wrapped_key": wrapped_key,
+        "signature": signature,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn signed_hist_env(
+    sender_seed: u8,
+    conversation_id: Uuid,
+    epoch: i32,
+    sender_device_id: Uuid,
+    target_device_id: Uuid,
+    ephemeral_pub: String,
+    wrapped_key: String,
+) -> serde_json::Value {
+    let signature = sign_envelope(
+        sender_seed,
+        conversation_id,
+        epoch,
+        sender_device_id,
+        target_device_id,
+        &ephemeral_pub,
+        &wrapped_key,
+    );
+    json!({
+        "epoch": epoch,
+        "target_device_id": target_device_id,
+        "ephemeral_pub": ephemeral_pub,
+        "wrapped_key": wrapped_key,
+        "signature": signature,
+    })
 }
 
 fn sample_wrapped_key(seed: u8) -> String {
@@ -636,18 +713,8 @@ async fn e2ee_epoch_rotation_cas_race_ws_fanout_and_envelope_isolation() {
             "expected_current_epoch": 0,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x60),
-                    "wrapped_key": sample_wrapped_key(0x61),
-                    "signature": sample_sig(0x62),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x63),
-                    "wrapped_key": sample_wrapped_key(0x64),
-                    "signature": sample_sig(0x65),
-                }
+                signed_new_env(0x10, conv.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x60), sample_wrapped_key(0x61)),
+                signed_new_env(0x10, conv.id, 1, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x63), sample_wrapped_key(0x64)),
             ]
         }))
         .send()
@@ -688,8 +755,10 @@ async fn e2ee_epoch_rotation_cas_race_ws_fanout_and_envelope_isolation() {
         } else {
             bob_dev.device_id
         };
+        let sender_seed = if i % 2 == 0 { 0x10u8 } else { 0x20u8 };
         let a_dev = alice_dev.device_id;
         let b_dev = bob_dev.device_id;
+        let cid = conv.id;
         async move {
             client
                 .post(url)
@@ -698,18 +767,8 @@ async fn e2ee_epoch_rotation_cas_race_ws_fanout_and_envelope_isolation() {
                     "expected_current_epoch": 1,
                     "sender_device_id": sender_dev,
                     "envelopes": [
-                        {
-                            "target_device_id": a_dev,
-                            "ephemeral_pub": sample_pubkey(0x70 + i as u8),
-                            "wrapped_key": sample_wrapped_key(0x78 + i as u8),
-                            "signature": sample_sig(0x80 + i as u8),
-                        },
-                        {
-                            "target_device_id": b_dev,
-                            "ephemeral_pub": sample_pubkey(0x90 + i as u8),
-                            "wrapped_key": sample_wrapped_key(0x98 + i as u8),
-                            "signature": sample_sig(0xA0 + i as u8),
-                        }
+                        signed_new_env(sender_seed, cid, 2, sender_dev, a_dev, sample_pubkey(0x70 + i as u8), sample_wrapped_key(0x78 + i as u8)),
+                        signed_new_env(sender_seed, cid, 2, sender_dev, b_dev, sample_pubkey(0x90 + i as u8), sample_wrapped_key(0x98 + i as u8)),
                     ]
                 }))
                 .send()
@@ -946,18 +1005,8 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
             "expected_current_epoch": 0,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x50),
-                    "wrapped_key": sample_wrapped_key(0x51),
-                    "signature": sample_sig(0x52),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x53),
-                    "wrapped_key": sample_wrapped_key(0x54),
-                    "signature": sample_sig(0x55),
-                }
+                signed_new_env(0x11, private_group.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x50), sample_wrapped_key(0x51)),
+                signed_new_env(0x11, private_group.id, 1, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x53), sample_wrapped_key(0x54)),
             ]
         }))
         .send()
@@ -997,13 +1046,9 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .bearer_auth(bob_tok)
         .json(&json!({
             "sender_device_id": bob_dev.device_id,
-            "envelopes": [{
-                "epoch": 1,
-                "target_device_id": carol_dev1.device_id,
-                "ephemeral_pub": sample_pubkey(0x5E),
-                "wrapped_key": sample_wrapped_key(0x5F),
-                "signature": sample_sig(0x60),
-            }]
+            "envelopes": [
+                signed_hist_env(0x21, private_group.id, 1, bob_dev.device_id, carol_dev1.device_id, sample_pubkey(0x5E), sample_wrapped_key(0x5F)),
+            ]
         }))
         .send()
         .await
@@ -1022,32 +1067,13 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
             "expected_current_epoch": 1,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x5A),
-                    "wrapped_key": sample_wrapped_key(0x5B),
-                    "signature": sample_sig(0x5C),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x5D),
-                    "wrapped_key": sample_wrapped_key(0x5E),
-                    "signature": sample_sig(0x5F),
-                },
-                {
-                    "target_device_id": carol_dev1.device_id,
-                    "ephemeral_pub": sample_pubkey(0x60),
-                    "wrapped_key": sample_wrapped_key(0x61),
-                    "signature": sample_sig(0x62),
-                }
+                signed_new_env(0x11, private_group.id, 2, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x5A), sample_wrapped_key(0x5B)),
+                signed_new_env(0x11, private_group.id, 2, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x5D), sample_wrapped_key(0x5E)),
+                signed_new_env(0x11, private_group.id, 2, alice_dev.device_id, carol_dev1.device_id, sample_pubkey(0x60), sample_wrapped_key(0x61)),
             ],
-            "historical_envelopes": [{
-                "epoch": 1,
-                "target_device_id": carol_dev1.device_id,
-                "ephemeral_pub": sample_pubkey(0x63),
-                "wrapped_key": sample_wrapped_key(0x64),
-                "signature": sample_sig(0x65),
-            }]
+            "historical_envelopes": [
+                signed_hist_env(0x11, private_group.id, 1, alice_dev.device_id, carol_dev1.device_id, sample_pubkey(0x63), sample_wrapped_key(0x64)),
+            ]
         }))
         .send()
         .await
@@ -1066,24 +1092,9 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
             "expected_current_epoch": 1,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x66),
-                    "wrapped_key": sample_wrapped_key(0x67),
-                    "signature": sample_sig(0x68),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x69),
-                    "wrapped_key": sample_wrapped_key(0x6A),
-                    "signature": sample_sig(0x6B),
-                },
-                {
-                    "target_device_id": carol_dev1.device_id,
-                    "ephemeral_pub": sample_pubkey(0x6C),
-                    "wrapped_key": sample_wrapped_key(0x6D),
-                    "signature": sample_sig(0x6E),
-                }
+                signed_new_env(0x11, private_group.id, 2, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x66), sample_wrapped_key(0x67)),
+                signed_new_env(0x11, private_group.id, 2, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x69), sample_wrapped_key(0x6A)),
+                signed_new_env(0x11, private_group.id, 2, alice_dev.device_id, carol_dev1.device_id, sample_pubkey(0x6C), sample_wrapped_key(0x6D)),
             ]
         }))
         .send()
@@ -1101,13 +1112,9 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .bearer_auth(alice_tok)
         .json(&json!({
             "sender_device_id": alice_dev.device_id,
-            "envelopes": [{
-                "epoch": 1,
-                "target_device_id": carol_dev1.device_id,
-                "ephemeral_pub": sample_pubkey(0x70),
-                "wrapped_key": sample_wrapped_key(0x71),
-                "signature": sample_sig(0x72),
-            }]
+            "envelopes": [
+                signed_hist_env(0x11, private_group.id, 1, alice_dev.device_id, carol_dev1.device_id, sample_pubkey(0x70), sample_wrapped_key(0x71)),
+            ]
         }))
         .send()
         .await
@@ -1126,13 +1133,9 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .bearer_auth(carol_tok)
         .json(&json!({
             "sender_device_id": carol_dev1.device_id,
-            "envelopes": [{
-                "epoch": 2,
-                "target_device_id": carol_dev2.device_id,
-                "ephemeral_pub": sample_pubkey(0x73),
-                "wrapped_key": sample_wrapped_key(0x74),
-                "signature": sample_sig(0x75),
-            }]
+            "envelopes": [
+                signed_hist_env(0x31, private_group.id, 2, carol_dev1.device_id, carol_dev2.device_id, sample_pubkey(0x73), sample_wrapped_key(0x74)),
+            ]
         }))
         .send()
         .await
@@ -1151,13 +1154,9 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .bearer_auth(carol_tok)
         .json(&json!({
             "sender_device_id": carol_dev1.device_id,
-            "envelopes": [{
-                "epoch": 2,
-                "target_device_id": carol_dev2.device_id,
-                "ephemeral_pub": sample_pubkey(0x76),
-                "wrapped_key": sample_wrapped_key(0x77),
-                "signature": sample_sig(0x78),
-            }]
+            "envelopes": [
+                signed_hist_env(0x31, private_group.id, 2, carol_dev1.device_id, carol_dev2.device_id, sample_pubkey(0x76), sample_wrapped_key(0x77)),
+            ]
         }))
         .send()
         .await
@@ -1194,18 +1193,8 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
             "expected_current_epoch": 0,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x80),
-                    "wrapped_key": sample_wrapped_key(0x81),
-                    "signature": sample_sig(0x82),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x83),
-                    "wrapped_key": sample_wrapped_key(0x84),
-                    "signature": sample_sig(0x85),
-                }
+                signed_new_env(0x11, shared_group.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x80), sample_wrapped_key(0x81)),
+                signed_new_env(0x11, shared_group.id, 1, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x83), sample_wrapped_key(0x84)),
             ]
         }))
         .send()
@@ -1244,13 +1233,9 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
         .bearer_auth(bob_tok)
         .json(&json!({
             "sender_device_id": bob_dev.device_id,
-            "envelopes": [{
-                "epoch": 1,
-                "target_device_id": dave_dev.device_id,
-                "ephemeral_pub": sample_pubkey(0x99),
-                "wrapped_key": sample_wrapped_key(0x99),
-                "signature": sample_sig(0x99),
-            }]
+            "envelopes": [
+                signed_hist_env(0x21, shared_group.id, 1, bob_dev.device_id, dave_dev.device_id, sample_pubkey(0x99), sample_wrapped_key(0x99)),
+            ]
         }))
         .send()
         .await
@@ -1268,32 +1253,13 @@ async fn e2ee_historical_envelopes_respect_group_history_visibility() {
             "expected_current_epoch": 1,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x80),
-                    "wrapped_key": sample_wrapped_key(0x81),
-                    "signature": sample_sig(0x82),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x89),
-                    "wrapped_key": sample_wrapped_key(0x8A),
-                    "signature": sample_sig(0x8B),
-                },
-                {
-                    "target_device_id": dave_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x83),
-                    "wrapped_key": sample_wrapped_key(0x84),
-                    "signature": sample_sig(0x85),
-                }
+                signed_new_env(0x11, shared_group.id, 2, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x80), sample_wrapped_key(0x81)),
+                signed_new_env(0x11, shared_group.id, 2, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x89), sample_wrapped_key(0x8A)),
+                signed_new_env(0x11, shared_group.id, 2, alice_dev.device_id, dave_dev.device_id, sample_pubkey(0x83), sample_wrapped_key(0x84)),
             ],
-            "historical_envelopes": [{
-                "epoch": 1,
-                "target_device_id": dave_dev.device_id,
-                "ephemeral_pub": sample_pubkey(0x86),
-                "wrapped_key": sample_wrapped_key(0x87),
-                "signature": sample_sig(0x88),
-            }]
+            "historical_envelopes": [
+                signed_hist_env(0x11, shared_group.id, 1, alice_dev.device_id, dave_dev.device_id, sample_pubkey(0x86), sample_wrapped_key(0x87)),
+            ]
         }))
         .send()
         .await
@@ -1640,18 +1606,8 @@ async fn e2ee_encrypted_blobs_and_32kib_e2ee_messages_over_http_and_ws() {
             "expected_current_epoch": 0,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0xA5),
-                    "wrapped_key": sample_wrapped_key(0xA5),
-                    "signature": sample_sig(0xA5),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0xA6),
-                    "wrapped_key": sample_wrapped_key(0xA6),
-                    "signature": sample_sig(0xA6),
-                }
+                signed_new_env(0xA3, conv.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0xA5), sample_wrapped_key(0xA5)),
+                signed_new_env(0xA3, conv.id, 1, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0xA6), sample_wrapped_key(0xA6)),
             ]
         }))
         .send()
@@ -1807,18 +1763,8 @@ async fn e2ee_startup_backfill_drift_detection_and_redaction() {
             "expected_current_epoch": 0,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x51),
-                    "wrapped_key": secret_wrapped,
-                    "signature": sample_sig(0x52),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x53),
-                    "wrapped_key": sample_wrapped_key(0x5B),
-                    "signature": sample_sig(0x54),
-                }
+                signed_new_env(0x10, conv.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x51), secret_wrapped.clone()),
+                signed_new_env(0x10, conv.id, 1, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x53), sample_wrapped_key(0x5B)),
             ]
         }))
         .send()
@@ -2239,18 +2185,8 @@ async fn e2ee_p256_validation_root_sig_eviction_and_device_lookup() {
             "expected_current_epoch": 0,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x30),
-                    "wrapped_key": sample_wrapped_key(0x31),
-                    "signature": sample_sig(0x32),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x33),
-                    "wrapped_key": sample_wrapped_key(0x34),
-                    "signature": sample_sig(0x35),
-                }
+                signed_new_env(0x10, conv.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x30), sample_wrapped_key(0x31)),
+                signed_new_env(0x10, conv.id, 1, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x33), sample_wrapped_key(0x34)),
             ]
         }))
         .send()
@@ -2420,12 +2356,9 @@ async fn e2ee_min_epoch_rejoin_zero_message_coverage_and_anti_squatting() {
         .json(&json!({
             "expected_current_epoch": 0,
             "sender_device_id": alice_dev.device_id,
-            "envelopes": [{
-                "target_device_id": alice_dev.device_id,
-                "ephemeral_pub": sample_pubkey(0x40),
-                "wrapped_key": sample_wrapped_key(0x41),
-                "signature": sample_sig(0x42),
-            }]
+            "envelopes": [
+                signed_new_env(0x11, group.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x40), sample_wrapped_key(0x41)),
+            ]
         }))
         .send()
         .await
@@ -2441,18 +2374,8 @@ async fn e2ee_min_epoch_rejoin_zero_message_coverage_and_anti_squatting() {
             "expected_current_epoch": 0,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x40),
-                    "wrapped_key": sample_wrapped_key(0x41),
-                    "signature": sample_sig(0x42),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x43),
-                    "wrapped_key": sample_wrapped_key(0x44),
-                    "signature": sample_sig(0x45),
-                }
+                signed_new_env(0x11, group.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x40), sample_wrapped_key(0x41)),
+                signed_new_env(0x11, group.id, 1, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x43), sample_wrapped_key(0x44)),
             ]
         }))
         .send()
@@ -2477,13 +2400,9 @@ async fn e2ee_min_epoch_rejoin_zero_message_coverage_and_anti_squatting() {
         .bearer_auth(alice_tok)
         .json(&json!({
             "sender_device_id": alice_dev.device_id,
-            "envelopes": [{
-                "epoch": 1,
-                "target_device_id": carol_dev1.device_id,
-                "ephemeral_pub": sample_pubkey(0x46),
-                "wrapped_key": sample_wrapped_key(0x47),
-                "signature": sample_sig(0x48),
-            }]
+            "envelopes": [
+                signed_hist_env(0x11, group.id, 1, alice_dev.device_id, carol_dev1.device_id, sample_pubkey(0x46), sample_wrapped_key(0x47)),
+            ]
         }))
         .send()
         .await
@@ -2499,24 +2418,9 @@ async fn e2ee_min_epoch_rejoin_zero_message_coverage_and_anti_squatting() {
             "expected_current_epoch": 1,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x50),
-                    "wrapped_key": sample_wrapped_key(0x51),
-                    "signature": sample_sig(0x52),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0x53),
-                    "wrapped_key": sample_wrapped_key(0x54),
-                    "signature": sample_sig(0x55),
-                },
-                {
-                    "target_device_id": carol_dev1.device_id,
-                    "ephemeral_pub": sample_pubkey(0x56),
-                    "wrapped_key": sample_wrapped_key(0x57),
-                    "signature": sample_sig(0x58),
-                }
+                signed_new_env(0x11, group.id, 2, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x50), sample_wrapped_key(0x51)),
+                signed_new_env(0x11, group.id, 2, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x53), sample_wrapped_key(0x54)),
+                signed_new_env(0x11, group.id, 2, alice_dev.device_id, carol_dev1.device_id, sample_pubkey(0x56), sample_wrapped_key(0x57)),
             ]
         }))
         .send()
@@ -2536,13 +2440,9 @@ async fn e2ee_min_epoch_rejoin_zero_message_coverage_and_anti_squatting() {
         .bearer_auth(bob_tok)
         .json(&json!({
             "sender_device_id": bob_dev.device_id,
-            "envelopes": [{
-                "epoch": 2,
-                "target_device_id": carol_dev2.device_id,
-                "ephemeral_pub": sample_pubkey(0x60),
-                "wrapped_key": squat_wrapped,
-                "signature": sample_sig(0x61),
-            }]
+            "envelopes": [
+                signed_hist_env(0x21, group.id, 2, bob_dev.device_id, carol_dev2.device_id, sample_pubkey(0x60), squat_wrapped.clone()),
+            ]
         }))
         .send()
         .await
@@ -2558,13 +2458,9 @@ async fn e2ee_min_epoch_rejoin_zero_message_coverage_and_anti_squatting() {
         .bearer_auth(carol_tok)
         .json(&json!({
             "sender_device_id": carol_dev1.device_id,
-            "envelopes": [{
-                "epoch": 2,
-                "target_device_id": carol_dev2.device_id,
-                "ephemeral_pub": sample_pubkey(0x62),
-                "wrapped_key": real_wrapped,
-                "signature": sample_sig(0x63),
-            }]
+            "envelopes": [
+                signed_hist_env(0x31, group.id, 2, carol_dev1.device_id, carol_dev2.device_id, sample_pubkey(0x62), real_wrapped.clone()),
+            ]
         }))
         .send()
         .await
@@ -2656,18 +2552,8 @@ async fn e2ee_ws_escaped_32kib_body_and_non_ascii_rejection() {
             "expected_current_epoch": 0,
             "sender_device_id": alice_dev.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0xB5),
-                    "wrapped_key": sample_wrapped_key(0xB5),
-                    "signature": sample_sig(0xB5),
-                },
-                {
-                    "target_device_id": bob_dev.device_id,
-                    "ephemeral_pub": sample_pubkey(0xB6),
-                    "wrapped_key": sample_wrapped_key(0xB6),
-                    "signature": sample_sig(0xB6),
-                }
+                signed_new_env(0xB3, conv.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0xB5), sample_wrapped_key(0xB5)),
+                signed_new_env(0xB3, conv.id, 1, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0xB6), sample_wrapped_key(0xB6)),
             ]
         }))
         .send()
@@ -2786,18 +2672,8 @@ async fn e2ee_audit_hardening_self_backfill_plaintext_block_ws_events_and_sender
             "expected_current_epoch": 0,
             "sender_device_id": alice_dev1.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev1.device_id,
-                    "ephemeral_pub": sample_pubkey(0x41),
-                    "wrapped_key": sample_wrapped_key(0x41),
-                    "signature": sample_sig(0x41),
-                },
-                {
-                    "target_device_id": bob_dev1.device_id,
-                    "ephemeral_pub": sample_pubkey(0x42),
-                    "wrapped_key": sample_wrapped_key(0x42),
-                    "signature": sample_sig(0x42),
-                },
+                signed_new_env(0x12, group.id, 1, alice_dev1.device_id, alice_dev1.device_id, sample_pubkey(0x41), sample_wrapped_key(0x41)),
+                signed_new_env(0x12, group.id, 1, alice_dev1.device_id, bob_dev1.device_id, sample_pubkey(0x42), sample_wrapped_key(0x42)),
             ],
         }))
         .send()
@@ -2913,13 +2789,9 @@ async fn e2ee_audit_hardening_self_backfill_plaintext_block_ws_events_and_sender
         .bearer_auth(&bob.token)
         .json(&json!({
             "sender_device_id": bob_dev1.device_id,
-            "envelopes": [{
-                "epoch": 1,
-                "target_device_id": alice_dev2.device_id,
-                "ephemeral_pub": sample_pubkey(0x55),
-                "wrapped_key": sample_wrapped_key(0x55),
-                "signature": sample_sig(0x55),
-            }],
+            "envelopes": [
+                signed_hist_env(0x23, group.id, 1, bob_dev1.device_id, alice_dev2.device_id, sample_pubkey(0x55), sample_wrapped_key(0x55)),
+            ],
         }))
         .send()
         .await
@@ -2934,33 +2806,12 @@ async fn e2ee_audit_hardening_self_backfill_plaintext_block_ws_events_and_sender
             "expected_current_epoch": 1,
             "sender_device_id": alice_dev1.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev1.device_id,
-                    "ephemeral_pub": sample_pubkey(0x61),
-                    "wrapped_key": sample_wrapped_key(0x61),
-                    "signature": sample_sig(0x61),
-                },
-                {
-                    "target_device_id": alice_dev2.device_id,
-                    "ephemeral_pub": sample_pubkey(0x62),
-                    "wrapped_key": sample_wrapped_key(0x62),
-                    "signature": sample_sig(0x62),
-                },
-                {
-                    "target_device_id": bob_dev1.device_id,
-                    "ephemeral_pub": sample_pubkey(0x63),
-                    "wrapped_key": sample_wrapped_key(0x63),
-                    "signature": sample_sig(0x63),
-                },
+                signed_new_env(0x12, group.id, 2, alice_dev1.device_id, alice_dev1.device_id, sample_pubkey(0x61), sample_wrapped_key(0x61)),
+                signed_new_env(0x12, group.id, 2, alice_dev1.device_id, alice_dev2.device_id, sample_pubkey(0x62), sample_wrapped_key(0x62)),
+                signed_new_env(0x12, group.id, 2, alice_dev1.device_id, bob_dev1.device_id, sample_pubkey(0x63), sample_wrapped_key(0x63)),
             ],
             "historical_envelopes": [
-                {
-                    "epoch": 1,
-                    "target_device_id": alice_dev2.device_id,
-                    "ephemeral_pub": sample_pubkey(0x64),
-                    "wrapped_key": sample_wrapped_key(0x64),
-                    "signature": sample_sig(0x64),
-                },
+                signed_hist_env(0x12, group.id, 1, alice_dev1.device_id, alice_dev2.device_id, sample_pubkey(0x64), sample_wrapped_key(0x64)),
             ],
         }))
         .send()
@@ -3016,13 +2867,9 @@ async fn e2ee_audit_hardening_self_backfill_plaintext_block_ws_events_and_sender
         .bearer_auth(&carol.token)
         .json(&json!({
             "sender_device_id": carol_dev1.device_id,
-            "envelopes": [{
-                "epoch": 1,
-                "target_device_id": alice_dev1.device_id,
-                "ephemeral_pub": sample_pubkey(0x71),
-                "wrapped_key": sample_wrapped_key(0x71),
-                "signature": sample_sig(0x71),
-            }],
+            "envelopes": [
+                signed_hist_env(0x34, group.id, 1, carol_dev1.device_id, alice_dev1.device_id, sample_pubkey(0x71), sample_wrapped_key(0x71)),
+            ],
         }))
         .send()
         .await
@@ -3037,38 +2884,14 @@ async fn e2ee_audit_hardening_self_backfill_plaintext_block_ws_events_and_sender
             "expected_current_epoch": 2,
             "sender_device_id": carol_dev1.device_id,
             "envelopes": [
-                {
-                    "target_device_id": alice_dev1.device_id,
-                    "ephemeral_pub": sample_pubkey(0x72),
-                    "wrapped_key": sample_wrapped_key(0x72),
-                    "signature": sample_sig(0x72),
-                },
-                {
-                    "target_device_id": alice_dev2.device_id,
-                    "ephemeral_pub": sample_pubkey(0x73),
-                    "wrapped_key": sample_wrapped_key(0x73),
-                    "signature": sample_sig(0x73),
-                },
-                {
-                    "target_device_id": bob_dev1.device_id,
-                    "ephemeral_pub": sample_pubkey(0x74),
-                    "wrapped_key": sample_wrapped_key(0x74),
-                    "signature": sample_sig(0x74),
-                },
-                {
-                    "target_device_id": carol_dev1.device_id,
-                    "ephemeral_pub": sample_pubkey(0x75),
-                    "wrapped_key": sample_wrapped_key(0x75),
-                    "signature": sample_sig(0x75),
-                },
+                signed_new_env(0x34, group.id, 3, carol_dev1.device_id, alice_dev1.device_id, sample_pubkey(0x72), sample_wrapped_key(0x72)),
+                signed_new_env(0x34, group.id, 3, carol_dev1.device_id, alice_dev2.device_id, sample_pubkey(0x73), sample_wrapped_key(0x73)),
+                signed_new_env(0x34, group.id, 3, carol_dev1.device_id, bob_dev1.device_id, sample_pubkey(0x74), sample_wrapped_key(0x74)),
+                signed_new_env(0x34, group.id, 3, carol_dev1.device_id, carol_dev1.device_id, sample_pubkey(0x75), sample_wrapped_key(0x75)),
             ],
-            "historical_envelopes": [{
-                "epoch": 2,
-                "target_device_id": bob_dev1.device_id,
-                "ephemeral_pub": sample_pubkey(0x76),
-                "wrapped_key": sample_wrapped_key(0x76),
-                "signature": sample_sig(0x76),
-            }],
+            "historical_envelopes": [
+                signed_hist_env(0x34, group.id, 2, carol_dev1.device_id, bob_dev1.device_id, sample_pubkey(0x76), sample_wrapped_key(0x76)),
+            ],
         }))
         .send()
         .await
@@ -3126,4 +2949,186 @@ async fn e2ee_audit_hardening_self_backfill_plaintext_block_ws_events_and_sender
     let audit = server.audit().await;
     assert!(audit.in_sync, "audit discrepancies: {:?}", audit.discrepancies);
     assert_eq!(server.stats().await.read_mismatches, 0);
+}
+
+#[tokio::test]
+async fn e2ee_server_envelope_sig_membership_rate_limit_and_validation_throttling() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let eve1 = server.register("eve1").await;
+    let eve2 = server.register("eve2").await;
+
+    publish_identity(&server, &alice.token, 0x11).await;
+    publish_identity(&server, &bob.token, 0x22).await;
+    publish_identity(&server, &eve1.token, 0x33).await;
+    publish_identity(&server, &eve2.token, 0x44).await;
+
+    let alice_dev =
+        register_device(&server, &alice.token, alice.user.id, 0x11, "Alice Dev", 0x12).await;
+    let bob_dev =
+        register_device(&server, &bob.token, bob.user.id, 0x22, "Bob Dev", 0x23).await;
+    let eve1_dev =
+        register_device(&server, &eve1.token, eve1.user.id, 0x33, "Eve1 Dev", 0x34).await;
+    let eve2_dev =
+        register_device(&server, &eve2.token, eve2.user.id, 0x44, "Eve2 Dev", 0x45).await;
+
+    let conv = server.direct_conversation(&alice.token, "bob").await;
+
+    // 1. Pre-membership per-conversation epoch rate-limit DoS prevention:
+    //    Two non-members send 40 requests each (80 total > 60/min conv bucket).
+    //    All must get 403 Forbidden (never exhausting the conv bucket), and Alice's
+    //    subsequent rotation MUST still succeed with 201 Created.
+    for (tok, dev_id) in [(&eve1.token, eve1_dev.device_id), (&eve2.token, eve2_dev.device_id)] {
+        for _ in 0..40 {
+            let resp = server
+                .client
+                .post(server.url(&format!("/api/v1/conversations/{}/e2ee/epochs", conv.id)))
+                .bearer_auth(tok)
+                .json(&json!({
+                    "expected_current_epoch": 0,
+                    "sender_device_id": dev_id,
+                    "envelopes": [{
+                        "target_device_id": alice_dev.device_id,
+                        "ephemeral_pub": sample_pubkey(0x50),
+                        "wrapped_key": sample_wrapped_key(0x51),
+                        "signature": sample_sig(0x52),
+                    }]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    // 2. Server-side ConversationKeyEnvelope.signature verification:
+    //    A stolen session without Alice's device signing key sends a syntactically valid
+    //    P-256 signature that does NOT verify against alice_dev.sign_pub -> 400 Bad Request,
+    //    and epoch remains 0.
+    let forged_rot = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/epochs", conv.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "expected_current_epoch": 0,
+            "sender_device_id": alice_dev.device_id,
+            "envelopes": [
+                signed_new_env(0x12, conv.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x60), sample_wrapped_key(0x61)),
+                {
+                    "target_device_id": bob_dev.device_id,
+                    "ephemeral_pub": sample_pubkey(0x62),
+                    "wrapped_key": sample_wrapped_key(0x63),
+                    // Forged: valid P-256 signature bytes, wrong transcript/key.
+                    "signature": sample_sig(0x99),
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_error(forged_rot, StatusCode::BAD_REQUEST, "bad_request").await;
+
+    // Legitimate signed epoch 0 -> 1 succeeds (proving both non-member DoS didn't burn conv
+    // bucket AND forged rotation didn't advance epoch).
+    let real_rot = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/epochs", conv.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "expected_current_epoch": 0,
+            "sender_device_id": alice_dev.device_id,
+            "envelopes": [
+                signed_new_env(0x12, conv.id, 1, alice_dev.device_id, alice_dev.device_id, sample_pubkey(0x60), sample_wrapped_key(0x61)),
+                signed_new_env(0x12, conv.id, 1, alice_dev.device_id, bob_dev.device_id, sample_pubkey(0x62), sample_wrapped_key(0x63)),
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(real_rot.status(), StatusCode::CREATED);
+
+    // 3. Forged signature on POST /envelopes (self-backfill path) MUST also be rejected
+    //    with 400 Bad Request and cannot permanently brick a device's slot.
+    let alice_dev2 =
+        register_device(&server, &alice.token, alice.user.id, 0x11, "Alice Dev 2", 0x14).await;
+    let forged_backfill = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/e2ee/envelopes", conv.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "sender_device_id": alice_dev.device_id,
+            "envelopes": [{
+                "epoch": 1,
+                "target_device_id": alice_dev2.device_id,
+                "ephemeral_pub": sample_pubkey(0x70),
+                "wrapped_key": sample_wrapped_key(0x71),
+                "signature": sample_sig(0x72),
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_error(forged_backfill, StatusCode::BAD_REQUEST, "bad_request").await;
+
+    // 4. Rate-limit slots are consumed BEFORE O(N)/2MiB validation:
+    //    20 invalid PUT /e2ee/backup requests burn the 20/min backup bucket; the 21st gets 429.
+    let mut backup_429 = false;
+    for _ in 0..25 {
+        let resp = server
+            .client
+            .put(server.url("/api/v1/e2ee/backup"))
+            .bearer_auth(&eve1.token)
+            .json(&json!({
+                "expected_version": 0,
+                "nonce": sample_nonce(0x41),
+                "ciphertext": "!!!not-valid-base64!!!",
+            }))
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            backup_429 = true;
+            break;
+        }
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(
+        backup_429,
+        "invalid PUT /e2ee/backup payloads must still consume backup rate-limit slots"
+    );
+
+    // Invalid POST /envelopes requests burn the 60/min per-user E2EE write bucket; 61st gets 429.
+    let mut env_429 = false;
+    for _ in 0..65 {
+        let resp = server
+            .client
+            .post(server.url(&format!("/api/v1/conversations/{}/e2ee/envelopes", conv.id)))
+            .bearer_auth(&bob.token)
+            .json(&json!({
+                "sender_device_id": bob_dev.device_id,
+                "envelopes": [{
+                    "epoch": 1,
+                    "target_device_id": alice_dev2.device_id,
+                    "ephemeral_pub": "not-base64",
+                    "wrapped_key": sample_wrapped_key(0x71),
+                    "signature": sample_sig(0x72),
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            env_429 = true;
+            break;
+        }
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(
+        env_429,
+        "invalid POST /envelopes payloads must still consume write rate-limit slots"
+    );
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "audit discrepancies: {:?}", audit.discrepancies);
 }

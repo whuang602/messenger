@@ -1414,6 +1414,23 @@ pub(super) fn put_conversation_e2ee_envelopes(
     commit_batch(engine, &batch)
 }
 
+pub(super) fn delete_conversation_e2ee_envelopes(
+    engine: &Engine,
+    envelopes: &[(Uuid, i32, Uuid)],
+) -> StorageResult<()> {
+    if envelopes.is_empty() {
+        return Ok(());
+    }
+    let mut batch = WriteBatch::new();
+    for &(conv_id, epoch, target_device_id) in envelopes {
+        let key = e2ee_env_key(conv_id, epoch, target_device_id);
+        if engine.contains_key(key.as_bytes()) {
+            batch.delete(key.into_bytes());
+        }
+    }
+    commit_batch(engine, &batch)
+}
+
 /// Lists up to `limit` envelopes in `conversation_id` for `target_device_id` with
 /// `epoch > max(after_epoch, min_e2ee_epoch - 1)` by parsing `{epoch:020}` directly from
 /// the sorted key index and stopping as soon as `limit` rows are read (PR33-H4, PR33-M3).

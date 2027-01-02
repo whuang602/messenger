@@ -7,7 +7,8 @@ use uuid::Uuid;
 use crate::models::{
     Conversation, ConversationKeyEnvelope, ConversationKind, LAZY_EVICT_REVOKED_DEVICES_THRESHOLD,
     MAX_ACTIVE_DEVICES_PER_USER, MAX_TOTAL_DEVICES_PER_USER, NewKeyEnvelope, UserDevice,
-    UserE2eeBundle, UserIdentity, UserKeyBackup, UserKeyBackupMeta, verify_device_root_signature,
+    UserE2eeBundle, UserIdentity, UserKeyBackup, UserKeyBackupMeta, parse_p256_verifying_key_b64,
+    verify_device_root_signature, verify_envelope_signature_with_key,
 };
 use crate::storage::postgres::PostgresStore;
 use crate::storage::{
@@ -732,7 +733,7 @@ impl PostgresStore {
         .await?;
 
         let active_dev_rows = sqlx::query(
-            "SELECT device_id, user_id
+            "SELECT device_id, user_id, sign_pub
              FROM user_devices
              WHERE user_id = ANY($1) AND revoked_at IS NULL
              ORDER BY device_id ASC
@@ -741,21 +742,30 @@ impl PostgresStore {
         .bind(&members)
         .fetch_all(&mut *tx)
         .await?;
-        let active_devices: HashMap<Uuid, Uuid> = active_dev_rows
+        let active_devices: HashMap<Uuid, (Uuid, String)> = active_dev_rows
             .into_iter()
-            .map(|r| (r.get("device_id"), r.get("user_id")))
+            .map(|r| (r.get("device_id"), (r.get("user_id"), r.get("sign_pub"))))
             .collect();
 
-        // Validate sender_device_id belongs to actor_id and is active.
-        match active_devices.get(&sender_device_id) {
-            Some(&owner_id) if owner_id == actor_id => {}
+        // Validate sender_device_id belongs to actor_id and is active, and parse its
+        // P-256 signing key once for server-side envelope signature verification.
+        let sender_sign_pub = match active_devices.get(&sender_device_id) {
+            Some((owner_id, sign_pub)) if *owner_id == actor_id => sign_pub.as_str(),
             _ => {
                 tx.rollback().await?;
                 return Err(StorageError::Forbidden(
                     "sender_device_id is not an active device belonging to you".into(),
                 ));
             }
-        }
+        };
+        let sender_verifying_key =
+            match parse_p256_verifying_key_b64(sender_sign_pub, "sender_device.sign_pub") {
+                Ok(vk) => vk,
+                Err(msg) => {
+                    tx.rollback().await?;
+                    return Err(StorageError::InvalidInput(msg));
+                }
+            };
 
         let mut seen_keys: HashSet<(i32, Uuid)> = HashSet::new();
         let mut covered_new_epoch_devices: HashSet<Uuid> =
@@ -778,6 +788,19 @@ impl PostgresStore {
                 return Err(StorageError::InvalidInput(
                     "every target_device_id must be an active device of a current conversation member".into(),
                 ));
+            }
+            if let Err(msg) = verify_envelope_signature_with_key(
+                &sender_verifying_key,
+                conversation_id,
+                env.epoch,
+                sender_device_id,
+                env.target_device_id,
+                &env.ephemeral_pub,
+                &env.wrapped_key,
+                &env.signature,
+            ) {
+                tx.rollback().await?;
+                return Err(StorageError::InvalidInput(msg));
             }
             covered_new_epoch_devices.insert(env.target_device_id);
         }
@@ -815,7 +838,7 @@ impl PostgresStore {
                 ));
             }
             match active_devices.get(&env.target_device_id) {
-                Some(&owner_id) => match min_epoch_by_user.get(&owner_id) {
+                Some((owner_id, _)) => match min_epoch_by_user.get(owner_id) {
                     Some(&min_ep) if env.epoch >= min_ep => {}
                     Some(_) => {
                         tx.rollback().await?;
@@ -837,6 +860,19 @@ impl PostgresStore {
                     ));
                 }
             }
+            if let Err(msg) = verify_envelope_signature_with_key(
+                &sender_verifying_key,
+                conversation_id,
+                env.epoch,
+                sender_device_id,
+                env.target_device_id,
+                &env.ephemeral_pub,
+                &env.wrapped_key,
+                &env.signature,
+            ) {
+                tx.rollback().await?;
+                return Err(StorageError::InvalidInput(msg));
+            }
         }
 
         sqlx::query("UPDATE conversations SET current_e2ee_epoch = $2 WHERE id = $1")
@@ -850,7 +886,7 @@ impl PostgresStore {
         let mut self_historical_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
         let mut owner_peer_historical_envelopes: Vec<&NewKeyEnvelope> = Vec::new();
         for env in historical_envelopes {
-            if active_devices.get(&env.target_device_id) == Some(&actor_id) {
+            if active_devices.get(&env.target_device_id).map(|(uid, _)| *uid) == Some(actor_id) {
                 self_historical_envelopes.push(env);
             } else if is_group_owner {
                 owner_peer_historical_envelopes.push(env);
@@ -916,6 +952,7 @@ impl PostgresStore {
     /// `current_e2ee_epoch` (e.g., when a member links a new device or receives shared history).
     ///
     /// - Enforces per-member `min_e2ee_epoch` (PR33-H4).
+    /// - Verifies each envelope's ECDSA P-256 signature against `sender_device.sign_pub`.
     /// - When a user backfills their own device (`target_owner == actor_id`), allows
     ///   overwriting an existing third-party-sent envelope so a malicious peer cannot
     ///   permanently squat a device's `(conv, epoch, target_device_id)` slot (PR33-H5).
@@ -988,7 +1025,7 @@ impl PostgresStore {
         all_device_ids.sort();
         all_device_ids.dedup();
         let dev_rows = sqlx::query(
-            "SELECT device_id, user_id, revoked_at
+            "SELECT device_id, user_id, revoked_at, sign_pub
              FROM user_devices
              WHERE device_id = ANY($1)
              ORDER BY device_id ASC
@@ -997,20 +1034,33 @@ impl PostgresStore {
         .bind(&all_device_ids)
         .fetch_all(&mut *tx)
         .await?;
-        let device_info: HashMap<Uuid, (Uuid, Option<OffsetDateTime>)> = dev_rows
+        let device_info: HashMap<Uuid, (Uuid, Option<OffsetDateTime>, String)> = dev_rows
             .into_iter()
-            .map(|r| (r.get("device_id"), (r.get("user_id"), r.get("revoked_at"))))
+            .map(|r| {
+                (
+                    r.get("device_id"),
+                    (r.get("user_id"), r.get("revoked_at"), r.get("sign_pub")),
+                )
+            })
             .collect();
 
-        match device_info.get(&sender_device_id) {
-            Some(&(owner_id, None)) if owner_id == actor_id => {}
+        let sender_sign_pub = match device_info.get(&sender_device_id) {
+            Some((owner_id, None, sign_pub)) if *owner_id == actor_id => sign_pub.as_str(),
             _ => {
                 tx.rollback().await?;
                 return Err(StorageError::Forbidden(
                     "sender_device_id is not an active device belonging to you".into(),
                 ));
             }
-        }
+        };
+        let sender_verifying_key =
+            match parse_p256_verifying_key_b64(sender_sign_pub, "sender_device.sign_pub") {
+                Ok(vk) => vk,
+                Err(msg) => {
+                    tx.rollback().await?;
+                    return Err(StorageError::InvalidInput(msg));
+                }
+            };
 
         let sender_min_epoch = *min_epoch_by_user.get(&actor_id).unwrap_or(&1);
         let is_group_owner = creator_id == Some(actor_id);
@@ -1040,9 +1090,22 @@ impl PostgresStore {
                 ));
             }
             match device_info.get(&env.target_device_id) {
-                Some(&(owner_id, None)) => match min_epoch_by_user.get(&owner_id) {
+                Some((owner_id, None, _)) => match min_epoch_by_user.get(owner_id) {
                     Some(&min_ep) if env.epoch >= min_ep => {
-                        if owner_id == actor_id {
+                        if let Err(msg) = verify_envelope_signature_with_key(
+                            &sender_verifying_key,
+                            conversation_id,
+                            env.epoch,
+                            sender_device_id,
+                            env.target_device_id,
+                            &env.ephemeral_pub,
+                            &env.wrapped_key,
+                            &env.signature,
+                        ) {
+                            tx.rollback().await?;
+                            return Err(StorageError::InvalidInput(msg));
+                        }
+                        if *owner_id == actor_id {
                             self_envelopes.push(env);
                         } else if is_group_owner {
                             owner_peer_envelopes.push(env);
@@ -1409,6 +1472,44 @@ impl PostgresStore {
         .fetch_all(self.pool())
         .await?;
         Ok(rows.into_iter().map(row_to_backup_meta).collect())
+    }
+
+    /// Returns the subset of `(conversation_id, epoch, target_device_id)` keys that
+    /// are currently absent from PostgreSQL `conversation_key_envelopes`. Used while
+    /// holding `lock_conversation(conversation_id)` during evicted-envelope mirror
+    /// reconciliation so a reused `device_id` with a fresh live envelope is never deleted.
+    pub async fn filter_absent_conversation_e2ee_envelopes(
+        &self,
+        conversation_id: Uuid,
+        candidates: &[(Uuid, i32, Uuid)],
+    ) -> StorageResult<Vec<(Uuid, i32, Uuid)>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let epochs: Vec<i32> = candidates.iter().map(|&(_, ep, _)| ep).collect();
+        let target_ids: Vec<Uuid> = candidates.iter().map(|&(_, _, dev)| dev).collect();
+        let existing_rows = sqlx::query(
+            "SELECT cke.epoch, cke.target_device_id
+             FROM conversation_key_envelopes cke
+             JOIN UNNEST($2::INT[], $3::UUID[]) AS cand(epoch, target_device_id)
+               ON cke.epoch = cand.epoch
+              AND cke.target_device_id = cand.target_device_id
+             WHERE cke.conversation_id = $1",
+        )
+        .bind(conversation_id)
+        .bind(&epochs)
+        .bind(&target_ids)
+        .fetch_all(self.pool())
+        .await?;
+        let present: HashSet<(i32, Uuid)> = existing_rows
+            .into_iter()
+            .map(|r| (r.get("epoch"), r.get("target_device_id")))
+            .collect();
+        Ok(candidates
+            .iter()
+            .copied()
+            .filter(|&(_, ep, dev)| !present.contains(&(ep, dev)))
+            .collect())
     }
 
     /// Lightweight query returning distinct user IDs sharing at least one conversation

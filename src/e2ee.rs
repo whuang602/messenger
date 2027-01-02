@@ -129,6 +129,22 @@ pub fn device_root_signature_message(
     format!("messenger:device:v1:{user_id}:{device_id}:{sign_pub}:{dh_pub}")
 }
 
+/// Parses a canonical standard-base64 uncompressed SEC1 P-256 public key into a
+/// `p256::ecdsa::VerifyingKey` (reusable across batch signature verifications).
+pub fn parse_p256_verifying_key_b64(
+    raw: &str,
+    field: &str,
+) -> Result<p256::ecdsa::VerifyingKey, String> {
+    let key_bytes = decode_canonical_b64(raw, P256_UNCOMPRESSED_PUBKEY_BYTES, field)?;
+    if key_bytes.len() != P256_UNCOMPRESSED_PUBKEY_BYTES || key_bytes[0] != 0x04 {
+        return Err(format!(
+            "{field} is not a valid uncompressed P-256 public key"
+        ));
+    }
+    p256::ecdsa::VerifyingKey::from_sec1_bytes(&key_bytes)
+        .map_err(|_| format!("{field} is not a valid P-256 verifying key"))
+}
+
 /// Verifies a device's IEEE P1363 ECDSA P-256 `root_signature` over
 /// [`device_root_signature_message`] against the user's published Root Identity public key.
 pub fn verify_device_root_signature(
@@ -141,16 +157,7 @@ pub fn verify_device_root_signature(
 ) -> Result<(), String> {
     use p256::ecdsa::signature::Verifier as _;
 
-    let id_bytes = decode_canonical_b64(
-        identity_pub_b64,
-        P256_UNCOMPRESSED_PUBKEY_BYTES,
-        "identity_pub",
-    )?;
-    if id_bytes.len() != P256_UNCOMPRESSED_PUBKEY_BYTES || id_bytes[0] != 0x04 {
-        return Err("stored identity_pub is not a valid uncompressed P-256 public key".into());
-    }
-    let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&id_bytes)
-        .map_err(|_| "stored identity_pub is not a valid P-256 verifying key".to_string())?;
+    let verifying_key = parse_p256_verifying_key_b64(identity_pub_b64, "stored identity_pub")?;
     let sig_bytes = decode_canonical_b64(
         root_signature_b64,
         P256_P1363_SIGNATURE_BYTES,
@@ -162,6 +169,78 @@ pub fn verify_device_root_signature(
     verifying_key
         .verify(message.as_bytes(), &signature)
         .map_err(|_| "root_signature verification failed against published identity_pub".to_string())
+}
+
+/// Canonical domain-separated transcript signed by a sender device's ECDSA P-256
+/// private key (`user_devices.sign_pub`) for each conversation key envelope.
+pub fn envelope_signature_message(
+    conversation_id: Uuid,
+    epoch: i32,
+    sender_device_id: Uuid,
+    target_device_id: Uuid,
+    ephemeral_pub: &str,
+    wrapped_key: &str,
+) -> String {
+    format!(
+        "messenger:env:v1:{conversation_id}:{epoch}:{sender_device_id}:{target_device_id}:{ephemeral_pub}:{wrapped_key}"
+    )
+}
+
+/// Verifies an envelope's IEEE P1363 ECDSA P-256 `signature` against a pre-parsed
+/// sender device `VerifyingKey` over [`envelope_signature_message`].
+#[allow(clippy::too_many_arguments)]
+pub fn verify_envelope_signature_with_key(
+    sender_verifying_key: &p256::ecdsa::VerifyingKey,
+    conversation_id: Uuid,
+    epoch: i32,
+    sender_device_id: Uuid,
+    target_device_id: Uuid,
+    ephemeral_pub: &str,
+    wrapped_key: &str,
+    signature_b64: &str,
+) -> Result<(), String> {
+    use p256::ecdsa::signature::Verifier as _;
+
+    let sig_bytes = decode_canonical_b64(signature_b64, P256_P1363_SIGNATURE_BYTES, "signature")?;
+    let signature = p256::ecdsa::Signature::from_slice(&sig_bytes)
+        .map_err(|_| "signature is not a valid P-256 ECDSA signature".to_string())?;
+    let message = envelope_signature_message(
+        conversation_id,
+        epoch,
+        sender_device_id,
+        target_device_id,
+        ephemeral_pub,
+        wrapped_key,
+    );
+    sender_verifying_key
+        .verify(message.as_bytes(), &signature)
+        .map_err(|_| "envelope signature verification failed against sender_device.sign_pub".into())
+}
+
+/// Verifies an envelope's IEEE P1363 ECDSA P-256 `signature` against the sender
+/// device's base64-encoded uncompressed P-256 `sign_pub`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_envelope_signature(
+    sender_sign_pub_b64: &str,
+    conversation_id: Uuid,
+    epoch: i32,
+    sender_device_id: Uuid,
+    target_device_id: Uuid,
+    ephemeral_pub: &str,
+    wrapped_key: &str,
+    signature_b64: &str,
+) -> Result<(), String> {
+    let verifying_key = parse_p256_verifying_key_b64(sender_sign_pub_b64, "sender_device.sign_pub")?;
+    verify_envelope_signature_with_key(
+        &verifying_key,
+        conversation_id,
+        epoch,
+        sender_device_id,
+        target_device_id,
+        ephemeral_pub,
+        wrapped_key,
+        signature_b64,
+    )
 }
 
 /// Validates a canonical standard-base64 wrapped epoch key (`48..=128` decoded bytes).
@@ -503,6 +582,89 @@ mod tests {
                 &sample_pubkey_b64(0x08),
                 &dh_pub,
                 &root_sig_b64,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn verifies_envelope_signature_against_sender_device_sign_pub() {
+        let sender_sk = signing_key_from_seed(0x21);
+        let sender_pub = BASE64_STD.encode(sender_sk.verifying_key().to_sec1_point(false).as_bytes());
+        let other_pub = sample_pubkey_b64(0x22);
+        let conv_id = Uuid::new_v4();
+        let sender_dev = Uuid::new_v4();
+        let target_dev = Uuid::new_v4();
+        let eph_pub = sample_pubkey_b64(0x31);
+        let wrapped = BASE64_STD.encode([0x55u8; 60]);
+
+        let msg = envelope_signature_message(conv_id, 2, sender_dev, target_dev, &eph_pub, &wrapped);
+        let sig: p256::ecdsa::Signature = sender_sk.sign(msg.as_bytes());
+        let sig_b64 = BASE64_STD.encode(sig.to_bytes());
+
+        assert!(
+            verify_envelope_signature(
+                &sender_pub,
+                conv_id,
+                2,
+                sender_dev,
+                target_dev,
+                &eph_pub,
+                &wrapped,
+                &sig_b64,
+            )
+            .is_ok()
+        );
+        // Wrong signing key, tampered epoch, tampered target, or tampered wrapped key must fail.
+        assert!(
+            verify_envelope_signature(
+                &other_pub,
+                conv_id,
+                2,
+                sender_dev,
+                target_dev,
+                &eph_pub,
+                &wrapped,
+                &sig_b64,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_envelope_signature(
+                &sender_pub,
+                conv_id,
+                3,
+                sender_dev,
+                target_dev,
+                &eph_pub,
+                &wrapped,
+                &sig_b64,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_envelope_signature(
+                &sender_pub,
+                conv_id,
+                2,
+                sender_dev,
+                Uuid::new_v4(),
+                &eph_pub,
+                &wrapped,
+                &sig_b64,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_envelope_signature(
+                &sender_pub,
+                conv_id,
+                2,
+                sender_dev,
+                target_dev,
+                &eph_pub,
+                &BASE64_STD.encode([0x66u8; 60]),
+                &sig_b64,
             )
             .is_err()
         );

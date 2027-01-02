@@ -532,19 +532,6 @@ impl AppState {
         )
     }
 
-    pub(super) fn check_e2ee_conv_epoch_rate_limit(
-        &self,
-        conversation_id: Uuid,
-    ) -> Result<(), AppError> {
-        Self::check_sliding_window_rate_limit(
-            &self.e2ee_conv_epoch_rate_limits,
-            conversation_id,
-            E2EE_CONV_EPOCH_MAX_PER_WINDOW,
-            USER_RATE_LIMIT_WINDOW,
-            "conversation E2EE epoch rotation rate limit exceeded; please slow down and try again shortly",
-        )
-    }
-
     pub(super) fn acquire_e2ee_conv_epoch_rate_limit_slot(
         &self,
         conversation_id: Uuid,
