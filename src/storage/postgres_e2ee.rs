@@ -693,6 +693,54 @@ impl PostgresStore {
             ));
         }
 
+        // Validate epoch bounds and reject duplicate `(epoch, target_device_id)` pairs
+        // BEFORE acquiring a verification permit or running O(N) ECDSA verification, so
+        // replaying 2,048 copies of a single envelope fails fast with 400 Bad Request.
+        let mut seen_keys: HashSet<(i32, Uuid)> =
+            HashSet::with_capacity(new_epoch_envelopes.len() + historical_envelopes.len());
+        if expected_current_epoch.is_some() {
+            let new_epoch = current_epoch.checked_add(1).ok_or_else(|| {
+                StorageError::InvalidInput("conversation E2EE epoch overflow".into())
+            })?;
+            for env in new_epoch_envelopes {
+                if env.epoch != new_epoch {
+                    return Err(StorageError::InvalidInput(format!(
+                        "new epoch envelope must target epoch {new_epoch}"
+                    )));
+                }
+                if !seen_keys.insert((env.epoch, env.target_device_id)) {
+                    return Err(StorageError::InvalidInput(
+                        "duplicate target_device_id in new epoch envelopes".into(),
+                    ));
+                }
+            }
+            for env in historical_envelopes {
+                if env.epoch < 1 || env.epoch > current_epoch {
+                    return Err(StorageError::InvalidInput(format!(
+                        "historical envelope epoch must be between 1 and {current_epoch}"
+                    )));
+                }
+                if !seen_keys.insert((env.epoch, env.target_device_id)) {
+                    return Err(StorageError::InvalidInput(
+                        "duplicate (epoch, target_device_id) in historical envelopes".into(),
+                    ));
+                }
+            }
+        } else {
+            for env in historical_envelopes {
+                if env.epoch < 1 || env.epoch > current_epoch {
+                    return Err(StorageError::InvalidInput(format!(
+                        "envelope epoch must be between 1 and {current_epoch}"
+                    )));
+                }
+                if !seen_keys.insert((env.epoch, env.target_device_id)) {
+                    return Err(StorageError::InvalidInput(
+                        "duplicate (epoch, target_device_id) in envelopes".into(),
+                    ));
+                }
+            }
+        }
+
         let dev_row = sqlx::query(
             "SELECT user_id, revoked_at, sign_pub
              FROM user_devices
@@ -719,13 +767,29 @@ impl PostgresStore {
             }
         };
 
+        const E2EE_SIG_VERIFY_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+        let permit = tokio::time::timeout(
+            E2EE_SIG_VERIFY_PERMIT_WAIT,
+            std::sync::Arc::clone(self.e2ee_verify_permits()).acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            StorageError::Busy(
+                "E2EE signature verification service is busy; please retry shortly".into(),
+            )
+        })?
+        .map_err(|_| StorageError::Join("E2EE signature verification limiter closed".into()))?;
+
         let mut to_verify: Vec<NewKeyEnvelope> =
             Vec::with_capacity(new_epoch_envelopes.len() + historical_envelopes.len());
         to_verify.extend_from_slice(new_epoch_envelopes);
         to_verify.extend_from_slice(historical_envelopes);
 
         let sign_pub_for_task = sender_sign_pub.clone();
+        // Move `permit` into the blocking task so client cancellation cannot release
+        // concurrency capacity before the blocking thread actually finishes.
         tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let _permit = permit;
             let verifying_key =
                 parse_p256_verifying_key_b64(&sign_pub_for_task, "sender_device.sign_pub")?;
             for env in &to_verify {

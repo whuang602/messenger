@@ -38,6 +38,7 @@ impl MirroredStore {
         }
         for (conv_id, conv_envelopes) in by_conv {
             let _conv_lock = self.lock_conversation(conv_id).await;
+            let t0 = Instant::now();
             let absent = match self
                 .postgres
                 .filter_absent_conversation_e2ee_envelopes(conv_id, &conv_envelopes)
@@ -45,11 +46,15 @@ impl MirroredStore {
             {
                 Ok(keys) => keys,
                 Err(err) => {
-                    tracing::warn!(
-                        operation = op_name,
-                        conversation_id = %conv_id,
-                        error = %err,
-                        "failed to check PG presence during evicted-envelope reconciliation"
+                    super::telemetry::record_write(
+                        &self.telemetry,
+                        op_name,
+                        format!("reconcile_evicted_envelopes:{conv_id}"),
+                        t0.elapsed(),
+                        Duration::ZERO,
+                        Err(crate::storage::StorageError::CustomDb(format!(
+                            "failed to check PG presence during evicted-envelope reconciliation: {err}"
+                        ))),
                     );
                     continue;
                 }

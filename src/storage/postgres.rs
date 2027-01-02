@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use time::OffsetDateTime;
+use tokio::sync::Semaphore;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -18,19 +20,30 @@ const USERS_USERNAME_KEY: &str = "users_username_key";
 /// Fixed PostgreSQL transaction-scoped advisory lock key serializing global
 /// attachment quota checks and inserts (`"msg_att_"`).
 const ATTACHMENT_QUOTA_ADVISORY_LOCK_KEY: i64 = 0x6D73_675F_6174_745F;
+/// Maximum concurrent off-thread E2EE envelope ECDSA P-256 verification tasks so
+/// bursts of multi-envelope requests cannot saturate Tokio's blocking pool.
+const E2EE_SIG_VERIFY_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    e2ee_verify_permits: Arc<Semaphore>,
 }
 
 impl PostgresStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            e2ee_verify_permits: Arc::new(Semaphore::new(E2EE_SIG_VERIFY_CONCURRENCY)),
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    pub(crate) fn e2ee_verify_permits(&self) -> &Arc<Semaphore> {
+        &self.e2ee_verify_permits
     }
 
     pub async fn migrate(&self) -> StorageResult<()> {
