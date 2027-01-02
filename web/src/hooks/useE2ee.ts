@@ -81,7 +81,7 @@ export interface E2eeController {
   ) => Promise<{ blob: Blob; sha256: string; contentType: string }>
   rotateAfterMembershipChange: (
     conv: Conversation,
-    opts?: { allowHistoricalBackfill?: boolean },
+    opts?: { backfillUserIds?: readonly string[] },
   ) => Promise<{ epoch: number | null; error?: string }>
   ensureMessagesDecrypted: (
     messages: readonly Message[],
@@ -492,10 +492,10 @@ export function useE2ee({ session }: UseE2eeOptions): E2eeController {
   )
 
   const rotateAfterMembershipChange = useCallback(
-    (conv: Conversation, opts?: { allowHistoricalBackfill?: boolean }) =>
+    (conv: Conversation, opts?: { backfillUserIds?: readonly string[] }) =>
       engineRef.current
         ? engineRef.current.rotateAfterMembershipChange(conv, {
-            allowHistoricalBackfill: opts?.allowHistoricalBackfill,
+            backfillUserIds: opts?.backfillUserIds,
             signal: sessionAbortRef.current.signal,
           })
         : Promise.resolve({ epoch: null }),

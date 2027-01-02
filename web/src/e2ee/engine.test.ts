@@ -13,7 +13,7 @@ import {
   wrapEpochKey,
 } from './crypto.ts'
 import { E2eeEngine } from './engine.ts'
-import { MemoryE2eeVaultStore } from './store.ts'
+import { MemoryE2eeVaultStore, makeVaultAccountKey } from './store.ts'
 import {
   E2EE_MESSAGE_CONTENT_TYPE,
   type BackfillEnvelopesRequest,
@@ -607,7 +607,7 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
     // Add Carol with share_history_with_new_members = false -> rotates to epoch 2, Carol does NOT get epoch 1!
     group.members = [aliceId, bobId, carolId]
     const rotatedTo2 = await alice.rotateAfterMembershipChange(group, {
-      allowHistoricalBackfill: true,
+      backfillUserIds: [carolId],
     })
     assert.equal(rotatedTo2.epoch, 2)
     assert.equal(rotatedTo2.error, undefined)
@@ -1015,8 +1015,8 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
     assert.equal(carol.hasEpochKey(groupId, 1), false)
     assert.equal(carol.hasEpochKey(groupId, 2), true)
 
-    // Explicit member-add rotation with allowHistoricalBackfill: true DOES backfill epoch 1 to Carol.
-    const rot = await alice.rotateAfterMembershipChange(group, { allowHistoricalBackfill: true })
+    // Explicit member-add rotation with backfillUserIds: [carolId] DOES backfill epoch 1 to Carol.
+    const rot = await alice.rotateAfterMembershipChange(group, { backfillUserIds: [carolId] })
     assert.equal(rot.epoch, 3)
     assert.equal(backend.backfillCalls, 1)
     // Normal incremental sync starts from Carol's high-water mark (epoch 2), never re-scanning from 0!
@@ -1604,5 +1604,493 @@ describe('E2eeEngine end-to-end protocol & zero-trust defenses', () => {
       'Keep Server Key (Unverified) must clear a clock-skewed on-disk mismatch_alarm',
     )
     assert.equal(tabB.getVerifiedContact(carolId)?.status, 'tofu')
+  })
+
+  it('defends against compromised-server device_id spoofing, multi-tab vault clobbering, res.epoch overwrite, unsolicited bundles, backfill smuggling, downgrade QR masking, no-backup status fallback, and NaN env.epoch', async () => {
+    const backend = new MockE2eeBackend()
+    const aliceId = randomUuid()
+    const bobId = randomUuid()
+    const carolId = randomUuid()
+    const malloryId = randomUuid()
+
+    const aliceStore = new MemoryE2eeVaultStore()
+    const alice = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: aliceStore,
+    })
+    const bob = new E2eeEngine({
+      api: backend.apiFor(bobId),
+      serverUrl: '',
+      userId: bobId,
+      getToken: () => 'tok-bob',
+      store: new MemoryE2eeVaultStore(),
+    })
+    const carol = new E2eeEngine({
+      api: backend.apiFor(carolId),
+      serverUrl: '',
+      userId: carolId,
+      getToken: () => 'tok-carol',
+      store: new MemoryE2eeVaultStore(),
+    })
+    const mallory = new E2eeEngine({
+      api: backend.apiFor(malloryId),
+      serverUrl: '',
+      userId: malloryId,
+      getToken: () => 'tok-mallory',
+      store: new MemoryE2eeVaultStore(),
+    })
+
+    const aliceSetup = await alice.setupNewIdentity('Alice')
+    await bob.setupNewIdentity('Bob')
+    await carol.setupNewIdentity('Carol')
+    await mallory.setupNewIdentity('Mallory')
+
+    // 1. High #1: Compromised server swaps GET /e2ee/devices/${D_carol} to return Bob's
+    //    legitimately cross-signed device while rewriting `msg.sender_id = bobId`.
+    //    `decryptMessage` MUST fail closed (never spoof Verified ✓ Bob!).
+    const groupId = randomUuid()
+    const group: Conversation = {
+      id: groupId,
+      kind: 'group',
+      direct_key: null,
+      name: 'Audit Group',
+      creator_id: aliceId,
+      share_history_with_new_members: true,
+      current_e2ee_epoch: 0,
+      members: [aliceId, bobId, carolId],
+      last_seq: 0,
+      created_at: new Date().toISOString(),
+    }
+    backend.conversations.set(groupId, group)
+    const bobDevice = backend.devices.get(bob.getDeviceId()!)!
+    const spoofedApiBase = backend.apiFor(aliceId)
+    const spoofedApi = {
+      ...spoofedApiBase,
+      getE2eeDevice: async (token: string | null, deviceId: string, signal?: AbortSignal) => {
+        if (deviceId === carol.getDeviceId()) {
+          // Malicious server substitutes Bob's legitimately signed device for Carol's device_id!
+          return structuredClone(bobDevice)
+        }
+        return spoofedApiBase.getE2eeDevice(token, deviceId, signal)
+      },
+    } as unknown as MessengerApi
+    const aliceVictim = new E2eeEngine({
+      api: spoofedApi,
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await aliceVictim.restoreFromRecoveryKey(aliceSetup.recoveryKey, 'Alice Victim')
+    await aliceVictim.fetchAndVerifyBundles([bobId])
+    await aliceVictim.markContactVerified(bobId)
+    const carolSent = await carol.encryptOutgoingMessage(group, 'From Carol, forged as Bob')
+    group.current_e2ee_epoch = carolSent.epoch
+    await aliceVictim.syncConversationEnvelopes(groupId, group.members)
+    // Simulate cache miss for Carol's device while Bob is already Verified ✓.
+    const spoofedMsg: Message = {
+      id: randomUuid(),
+      conversation_id: groupId,
+      seq: 1,
+      sender_id: bobId, // Compromised server rewrote sender_id from Carol -> Bob
+      recipient_id: null,
+      content_type: E2EE_MESSAGE_CONTENT_TYPE,
+      body: carolSent.wireBody, // AAD still binds Carol's sender_device_id
+      created_at: new Date().toISOString(),
+      delivered_at: null,
+    }
+    const spoofRes = await aliceVictim.decryptMessage(spoofedMsg)
+    assert.equal(spoofRes?.status, 'failed')
+    assert.equal(spoofRes?.senderVerified, false)
+
+    // 2. High #2: Multi-tab persistVault() MUST NOT clobber Tab B's new device/identity
+    //    or resurrect a deleted vault in IndexedDB; instead transitions stale Tab A out of 'ready'.
+    const sharedStore = new MemoryE2eeVaultStore()
+    const tabA = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: sharedStore,
+    })
+    await tabA.restoreFromRecoveryKey(aliceSetup.recoveryKey, 'Tab A')
+    const tabADeviceId = tabA.getDeviceId()!
+
+    // Case 2a: Tab B restores a new device (different deviceId, same rootIdentityPub) into sharedStore.
+    const tabB = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: sharedStore,
+    })
+    await tabB.restoreFromRecoveryKey(aliceSetup.recoveryKey, 'Tab B')
+    const tabBDeviceId = tabB.getDeviceId()!
+    assert.notEqual(tabBDeviceId, tabADeviceId)
+
+    // Stale Tab A attempts a non-replace persistVault (e.g. setStrictVerifiedOnly) -> must abort & preserve Tab B!
+    await tabA.setStrictVerifiedOnly(true)
+    assert.equal(tabA.getStatus(), 'device_revoked')
+    const storedAfter2a = await sharedStore.get(makeVaultAccountKey('', aliceId))
+    assert.equal(storedAfter2a?.deviceId, tabBDeviceId, 'Tab B device keys must not be clobbered by stale Tab A')
+
+    // Case 2b: Tab B deletes local vault (onDisk === null) -> stale Tab C must NOT resurrect it!
+    const tabC = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: sharedStore,
+    })
+    await tabC.bootstrap()
+    assert.equal(tabC.getStatus(), 'ready')
+    await sharedStore.delete(makeVaultAccountKey('', aliceId))
+    await tabC.setStrictVerifiedOnly(true)
+    assert.equal(tabC.getStatus(), 'device_revoked')
+    assert.equal(
+      await sharedStore.get(makeVaultAccountKey('', aliceId)),
+      null,
+      'stale tab must never resurrect a deleted vault in IndexedDB',
+    )
+
+    // Case 2c: Tab B resets identity (different rootIdentityPub) -> stale Tab D transitions to needs_recovery!
+    const tabD = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: sharedStore,
+    })
+    await tabD.restoreFromRecoveryKey(aliceSetup.recoveryKey, 'Tab D')
+    const tabE = new E2eeEngine({
+      api: backend.apiFor(aliceId),
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: sharedStore,
+    })
+    const resetRes = await tabE.resetIdentity('alice-password-123', 'Tab E Reset')
+    await tabD.setStrictVerifiedOnly(true)
+    assert.equal(tabD.getStatus(), 'needs_recovery')
+    const storedAfter2c = await sharedStore.get(makeVaultAccountKey('', aliceId))
+    assert.equal(
+      storedAfter2c?.rootIdentityPub,
+      resetRes.identityPub,
+      'Tab E new identity keys must not be overwritten by stale Tab D',
+    )
+
+    // 3. Medium #1: Compromised server returning wrong `res.epoch` (e.g. `1` on a `1 -> 2` rotation)
+    //    MUST throw and NOT overwrite epoch 1's key in IndexedDB!
+    const badEpochConvId = randomUuid()
+    const badEpochConv: Conversation = {
+      id: badEpochConvId,
+      kind: 'direct',
+      direct_key: null,
+      name: null,
+      creator_id: null,
+      share_history_with_new_members: false,
+      current_e2ee_epoch: 0,
+      members: [aliceId, bobId],
+      last_seq: 0,
+      created_at: new Date().toISOString(),
+    }
+    backend.conversations.set(badEpochConvId, badEpochConv)
+    let forgeEpochOne = false
+    const badEpochApiBase = backend.apiFor(aliceId)
+    const badEpochApi = {
+      ...badEpochApiBase,
+      createConversationEpoch: async (
+        token: string | null,
+        convId: string,
+        req: Parameters<MessengerApi['createConversationEpoch']>[2],
+        signal?: AbortSignal,
+      ) => {
+        const res = await badEpochApiBase.createConversationEpoch(token, convId, req, signal)
+        if (forgeEpochOne) {
+          return { ...res, epoch: 1 }
+        }
+        return res
+      },
+    } as unknown as MessengerApi
+    const badEpochStore = new MemoryE2eeVaultStore()
+    const aliceBadEpoch = new E2eeEngine({
+      api: badEpochApi,
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: badEpochStore,
+    })
+    await aliceBadEpoch.restoreFromRecoveryKey(resetRes.recoveryKey, 'Alice Epoch Guard')
+    const ep1Msg = await aliceBadEpoch.encryptOutgoingMessage(badEpochConv, 'Epoch 1 original')
+    assert.equal(ep1Msg.epoch, 1)
+    badEpochConv.current_e2ee_epoch = 1
+    const savedEp1Key = (await badEpochStore.get(makeVaultAccountKey('', aliceId)))?.epochs[
+      badEpochConvId
+    ]?.['1']?.key_b64
+    assert.ok(savedEp1Key)
+    forgeEpochOne = true
+    await assert.rejects(
+      () => aliceBadEpoch.ensureWritableEpoch(badEpochConv, { forceRotate: true }),
+      /unexpected E2EE epoch 1 \(expected 2\)/i,
+    )
+    const ep1KeyAfter = (await badEpochStore.get(makeVaultAccountKey('', aliceId)))?.epochs[
+      badEpochConvId
+    ]?.['1']?.key_b64
+    assert.equal(ep1KeyAfter, savedEp1Key, 'epoch 1 key must not be overwritten by untrusted res.epoch')
+    forgeEpochOne = false
+
+    // 4. Medium #2: Unsolicited bundles appended by compromised server to batchGetE2eeBundles
+    //    MUST NOT be TOFU-pinned or stored in verifiedContacts!
+    const strangerId = randomUuid()
+    const stranger = new E2eeEngine({
+      api: backend.apiFor(strangerId),
+      serverUrl: '',
+      userId: strangerId,
+      getToken: () => 'tok-stranger',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await stranger.setupNewIdentity('Stranger')
+    const unsolicitedApiBase = backend.apiFor(aliceId)
+    const unsolicitedApi = {
+      ...unsolicitedApiBase,
+      batchGetE2eeBundles: async (
+        token: string | null,
+        userIds: string[],
+        signal?: AbortSignal,
+      ) => {
+        const res = await unsolicitedApiBase.batchGetE2eeBundles(token, userIds, signal)
+        const extra = await unsolicitedApiBase.batchGetE2eeBundles(token, [strangerId], signal)
+        return { bundles: [...res.bundles, ...extra.bundles] }
+      },
+    } as unknown as MessengerApi
+    const aliceFilter = new E2eeEngine({
+      api: unsolicitedApi,
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await aliceFilter.restoreFromRecoveryKey(resetRes.recoveryKey, 'Alice Bundle Filter')
+    await aliceFilter.fetchAndVerifyBundles([bobId])
+    assert.ok(aliceFilter.getPinnedIdentities()[bobId])
+    assert.equal(
+      aliceFilter.getPinnedIdentities()[strangerId],
+      undefined,
+      'unsolicited bundle must not be TOFU-pinned',
+    )
+    assert.equal(aliceFilter.getVerifiedContact(strangerId), null)
+
+    // 5. Medium #3: Historical backfill restricted strictly to `backfillUserIds` — a smuggled
+    //    attacker (`malloryId`) in `conv.members` must receive ZERO historical epoch-1 envelopes!
+    const backfillConvId = randomUuid()
+    const backfillConv: Conversation = {
+      id: backfillConvId,
+      kind: 'group',
+      direct_key: null,
+      name: 'Backfill Scope Group',
+      creator_id: aliceId,
+      share_history_with_new_members: true,
+      current_e2ee_epoch: 0,
+      members: [aliceId, bobId],
+      last_seq: 0,
+      created_at: new Date().toISOString(),
+    }
+    backend.conversations.set(backfillConvId, backfillConv)
+    const ep1Bf = await aliceBadEpoch.encryptOutgoingMessage(backfillConv, 'Historic secret')
+    backfillConv.current_e2ee_epoch = ep1Bf.epoch
+    // Compromised server returns BOTH legitimate new member Carol AND smuggled attacker Mallory!
+    backfillConv.members = [aliceId, bobId, carolId, malloryId]
+    const rotScoped = await aliceBadEpoch.rotateAfterMembershipChange(backfillConv, {
+      backfillUserIds: [carolId],
+    })
+    assert.equal(rotScoped.epoch, 2)
+    // Carol had pinned Alice's pre-reset key in step 1; accept Alice's post-reset key before syncing.
+    await carol.acceptKeyChange(aliceId, resetRes.identityPub)
+    await carol.syncConversationEnvelopes(backfillConvId, backfillConv.members, undefined, {
+      fromEpoch: 0,
+    })
+    await mallory.syncConversationEnvelopes(backfillConvId, backfillConv.members, undefined, {
+      fromEpoch: 0,
+    })
+    assert.equal(carol.hasEpochKey(backfillConvId, 1), true, 'explicitly added Carol receives epoch 1')
+    assert.equal(
+      mallory.hasEpochKey(backfillConvId, 1),
+      false,
+      'smuggled attacker Mallory must NOT receive historical epoch 1',
+    )
+
+    // 6. Medium #4: verifyContactByQr when contact is `downgrade_blocked` (0 active devices)
+    //    MUST NOT promote inline to `'verified'` with `verifiedDevices: []`!
+    let stripBobDevices = false
+    const dgApiBase = backend.apiFor(aliceId)
+    const dgApi = {
+      ...dgApiBase,
+      batchGetE2eeBundles: async (
+        token: string | null,
+        userIds: string[],
+        signal?: AbortSignal,
+      ) => {
+        const res = await dgApiBase.batchGetE2eeBundles(token, userIds, signal)
+        if (!stripBobDevices) return res
+        return {
+          bundles: res.bundles.map((b) => (b.user_id === bobId ? { ...b, devices: [] } : b)),
+        }
+      },
+    } as unknown as MessengerApi
+    const aliceDg = new E2eeEngine({
+      api: dgApi,
+      serverUrl: '',
+      userId: aliceId,
+      getToken: () => 'tok-alice',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await aliceDg.restoreFromRecoveryKey(resetRes.recoveryKey, 'Alice Downgrade QR')
+    await aliceDg.fetchAndVerifyBundles([bobId])
+    assert.equal(aliceDg.getVerifiedContact(bobId)?.status, 'tofu')
+    stripBobDevices = true
+    await aliceDg.fetchAndVerifyBundles([bobId])
+    assert.equal(aliceDg.getVerifiedContact(bobId)?.status, 'downgrade_blocked')
+    const bobQr = formatQrIdentityPayload(bobId, bob.getIdentityPub()!)
+    await aliceDg.verifyContactByQr(bobQr, bobId)
+    assert.equal(
+      aliceDg.getVerifiedContact(bobId)?.status,
+      'downgrade_blocked',
+      'scanning QR on an empty-device downgrade_blocked contact must preserve downgrade_blocked',
+    )
+    stripBobDevices = false
+
+    // 7. Low #1: revokeDevice(self) and clearLocalVault fail closed even when hasServerBackup === false.
+    const noBakUserId = randomUuid()
+    const noBakApiBase = backend.apiFor(noBakUserId)
+    const noBakApi = {
+      ...noBakApiBase,
+      putE2eeBackup: async () => {
+        throw new Error('simulated backup upload failure')
+      },
+    } as unknown as MessengerApi
+    const noBakRevoke = new E2eeEngine({
+      api: noBakApi,
+      serverUrl: '',
+      userId: noBakUserId,
+      getToken: () => 'tok-nobak',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await noBakRevoke.setupNewIdentity('NoBak Device')
+    assert.equal(noBakRevoke.getHasServerBackup(), false)
+    await noBakRevoke.revokeDevice(noBakRevoke.getDeviceId()!)
+    assert.equal(
+      noBakRevoke.getStatus(),
+      'device_revoked',
+      'revokeDevice(self) must always transition to device_revoked even without a server backup',
+    )
+
+    const noBakClearUserId = randomUuid()
+    const noBakClearBase = backend.apiFor(noBakClearUserId)
+    const noBakClearApi = {
+      ...noBakClearBase,
+      putE2eeBackup: async () => {
+        throw new Error('simulated backup upload failure')
+      },
+    } as unknown as MessengerApi
+    const noBakClear = new E2eeEngine({
+      api: noBakClearApi,
+      serverUrl: '',
+      userId: noBakClearUserId,
+      getToken: () => 'tok-nobak2',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await noBakClear.setupNewIdentity('NoBak Clear Device')
+    assert.equal(noBakClear.getHasServerBackup(), false)
+    await noBakClear.clearLocalVault()
+    assert.equal(
+      noBakClear.getStatus(),
+      'needs_recovery',
+      'clearLocalVault with an existing vault must transition to needs_recovery even without a server backup',
+    )
+
+    // 8. Low #2: Non-integer / < 1 `env.epoch` in listConversationEnvelopes is skipped without
+    //    poisoning `afterEpoch` to `NaN`.
+    const nanAfterEpochs: number[] = []
+    let injectedBadEpoch = false
+    const nanUserId = randomUuid()
+    const nanUserBase = backend.apiFor(nanUserId)
+    const nanUserApi = {
+      ...nanUserBase,
+      listConversationEnvelopes: async (
+        token: string | null,
+        convId: string,
+        params: Parameters<MessengerApi['listConversationEnvelopes']>[2],
+        signal?: AbortSignal,
+      ) => {
+        nanAfterEpochs.push(params.after_epoch ?? 0)
+        const real = await nanUserBase.listConversationEnvelopes(token, convId, params, signal)
+        if (!injectedBadEpoch) {
+          injectedBadEpoch = true
+          return {
+            envelopes: [
+              {
+                conversation_id: convId,
+                epoch: Number.NaN,
+                target_device_id: params.device_id,
+                sender_device_id: aliceBadEpoch.getDeviceId()!,
+                ephemeral_pub: 'bad',
+                wrapped_key: 'bad',
+                signature: 'bad',
+                created_at: new Date().toISOString(),
+              },
+              {
+                conversation_id: convId,
+                epoch: -3,
+                target_device_id: params.device_id,
+                sender_device_id: aliceBadEpoch.getDeviceId()!,
+                ephemeral_pub: 'bad',
+                wrapped_key: 'bad',
+                signature: 'bad',
+                created_at: new Date().toISOString(),
+              },
+              ...real.envelopes,
+            ],
+            has_more: true,
+          }
+        }
+        return { envelopes: [], has_more: false }
+      },
+    } as unknown as MessengerApi
+    injectedBadEpoch = false
+    nanAfterEpochs.length = 0
+    const nanUser = new E2eeEngine({
+      api: nanUserApi,
+      serverUrl: '',
+      userId: nanUserId,
+      getToken: () => 'tok-nan',
+      store: new MemoryE2eeVaultStore(),
+    })
+    await nanUser.setupNewIdentity('NaN User')
+    const nanConvId = randomUuid()
+    const nanConv: Conversation = {
+      id: nanConvId,
+      kind: 'direct',
+      direct_key: null,
+      name: null,
+      creator_id: null,
+      share_history_with_new_members: false,
+      current_e2ee_epoch: 0,
+      members: [aliceId, nanUserId],
+      last_seq: 0,
+      created_at: new Date().toISOString(),
+    }
+    backend.conversations.set(nanConvId, nanConv)
+    await aliceBadEpoch.encryptOutgoingMessage(nanConv, 'Valid epoch 1')
+    const unwrappedNan = await nanUser.syncConversationEnvelopes(nanConvId, nanConv.members)
+    assert.equal(unwrappedNan, 1)
+    assert.equal(nanUser.hasEpochKey(nanConvId, 1), true)
+    assert.ok(
+      nanAfterEpochs.every((v) => Number.isInteger(v) && v >= 0),
+      `after_epoch must never become NaN: ${JSON.stringify(nanAfterEpochs)}`,
+    )
+    assert.equal(nanAfterEpochs[1], 1)
   })
 })

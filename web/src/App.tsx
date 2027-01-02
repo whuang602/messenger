@@ -28,7 +28,7 @@ export function App() {
   const socketRef = useRef<MessengerSocket | null>(null)
   const sessionTeardownRef = useRef<() => void>(() => {})
   const membershipChangeRef = useRef<
-    ((updated: Conversation, action: 'added' | 'removed') => void) | null
+    ((updated: Conversation, action: 'added' | 'removed', targetUserId?: string) => void) | null
   >(null)
   const navCallbacksRef = useRef<MobileNavigationCallbacks>({
     getSelectedConvId: () => null,
@@ -89,9 +89,13 @@ export function App() {
   } = e2ee
 
   useEffect(() => {
-    membershipChangeRef.current = (updated: Conversation, action: 'added' | 'removed') => {
+    membershipChangeRef.current = (
+      updated: Conversation,
+      action: 'added' | 'removed',
+      targetUserId?: string,
+    ) => {
       void rotateAfterMembershipChange(updated, {
-        allowHistoricalBackfill: action === 'added',
+        backfillUserIds: action === 'added' && targetUserId ? [targetUserId] : undefined,
       }).then((res) => {
         if (res.epoch) {
           applyEpochRotated(updated.id, res.epoch)

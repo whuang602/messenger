@@ -26,7 +26,7 @@ export interface UseConversationsOptions {
   socketRef: RefObject<MessengerSocket | null>
   messagesBridgeRef: RefObject<ConversationsMessagesBridge>
   onAfterMembershipChangeRef?: RefObject<
-    ((updated: Conversation, action: 'added' | 'removed') => void) | null
+    ((updated: Conversation, action: 'added' | 'removed', targetUserId?: string) => void) | null
   >
 }
 

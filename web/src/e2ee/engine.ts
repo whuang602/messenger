@@ -640,97 +640,109 @@ export class E2eeEngine {
       const current = this.vault
       if (!current) return
       if (!opts.replace) {
-        const onDisk = await this.store.get(this.accountKey).catch(() => null)
-        if (this.disposed) return
-        if (
-          onDisk &&
-          onDisk.rootIdentityPub === current.rootIdentityPub &&
-          onDisk.deviceId === current.deviceId
-        ) {
-          // Ensure explicit local mutations monotonically beat clock-skewed on-disk timestamps
-          // before merging so both IndexedDB and subsequent backup uploads preserve them.
-          if (skipPins) {
-            for (const uid of skipPins) {
-              const localPin = current.pinnedIdentities[uid]
-              const diskPin = onDisk.pinnedIdentities[uid]
-              if (!localPin || !diskPin) continue
-              if (localPin.mismatch_alarm) {
-                localPin.mismatch_alarm = {
-                  ...localPin.mismatch_alarm,
-                  detected_at: monotonicNextIso(
-                    this.now(),
-                    localPin.mismatch_alarm.detected_at,
-                    localPin.pinned_at,
-                    localPin.verified_at,
-                    diskPin.pinned_at,
-                    diskPin.verified_at,
-                    diskPin.mismatch_alarm?.detected_at,
-                  ),
-                }
-              } else {
-                if (localPin.verified_at) {
-                  localPin.verified_at = monotonicNextIso(
-                    this.now(),
-                    localPin.verified_at,
-                    diskPin.verified_at,
-                    diskPin.mismatch_alarm?.detected_at,
-                  )
-                }
-                if (
-                  localPin.identity_pub !== diskPin.identity_pub ||
-                  Boolean(diskPin.mismatch_alarm)
-                ) {
-                  localPin.pinned_at = monotonicNextIso(
-                    this.now(),
-                    localPin.pinned_at,
-                    diskPin.pinned_at,
-                    diskPin.mismatch_alarm?.detected_at,
-                  )
-                }
+        let onDisk: E2eeVaultRecord | null
+        try {
+          onDisk = await this.store.get(this.accountKey)
+        } catch {
+          // Never overwrite IndexedDB blindly when we cannot verify current on-disk state.
+          return
+        }
+        if (this.disposed || this.vault !== current) return
+        if (!onDisk) {
+          this.transitionToSelfRevokedOrReset('device_revoked')
+          return
+        }
+        if (onDisk.rootIdentityPub !== current.rootIdentityPub) {
+          this.transitionToSelfRevokedOrReset('needs_recovery')
+          return
+        }
+        if (onDisk.deviceId !== current.deviceId) {
+          this.transitionToSelfRevokedOrReset('device_revoked')
+          return
+        }
+        // Ensure explicit local mutations monotonically beat clock-skewed on-disk timestamps
+        // before merging so both IndexedDB and subsequent backup uploads preserve them.
+        if (skipPins) {
+          for (const uid of skipPins) {
+            const localPin = current.pinnedIdentities[uid]
+            const diskPin = onDisk.pinnedIdentities[uid]
+            if (!localPin || !diskPin) continue
+            if (localPin.mismatch_alarm) {
+              localPin.mismatch_alarm = {
+                ...localPin.mismatch_alarm,
+                detected_at: monotonicNextIso(
+                  this.now(),
+                  localPin.mismatch_alarm.detected_at,
+                  localPin.pinned_at,
+                  localPin.verified_at,
+                  diskPin.pinned_at,
+                  diskPin.verified_at,
+                  diskPin.mismatch_alarm?.detected_at,
+                ),
+              }
+            } else {
+              if (localPin.verified_at) {
+                localPin.verified_at = monotonicNextIso(
+                  this.now(),
+                  localPin.verified_at,
+                  diskPin.verified_at,
+                  diskPin.mismatch_alarm?.detected_at,
+                )
+              }
+              if (
+                localPin.identity_pub !== diskPin.identity_pub ||
+                Boolean(diskPin.mismatch_alarm)
+              ) {
+                localPin.pinned_at = monotonicNextIso(
+                  this.now(),
+                  localPin.pinned_at,
+                  diskPin.pinned_at,
+                  diskPin.mismatch_alarm?.detected_at,
+                )
               }
             }
           }
-          if (opts.overwriteStrictGlobal) {
-            current.strictUpdatedAt = monotonicNextIso(
+        }
+        if (opts.overwriteStrictGlobal) {
+          current.strictUpdatedAt = monotonicNextIso(
+            this.now(),
+            current.strictUpdatedAt,
+            onDisk.strictUpdatedAt,
+          )
+        }
+        if (opts.overwriteStrictConvIds) {
+          if (!current.strictConversationsUpdatedAt) current.strictConversationsUpdatedAt = {}
+          for (const cid of opts.overwriteStrictConvIds) {
+            current.strictConversationsUpdatedAt[cid] = monotonicNextIso(
               this.now(),
-              current.strictUpdatedAt,
-              onDisk.strictUpdatedAt,
+              current.strictConversationsUpdatedAt[cid],
+              onDisk.strictConversationsUpdatedAt?.[cid],
             )
           }
-          if (opts.overwriteStrictConvIds) {
-            if (!current.strictConversationsUpdatedAt) current.strictConversationsUpdatedAt = {}
-            for (const cid of opts.overwriteStrictConvIds) {
-              current.strictConversationsUpdatedAt[cid] = monotonicNextIso(
-                this.now(),
-                current.strictConversationsUpdatedAt[cid],
-                onDisk.strictConversationsUpdatedAt?.[cid],
-              )
-            }
-          }
+        }
 
-          mergeEpochMetaMaps(current.epochs, onDisk.epochs)
-          mergePinnedIdentities(current.pinnedIdentities, onDisk.pinnedIdentities, skipPins)
-          mergeStrictSettings(current, {
-            strict_verified_only: onDisk.strictVerifiedOnly,
-            strict_updated_at: onDisk.strictUpdatedAt,
-            strict_conversations: onDisk.strictConversations,
-            strict_conversations_updated_at: onDisk.strictConversationsUpdatedAt,
-          })
-          if (onDisk.syncedEnvelopesUpToEpoch) {
-            if (!current.syncedEnvelopesUpToEpoch) {
-              current.syncedEnvelopesUpToEpoch = {}
-            }
-            for (const [cid, ep] of Object.entries(onDisk.syncedEnvelopesUpToEpoch)) {
-              const prev = current.syncedEnvelopesUpToEpoch[cid] ?? 0
-              if (ep > prev) current.syncedEnvelopesUpToEpoch[cid] = ep
-            }
+        mergeEpochMetaMaps(current.epochs, onDisk.epochs)
+        mergePinnedIdentities(current.pinnedIdentities, onDisk.pinnedIdentities, skipPins)
+        mergeStrictSettings(current, {
+          strict_verified_only: onDisk.strictVerifiedOnly,
+          strict_updated_at: onDisk.strictUpdatedAt,
+          strict_conversations: onDisk.strictConversations,
+          strict_conversations_updated_at: onDisk.strictConversationsUpdatedAt,
+        })
+        if (onDisk.syncedEnvelopesUpToEpoch) {
+          if (!current.syncedEnvelopesUpToEpoch) {
+            current.syncedEnvelopesUpToEpoch = {}
           }
-          if (onDisk.backupVersion > current.backupVersion) {
-            current.backupVersion = onDisk.backupVersion
+          for (const [cid, ep] of Object.entries(onDisk.syncedEnvelopesUpToEpoch)) {
+            const prev = current.syncedEnvelopesUpToEpoch[cid] ?? 0
+            if (ep > prev) current.syncedEnvelopesUpToEpoch[cid] = ep
           }
         }
+        if (onDisk.backupVersion > current.backupVersion) {
+          current.backupVersion = onDisk.backupVersion
+        }
       }
-      if (this.disposed) return
+      if (this.disposed || this.vault !== current) return
       current.updatedAt = new Date(this.now()).toISOString()
       await this.store.put(current)
     })
@@ -811,7 +823,8 @@ export class E2eeEngine {
         }
       }
 
-      await this.processBundles([myBundle])
+      if (this.disposed || sig.aborted || !this.vault) return this.status
+      await this.processBundles([myBundle], sig)
       this.emit()
       return this.status
     }
@@ -1310,7 +1323,9 @@ export class E2eeEngine {
       this.verifiedDevicesById.clear()
       this.historicalDevicesById.clear()
       this.locallyRaisedAlarms.clear()
-      this.status = this.hasServerBackup ? 'device_revoked' : 'uninitialized'
+      // Always transition to `device_revoked` (never `uninitialized`) so the server-side
+      // identity is respected and epoch-0 chats cannot silently fall back to plaintext.
+      this.status = 'device_revoked'
     } else {
       this.verifiedDevicesById.delete(deviceCacheKey(this.userId, deviceId))
       await this.refreshMyDevices(sig).catch(() => {})
@@ -1323,6 +1338,7 @@ export class E2eeEngine {
 
   async clearLocalVault(): Promise<void> {
     if (this.disposed) return
+    const hadVault = this.vault !== null
     await withVaultAccountLock(this.accountKey, () => this.store.delete(this.accountKey)).catch(
       () => {},
     )
@@ -1332,7 +1348,13 @@ export class E2eeEngine {
     this.verifiedDevicesById.clear()
     this.historicalDevicesById.clear()
     this.locallyRaisedAlarms.clear()
-    this.status = this.hasServerBackup ? 'needs_recovery' : 'uninitialized'
+    this.status =
+      hadVault ||
+      this.hasServerBackup ||
+      this.status === 'needs_recovery' ||
+      this.status === 'device_revoked'
+        ? 'needs_recovery'
+        : 'uninitialized'
     this.emit()
   }
 
@@ -1346,6 +1368,7 @@ export class E2eeEngine {
     if (this.disposed || sig.aborted) return {}
     const uniqueIds = Array.from(new Set(userIds.filter(Boolean)))
     if (uniqueIds.length === 0) return {}
+    const requestedIds = new Set(uniqueIds)
 
     const allBundles: UserE2eeBundle[] = []
     for (let i = 0; i < uniqueIds.length; i += MAX_BUNDLE_BATCH_SIZE) {
@@ -1356,9 +1379,15 @@ export class E2eeEngine {
       allBundles.push(...res.bundles)
     }
 
-    // Ensure every requested userId gets evaluated even if omitted by a malformed server response.
+    // Filter strictly to requested userIds so a compromised server cannot inject
+    // unsolicited bundles to pre-poison TOFU pins or bloat backups, while still
+    // evaluating every requested userId even if omitted by the server.
     const byId = new Map<string, UserE2eeBundle>()
-    for (const b of allBundles) byId.set(b.user_id, b)
+    for (const b of allBundles) {
+      if (requestedIds.has(b.user_id)) {
+        byId.set(b.user_id, b)
+      }
+    }
     for (const uid of uniqueIds) {
       if (!byId.has(uid)) {
         byId.set(uid, { user_id: uid, identity: null, devices: [] })
@@ -1562,7 +1591,7 @@ export class E2eeEngine {
     if (this.disposed || signal?.aborted) return out
     if (vaultDirty && this.vault) {
       await this.persistVault()
-      if (this.disposed || signal?.aborted) return out
+      if (this.disposed || signal?.aborted || !this.vault) return out
       this.scheduleBackupSync()
     }
     if ((vaultDirty || stateChanged) && !this.disposed) {
@@ -1671,10 +1700,18 @@ export class E2eeEngine {
     }
     await this.persistVault({ overwritePinUserIds: [parsed.userId] })
     this.assertNotDisposed()
+    if (!this.vault) {
+      throw new Error('Enable end-to-end encryption first before verifying contacts.')
+    }
     this.scheduleBackupSync()
 
     const prevContact = this.verifiedContacts.get(parsed.userId)
-    if (prevContact && prevContact.serverIdentityPub === parsed.identityPub) {
+    if (
+      prevContact &&
+      prevContact.status === 'tofu' &&
+      prevContact.serverIdentityPub === parsed.identityPub &&
+      prevContact.verifiedDevices.length > 0
+    ) {
       this.verifiedContacts.set(parsed.userId, {
         ...prevContact,
         status: 'verified',
@@ -1683,8 +1720,13 @@ export class E2eeEngine {
         qrMismatchSafetyNumber: null,
         safetyNumber: qrSafetyNumber,
       })
+      this.emit()
+    } else {
+      // Never promote a `downgrade_blocked`, `key_changed`, or empty-device contact to
+      // `verified` inline with `verifiedDevices: []`; re-fetch and verify live bundles.
+      this.emit()
+      await this.fetchAndVerifyBundles([parsed.userId]).catch(() => {})
     }
-    this.emit()
     return { userId: parsed.userId, identityPub: parsed.identityPub, outcome, safetyNumber: qrSafetyNumber }
   }
 
@@ -1705,6 +1747,7 @@ export class E2eeEngine {
     pin.trust = 'verified'
     pin.verified_at = monotonicNextIso(this.now(), pin.pinned_at, pin.verified_at)
     await this.persistVault({ overwritePinUserIds: [userId] })
+    if (this.disposed || !this.vault) return
     this.scheduleBackupSync()
 
     if (contact && contact.status === 'tofu') {
@@ -1760,6 +1803,7 @@ export class E2eeEngine {
     }
     await this.persistVault({ overwritePinUserIds: [userId] })
     this.assertNotDisposed()
+    if (!this.vault) return
     this.scheduleBackupSync()
     await this.fetchAndVerifyBundles([userId])
   }
@@ -1785,6 +1829,7 @@ export class E2eeEngine {
       this.vault.strictUpdatedAt = monotonicNextIso(this.now(), this.vault.strictUpdatedAt)
       await this.persistVault({ overwriteStrictGlobal: true })
     }
+    if (this.disposed || !this.vault) return
     this.scheduleBackupSync()
     this.emit()
   }
@@ -1917,6 +1962,10 @@ export class E2eeEngine {
         if (this.disposed || sig.aborted || !this.vault) return newlyUnwrapped
         for (const env of res.envelopes) {
           if (this.disposed || sig.aborted || !this.vault) return newlyUnwrapped
+          if (!Number.isInteger(env.epoch) || env.epoch < 1) {
+            encounteredFailure = true
+            continue
+          }
           afterEpoch = Math.max(afterEpoch, env.epoch)
           if (this.hasEpochKey(conversationId, env.epoch)) {
             if (!encounteredFailure) {
@@ -1987,7 +2036,7 @@ export class E2eeEngine {
 
       if ((newlyUnwrapped > 0 || highWaterChanged) && this.vault) {
         await this.persistVault()
-        if (this.disposed || sig.aborted) return newlyUnwrapped
+        if (this.disposed || sig.aborted || !this.vault) return newlyUnwrapped
         if (newlyUnwrapped > 0) {
           this.scheduleBackupSync()
           this.emit()
@@ -2131,6 +2180,13 @@ export class E2eeEngine {
       return null
     }
     if (this.disposed) return null
+
+    // Bind returned device record strictly to the requested `deviceId` so a compromised
+    // server cannot substitute another honest member's legitimately signed device to spoof
+    // `msg.sender_id`.
+    if (dev.device_id !== deviceId) {
+      return null
+    }
 
     // Enforce caller-supplied membership/sender allowlist BEFORE fetching or TOFU-pinning any bundle.
     if (allowedUserIds && !allowedUserIds.has(dev.user_id)) {
@@ -2313,7 +2369,7 @@ export class E2eeEngine {
    */
   async ensureWritableEpoch(
     conv: Conversation,
-    opts: { forceRotate?: boolean; allowHistoricalBackfill?: boolean; signal?: AbortSignal } = {},
+    opts: { forceRotate?: boolean; backfillUserIds?: readonly string[]; signal?: AbortSignal } = {},
   ): Promise<{ epoch: number; epochKey: Uint8Array<ArrayBuffer>; rotated: boolean }> {
     this.assertNotDisposed()
     const sig = this.effectiveSignal(opts.signal)
@@ -2430,10 +2486,15 @@ export class E2eeEngine {
         )
         this.assertNotDisposed()
         if (!this.vault) throw new Error('E2EE vault unavailable')
+        if (!Number.isInteger(res.epoch) || res.epoch !== nextEpoch) {
+          throw new Error(
+            `Server returned unexpected E2EE epoch ${String(res.epoch)} (expected ${nextEpoch}).`,
+          )
+        }
 
         const previousEpoch = currentEpoch
         if (!this.vault.epochs[activeConv.id]) this.vault.epochs[activeConv.id] = {}
-        this.vault.epochs[activeConv.id][String(res.epoch)] = {
+        this.vault.epochs[activeConv.id][String(nextEpoch)] = {
           key_b64: encodeBase64(freshEpochKey),
           created_at_ms: this.now(),
           messages_sent: 0,
@@ -2442,17 +2503,28 @@ export class E2eeEngine {
         }
         await this.persistVault()
         this.assertNotDisposed()
+        if (!this.vault) throw new Error('E2EE vault unavailable')
         this.scheduleBackupSync()
         this.emit()
 
-        // Only backfill historical epoch keys when explicitly initiated by this user adding
-        // a member (never on passive sends, preventing a malicious server from silently
-        // injecting a ghost member into `conv.members` to harvest past epoch keys).
-        if (opts.allowHistoricalBackfill && previousEpoch > 0) {
-          await this.backfillHistoricalEpochs(activeConv, previousEpoch, targetDevices, sig)
+        // Only backfill historical epoch keys to the exact user(s) explicitly added by this
+        // user (never to all server-returned `activeConv.members`, preventing a malicious
+        // server from smuggling an attacker into `updated.members` or `listConversations`
+        // to harvest past group epoch keys).
+        const backfillSet = opts.backfillUserIds?.length ? new Set(opts.backfillUserIds) : null
+        if (backfillSet && previousEpoch > 0) {
+          const allowedBackfillDevices = targetDevices.filter((dev) => backfillSet.has(dev.user_id))
+          if (allowedBackfillDevices.length > 0) {
+            await this.backfillHistoricalEpochs(
+              activeConv,
+              previousEpoch,
+              allowedBackfillDevices,
+              sig,
+            )
+          }
         }
 
-        return { epoch: res.epoch, epochKey: freshEpochKey, rotated: true }
+        return { epoch: nextEpoch, epochKey: freshEpochKey, rotated: true }
       } catch (err) {
         if (err instanceof ApiClientError && err.status === 409) {
           // Another member rotated concurrently OR a new device was registered concurrently.
@@ -2512,14 +2584,14 @@ export class E2eeEngine {
    */
   async rotateAfterMembershipChange(
     conv: Conversation,
-    opts: { allowHistoricalBackfill?: boolean; signal?: AbortSignal } = {},
+    opts: { backfillUserIds?: readonly string[]; signal?: AbortSignal } = {},
   ): Promise<{ epoch: number | null; error?: string }> {
     if (this.status !== 'ready' || !this.vault) return { epoch: null }
     if ((conv.current_e2ee_epoch ?? 0) <= 0) return { epoch: null }
     try {
       const res = await this.ensureWritableEpoch(conv, {
         forceRotate: true,
-        allowHistoricalBackfill: opts.allowHistoricalBackfill,
+        backfillUserIds: opts.backfillUserIds,
         signal: opts.signal,
       })
       return { epoch: res.epoch }
@@ -2558,6 +2630,8 @@ export class E2eeEngine {
     if (meta) {
       meta.messages_sent += 1
       await this.persistVault()
+      this.assertNotDisposed()
+      if (!this.vault) throw new Error('E2EE vault unavailable')
     }
     return { wireBody, epoch, senderDeviceId }
   }
@@ -2661,7 +2735,11 @@ export class E2eeEngine {
         allowedUserIds: new Set([msg.sender_id]),
         allowPreviousIdentityPubs: true,
       })
-      if (!resolved || resolved.device.user_id !== msg.sender_id) {
+      if (
+        !resolved ||
+        resolved.device.user_id !== msg.sender_id ||
+        resolved.device.device_id !== envelope.sender_device_id
+      ) {
         return {
           status: 'failed',
           epoch: envelope.epoch,

@@ -15,7 +15,7 @@ export interface UseConversationActionsOptions {
   closeGroupModalForCreatedGroup: () => void
   selectConversation: (convId: string) => void
   onAfterMembershipChangeRef?: RefObject<
-    ((updated: Conversation, action: 'added' | 'removed') => void) | null
+    ((updated: Conversation, action: 'added' | 'removed', targetUserId?: string) => void) | null
   >
 }
 
@@ -194,7 +194,7 @@ export function useConversationActions({
         conversationsRef.current = upsertConversation(conversationsRef.current, updated)
         setConversations((prev) => upsertConversation(prev, updated))
         refreshUsersIfMissing(updated.members)
-        onAfterMembershipChangeRef?.current?.(updated, 'added')
+        onAfterMembershipChangeRef?.current?.(updated, 'added', userId)
       } catch (err) {
         if (handleAuthError(err, epoch)) return
         throw err
@@ -239,7 +239,7 @@ export function useConversationActions({
           markConversationMutated(updated.id)
           conversationsRef.current = upsertConversation(conversationsRef.current, updated)
           setConversations((prev) => upsertConversation(prev, updated))
-          onAfterMembershipChangeRef?.current?.(updated, 'removed')
+          onAfterMembershipChangeRef?.current?.(updated, 'removed', userId)
         }
       } catch (err) {
         if (isLeaving) {
