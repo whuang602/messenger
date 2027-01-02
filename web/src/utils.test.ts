@@ -7,6 +7,7 @@ import {
   MAX_GROUP_NAME_BYTES,
   MAX_GROUP_NAME_CHARS,
   MAX_GROUP_SELECTABLE_PEERS,
+  capConversationMessages,
   describeUserAgent,
   formatBytes,
   formatConversationPreview,
@@ -215,6 +216,23 @@ describe('date dividers and message grouping', () => {
     assert.equal(shouldShowMessageMeta(sending, m2), true)
   })
 
+  it('caps oldest persisted messages while preserving optimistic rows and returning same ref under cap', () => {
+    const persisted = [1, 2, 3, 4, 5].map((seq) => msg({ id: `m${seq}`, seq }))
+    const optimistic = msg({ id: 'opt1', seq: 0, local_status: 'sending' })
+    const all = [...persisted, optimistic]
+
+    const untouched = capConversationMessages(all, 5)
+    assert.equal(untouched.trimmed, false)
+    assert.equal(untouched.messages, all)
+
+    const capped = capConversationMessages(all, 3)
+    assert.equal(capped.trimmed, true)
+    assert.deepEqual(
+      capped.messages.map((m) => m.id),
+      ['m3', 'm4', 'm5', 'opt1'],
+    )
+  })
+
   it('prioritizes non-empty drafts over last message in conversation previews', () => {
     const last = msg({ id: 'm1', seq: 1, sender_id: 'u1', body: 'hello\nworld' })
     assert.deepEqual(formatConversationPreview('  draft\ntext ', last, 'u1', 1), {
@@ -270,10 +288,23 @@ describe('date dividers and message grouping', () => {
 })
 
 describe('text helpers', () => {
-  it('counts UTF-8 bytes', () => {
-    assert.equal(utf8ByteLength('a'), 1)
-    assert.equal(utf8ByteLength('é'), 2)
-    assert.equal(utf8ByteLength('😀'), 4)
+  it('counts UTF-8 bytes matching TextEncoder including surrogate pairs and lone surrogates', () => {
+    const encoder = new TextEncoder()
+    const samples = [
+      '',
+      'a',
+      'hello world',
+      'é',
+      '漢',
+      '😀',
+      'secret hello 🔐 漢字 café',
+      '\uD83D', // lone high surrogate -> U+FFFD (3 bytes)
+      '\uDE00', // lone low surrogate -> U+FFFD (3 bytes)
+      '\uD83Dabc\uDE00',
+    ]
+    for (const sample of samples) {
+      assert.equal(utf8ByteLength(sample), encoder.encode(sample).length, `mismatch for ${JSON.stringify(sample)}`)
+    }
   })
 
   it('derives initials', () => {

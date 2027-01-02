@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { isAbortError } from '../../api'
 import type { AttachmentMeta } from '../../types'
 import { formatBytes, formatUserError } from '../../utils'
@@ -13,51 +13,71 @@ export const ACCEPTED_IMAGE_TYPES = new Set([
 export type FetchAttachmentFn = (
   attachmentId: string,
   signal?: AbortSignal,
-) => Promise<{ blob: Blob; sha256: string | null; contentType: string }>
+) => Promise<{ blobUrl: string; sha256: string | null; contentType: string }>
+
+export type GetCachedAttachmentUrlFn = (attachmentId: string) => string | null
+export type RetainAttachmentFn = (attachmentId: string) => () => void
 
 interface AttachmentImageProps {
   attachment: AttachmentMeta
   fetchAttachment: FetchAttachmentFn
+  getCachedAttachmentUrl?: GetCachedAttachmentUrlFn
+  retainAttachment?: RetainAttachmentFn
   onImageLoad?: () => void
 }
 
-export function AttachmentImage({
+export const AttachmentImage = memo(function AttachmentImage({
   attachment,
   fetchAttachment,
+  getCachedAttachmentUrl,
+  retainAttachment,
   onImageLoad,
 }: AttachmentImageProps) {
-  const [blobUrl, setBlobUrl] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const cachedUrl = getCachedAttachmentUrl?.(attachment.id) ?? null
+  const [loaded, setLoaded] = useState<{ id: string; url: string } | null>(null)
+  const [errorState, setErrorState] = useState<{ id: string; message: string } | null>(null)
+
+  const blobUrl = cachedUrl ?? (loaded?.id === attachment.id ? loaded.url : null)
+  const error = cachedUrl ? null : errorState?.id === attachment.id ? errorState.message : null
 
   useEffect(() => {
-    const controller = new AbortController()
-    let objectUrl: string | null = null
+    if (!retainAttachment) return
+    return retainAttachment(attachment.id)
+  }, [attachment.id, retainAttachment])
+
+  useEffect(() => {
+    // Re-check cache liveness after retainAttachment runs so an entry evicted
+    // between render and effect setup still triggers a clean re-fetch.
+    if (getCachedAttachmentUrl?.(attachment.id)) return
+
     let cancelled = false
 
-    void fetchAttachment(attachment.id, controller.signal)
-      .then(({ blob, contentType }) => {
+    void fetchAttachment(attachment.id)
+      .then(({ blobUrl: url, contentType }) => {
         if (cancelled) return
         const validatedMime = contentType.split(';', 1)[0].trim().toLowerCase()
         if (!ACCEPTED_IMAGE_TYPES.has(validatedMime)) {
-          setError(`Unsupported image type: ${validatedMime || 'unknown'}`)
+          setErrorState({
+            id: attachment.id,
+            message: `Unsupported image type: ${validatedMime || 'unknown'}`,
+          })
           return
         }
-        const safeBlob = new Blob([blob], { type: validatedMime })
-        objectUrl = URL.createObjectURL(safeBlob)
-        setBlobUrl(objectUrl)
-        setError(null)
+        setLoaded({ id: attachment.id, url })
+        setErrorState(null)
       })
       .catch((err) => {
         if (cancelled || isAbortError(err)) return
-        setError(formatUserError(err, 'Could not load image'))
+        setErrorState({
+          id: attachment.id,
+          message: formatUserError(err, 'Could not load image'),
+        })
       })
 
     return () => {
       cancelled = true
-      controller.abort()
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [attachment.id, fetchAttachment])
+  }, [attachment.id, cachedUrl, fetchAttachment, getCachedAttachmentUrl])
 
   return (
     <div className="msg-attachment">
@@ -76,6 +96,7 @@ export function AttachmentImage({
             alt={attachment.filename}
             className="msg-image"
             loading="lazy"
+            decoding="async"
             onLoad={onImageLoad}
           />
         </a>
@@ -100,4 +121,4 @@ export function AttachmentImage({
       </div>
     </div>
   )
-}
+})

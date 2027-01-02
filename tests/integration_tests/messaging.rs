@@ -1450,3 +1450,109 @@ async fn rejects_padded_usernames_and_invisible_only_unicode_messages() {
     assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
 }
 
+#[tokio::test]
+async fn concurrent_mark_message_delivered_returns_authoritative_timestamp_for_loser() {
+    let server = TestServer::start().await;
+    let alice = server.register("race_alice").await;
+    let bob = server.register("race_bob").await;
+
+    let msg = server
+        .send_message(
+            &alice.token,
+            json!({ "recipient_id": bob.user.id, "body": "concurrent delivery race" }),
+        )
+        .await;
+
+    let base = messenger_server::models::utc_now_micros();
+    let mut join_set = tokio::task::JoinSet::new();
+    for i in 0..16i64 {
+        let store = server.store.clone();
+        let msg_id = msg.id;
+        let ts = base + time::Duration::microseconds(i * 1000);
+        join_set.spawn(async move { store.mark_message_delivered(msg_id, ts).await });
+    }
+
+    let mut outcomes = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        let update = joined
+            .expect("task join")
+            .expect("mark_message_delivered ok")
+            .expect("message must exist");
+        outcomes.push(update);
+    }
+
+    assert_eq!(outcomes.len(), 16);
+    let winners = outcomes.iter().filter(|u| u.newly_delivered).count();
+    assert_eq!(winners, 1, "exactly one concurrent caller must win delivery");
+    let authoritative_ts = outcomes
+        .iter()
+        .find(|u| u.newly_delivered)
+        .unwrap()
+        .delivered_at;
+    for u in &outcomes {
+        assert_eq!(
+            u.delivered_at, authoritative_ts,
+            "every loser must observe the winner's authoritative delivered_at"
+        );
+        assert_eq!(u.conversation_id, msg.conversation_id);
+    }
+
+    let audit = server.audit().await;
+    assert!(audit.in_sync, "discrepancies: {:?}", audit.discrepancies);
+}
+
+#[tokio::test]
+async fn non_member_forbidden_send_consumes_rate_limit_slot() {
+    let server =
+        TestServer::start_with_state(Some(ADMIN_TOKEN), |s| s.with_max_messages_per_minute(3))
+            .await;
+    let alice = server.register("rl_alice").await;
+    let _bob = server.register("rl_bob").await;
+    let carol = server.register("rl_carol").await;
+    let conv = server.direct_conversation(&alice.token, "rl_bob").await;
+
+    // Pre-DB 400 validation errors remain refunded and do not lock Carol out prematurely.
+    for _ in 0..4 {
+        let bad = server
+            .client
+            .post(server.url("/api/v1/messages"))
+            .bearer_auth(&carol.token)
+            .json(&json!({ "conversation_id": conv.id, "body": "   " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Non-member 403 attempts must consume slots (no refund), hitting 429 on attempt #4.
+    for attempt in 1..=3 {
+        let forbidden = server
+            .client
+            .post(server.url("/api/v1/messages"))
+            .bearer_auth(&carol.token)
+            .json(&json!({ "conversation_id": conv.id, "body": "probe" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            forbidden.status(),
+            StatusCode::FORBIDDEN,
+            "attempt {attempt} should return 403"
+        );
+    }
+
+    let throttled = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&carol.token)
+        .json(&json!({ "conversation_id": conv.id, "body": "probe" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        throttled.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "non-member 403 flood must hit 429 once slots are consumed"
+    );
+}
+

@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import type { Conversation, User } from '../../types'
 import { ConversationAvatar } from '../ConversationAvatar'
 import { ChevronRightIcon, RefreshIcon, SidebarPanelIcon } from '../Icons'
@@ -12,7 +13,7 @@ interface ExpandSidebarButtonProps {
   onToggleSidebar: () => void
 }
 
-export function ExpandSidebarButton({
+export const ExpandSidebarButton = memo(function ExpandSidebarButton({
   sidebarCollapsed,
   onToggleSidebar,
 }: ExpandSidebarButtonProps) {
@@ -30,7 +31,7 @@ export function ExpandSidebarButton({
       <SidebarPanelIcon />
     </button>
   )
-}
+})
 
 interface ChatHeaderProps {
   meId: string
@@ -47,7 +48,7 @@ interface ChatHeaderProps {
   onRefresh: () => Promise<void>
 }
 
-export function ChatHeader({
+export const ChatHeader = memo(function ChatHeader({
   meId,
   conversation,
   usersById,
@@ -145,4 +146,19 @@ export function ChatHeader({
       </div>
     </header>
   )
-}
+}, (prev, next) =>
+  prev.meId === next.meId &&
+  prev.usersById === next.usersById &&
+  prev.isGroup === next.isGroup &&
+  prev.displayTitle === next.displayTitle &&
+  prev.groupInfoOpen === next.groupInfoOpen &&
+  prev.sidebarCollapsed === next.sidebarCollapsed &&
+  prev.loadingHistory === next.loadingHistory &&
+  prev.onBackMobile === next.onBackMobile &&
+  prev.onToggleSidebar === next.onToggleSidebar &&
+  prev.onOpenGroupInfo === next.onOpenGroupInfo &&
+  prev.onRefresh === next.onRefresh &&
+  prev.conversation.id === next.conversation.id &&
+  prev.conversation.kind === next.conversation.kind &&
+  prev.conversation.name === next.conversation.name &&
+  prev.conversation.members === next.conversation.members)

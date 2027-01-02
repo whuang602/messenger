@@ -58,7 +58,30 @@ export function initialsFor(name: string): string {
 }
 
 export function utf8ByteLength(text: string): number {
-  return new TextEncoder().encode(text).length
+  let bytes = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code < 0x80) {
+      bytes += 1
+    } else if (code < 0x800) {
+      bytes += 2
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1)
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4
+          i += 1
+          continue
+        }
+      }
+      // Unpaired high surrogate encodes as U+FFFD (3 bytes) in TextEncoder.
+      bytes += 3
+    } else {
+      // BMP non-ASCII or unpaired low surrogate (encodes as U+FFFD = 3 bytes).
+      bytes += 3
+    }
+  }
+  return bytes
 }
 
 export const MAX_GROUP_NAME_CHARS = 64
@@ -105,10 +128,57 @@ export function validateGroupName(raw: string): GroupNameValidation {
   }
 }
 
-export function formatTimeShort(iso: string): string {
+const TIME_SHORT_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
+const MONTH_DAY_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
+const MONTH_DAY_YEAR_FMT = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+})
+const WEEKDAY_MONTH_DAY_FMT = new Intl.DateTimeFormat(undefined, {
+  weekday: 'short',
+  month: 'short',
+  day: 'numeric',
+})
+
+export interface ParsedTimestamp {
+  valid: boolean
+  ms: number
+  year: number
+  month: number
+  day: number
+  timeShort: string
+}
+
+const PARSED_TS_CACHE_CAP = 2048
+const parsedTsCache = new Map<string, ParsedTimestamp>()
+
+/** Parses an ISO timestamp once and caches its local calendar components and short time label. */
+export function parseMessageTimestamp(iso: string): ParsedTimestamp {
+  const cached = parsedTsCache.get(iso)
+  if (cached !== undefined) return cached
   const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return ''
-  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  const ms = date.getTime()
+  const entry: ParsedTimestamp = Number.isNaN(ms)
+    ? { valid: false, ms: Number.NaN, year: 0, month: 0, day: 0, timeShort: '' }
+    : {
+        valid: true,
+        ms,
+        year: date.getFullYear(),
+        month: date.getMonth(),
+        day: date.getDate(),
+        timeShort: TIME_SHORT_FMT.format(date),
+      }
+  if (parsedTsCache.size >= PARSED_TS_CACHE_CAP) {
+    const oldest = parsedTsCache.keys().next().value
+    if (oldest !== undefined) parsedTsCache.delete(oldest)
+  }
+  parsedTsCache.set(iso, entry)
+  return entry
+}
+
+export function formatTimeShort(iso: string): string {
+  return parseMessageTimestamp(iso).timeShort
 }
 
 export function isSameCalendarDay(a: Date, b: Date): boolean {
@@ -119,32 +189,117 @@ export function isSameCalendarDay(a: Date, b: Date): boolean {
   )
 }
 
-export function formatRelativeDate(iso: string, now: Date = new Date()): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return ''
-  if (isSameCalendarDay(date, now)) {
-    return formatTimeShort(iso)
+export interface CalendarReference {
+  year: number
+  month: number
+  day: number
+  yestYear: number
+  yestMonth: number
+  yestDay: number
+}
+
+export function makeCalendarReference(now: Date = new Date()): CalendarReference {
+  const year = now.getFullYear()
+  const month = now.getMonth()
+  const day = now.getDate()
+  const yest = new Date(year, month, day - 1)
+  return {
+    year,
+    month,
+    day,
+    yestYear: yest.getFullYear(),
+    yestMonth: yest.getMonth(),
+    yestDay: yest.getDate(),
   }
-  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
-  if (isSameCalendarDay(date, yesterday)) {
+}
+
+export function formatRelativeDateRef(iso: string, ref: CalendarReference): string {
+  const parsed = parseMessageTimestamp(iso)
+  if (!parsed.valid) return ''
+  if (parsed.year === ref.year && parsed.month === ref.month && parsed.day === ref.day) {
+    return parsed.timeShort
+  }
+  if (
+    parsed.year === ref.yestYear &&
+    parsed.month === ref.yestMonth &&
+    parsed.day === ref.yestDay
+  ) {
     return 'Yesterday'
   }
-  if (date.getFullYear() === now.getFullYear()) {
-    return date.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  if (parsed.year === ref.year) {
+    return MONTH_DAY_FMT.format(parsed.ms)
   }
-  return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
+  return MONTH_DAY_YEAR_FMT.format(parsed.ms)
+}
+
+export function formatRelativeDate(iso: string, now: Date = new Date()): string {
+  const parsed = parseMessageTimestamp(iso)
+  if (!parsed.valid) return ''
+  const nowYear = now.getFullYear()
+  const nowMonth = now.getMonth()
+  const nowDay = now.getDate()
+  if (parsed.year === nowYear && parsed.month === nowMonth && parsed.day === nowDay) {
+    return parsed.timeShort
+  }
+  const yesterday = new Date(nowYear, nowMonth, nowDay - 1)
+  if (
+    parsed.year === yesterday.getFullYear() &&
+    parsed.month === yesterday.getMonth() &&
+    parsed.day === yesterday.getDate()
+  ) {
+    return 'Yesterday'
+  }
+  if (parsed.year === nowYear) {
+    return MONTH_DAY_FMT.format(parsed.ms)
+  }
+  return MONTH_DAY_YEAR_FMT.format(parsed.ms)
+}
+
+export function formatDateDividerRef(iso: string, ref: CalendarReference): string {
+  const parsed = parseMessageTimestamp(iso)
+  if (!parsed.valid) return ''
+  if (parsed.year === ref.year && parsed.month === ref.month && parsed.day === ref.day) {
+    return 'Today'
+  }
+  if (
+    parsed.year === ref.yestYear &&
+    parsed.month === ref.yestMonth &&
+    parsed.day === ref.yestDay
+  ) {
+    return 'Yesterday'
+  }
+  if (parsed.year === ref.year) {
+    return WEEKDAY_MONTH_DAY_FMT.format(parsed.ms)
+  }
+  return MONTH_DAY_YEAR_FMT.format(parsed.ms)
 }
 
 export function formatDateDivider(iso: string, now: Date = new Date()): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return ''
-  if (isSameCalendarDay(date, now)) return 'Today'
-  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
-  if (isSameCalendarDay(date, yesterday)) return 'Yesterday'
-  if (date.getFullYear() === now.getFullYear()) {
-    return date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })
+  const parsed = parseMessageTimestamp(iso)
+  if (!parsed.valid) return ''
+  const nowYear = now.getFullYear()
+  const nowMonth = now.getMonth()
+  const nowDay = now.getDate()
+  if (parsed.year === nowYear && parsed.month === nowMonth && parsed.day === nowDay) {
+    return 'Today'
   }
-  return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
+  const yesterday = new Date(nowYear, nowMonth, nowDay - 1)
+  if (
+    parsed.year === yesterday.getFullYear() &&
+    parsed.month === yesterday.getMonth() &&
+    parsed.day === yesterday.getDate()
+  ) {
+    return 'Yesterday'
+  }
+  if (parsed.year === nowYear) {
+    return WEEKDAY_MONTH_DAY_FMT.format(parsed.ms)
+  }
+  return MONTH_DAY_YEAR_FMT.format(parsed.ms)
+}
+
+/** Fast descending lexicographical comparison for RFC 3339 UTC ISO timestamps (avoids ICU collation). */
+export function compareIsoDesc(a: string, b: string): number {
+  return b > a ? 1 : b < a ? -1 : 0
 }
 
 export const MESSAGE_GROUP_WINDOW_MS = 5 * 60 * 1000
@@ -161,13 +316,13 @@ export function shouldGroupWithPrevious(
   if (!prev) return false
   if (prev.sender_id !== curr.sender_id) return false
   if (prev.local_status === 'failed' || curr.local_status === 'failed') return false
-  const prevDate = new Date(prev.created_at)
-  const currDate = new Date(curr.created_at)
-  const prevMs = prevDate.getTime()
-  const currMs = currDate.getTime()
-  if (Number.isNaN(prevMs) || Number.isNaN(currMs)) return false
-  if (!isSameCalendarDay(prevDate, currDate)) return false
-  const delta = currMs - prevMs
+  const prevTs = parseMessageTimestamp(prev.created_at)
+  const currTs = parseMessageTimestamp(curr.created_at)
+  if (!prevTs.valid || !currTs.valid) return false
+  if (prevTs.year !== currTs.year || prevTs.month !== currTs.month || prevTs.day !== currTs.day) {
+    return false
+  }
+  const delta = currTs.ms - prevTs.ms
   return delta >= 0 && delta <= windowMs
 }
 
@@ -392,8 +547,88 @@ export function mergeRefreshedConversations(
   return newerOnly.length > 0 ? [...newerOnly, ...merged] : merged
 }
 
+function compareMessages(a: UiMessage, b: UiMessage): number {
+  const aPending = a.seq <= 0
+  const bPending = b.seq <= 0
+  if (aPending !== bPending) return aPending ? 1 : -1
+  if (a.seq !== b.seq) return a.seq - b.seq
+  return timestampOf(a.created_at) - timestampOf(b.created_at)
+}
+
+function mergeTwoMessages(prev: UiMessage, msg: UiMessage): UiMessage {
+  return {
+    ...prev,
+    ...msg,
+    delivered_at: msg.delivered_at ?? prev.delivered_at,
+    local_status: msg.local_status,
+    local_error: msg.local_error,
+  }
+}
+
 /** Merges server messages into an existing list, resolving optimistic entries and keeping seq order. */
 export function mergeMessages(existing: UiMessage[], incoming: UiMessage[]): UiMessage[] {
+  if (incoming.length === 0) return existing
+  if (existing.length === 0 && incoming.length === 1) return [incoming[0]]
+
+  // Hot path: single incoming live WS frame, optimistic append, or ack replacement.
+  if (incoming.length === 1) {
+    const msg = incoming[0]
+    let idIdx = -1
+    let clientIdx = -1
+    for (let i = existing.length - 1; i >= 0; i -= 1) {
+      const cur = existing[i]
+      if (idIdx === -1 && cur.id === msg.id) idIdx = i
+      if (clientIdx === -1 && msg.client_msg_id && cur.client_msg_id === msg.client_msg_id) {
+        clientIdx = i
+      }
+      if (idIdx !== -1 && (!msg.client_msg_id || clientIdx !== -1)) break
+    }
+
+    if (idIdx === -1 && clientIdx === -1) {
+      // Brand-new message: check if it appends cleanly at the tail (99% of live WS & optimistic sends).
+      const last = existing[existing.length - 1]
+      if (compareMessages(last, msg) <= 0) {
+        const next = existing.slice()
+        next.push(msg)
+        return next
+      }
+      // Binary-search insertion position to preserve sorted order without allocating Maps or sorting.
+      let lo = 0
+      let hi = existing.length
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        if (compareMessages(existing[mid], msg) <= 0) lo = mid + 1
+        else hi = mid
+      }
+      const next = existing.slice()
+      next.splice(lo, 0, msg)
+      return next
+    }
+
+    // In-place update or optimistic -> ack replacement when existing ordering remains valid.
+    if (clientIdx !== -1 && idIdx === -1) {
+      // Optimistic row replaced by server ack with a different id.
+      const prevOk = clientIdx === 0 || compareMessages(existing[clientIdx - 1], msg) <= 0
+      const nextOk =
+        clientIdx + 1 === existing.length || compareMessages(msg, existing[clientIdx + 1]) <= 0
+      if (prevOk && nextOk) {
+        const next = existing.slice()
+        next[clientIdx] = msg
+        return next
+      }
+    } else if (idIdx !== -1 && (clientIdx === -1 || clientIdx === idIdx)) {
+      const merged = mergeTwoMessages(existing[idIdx], msg)
+      const prevOk = idIdx === 0 || compareMessages(existing[idIdx - 1], merged) <= 0
+      const nextOk =
+        idIdx + 1 === existing.length || compareMessages(merged, existing[idIdx + 1]) <= 0
+      if (prevOk && nextOk) {
+        const next = existing.slice()
+        next[idIdx] = merged
+        return next
+      }
+    }
+  }
+
   const byId = new Map<string, UiMessage>()
   const byClientId = new Map<string, string>()
 
@@ -414,13 +649,7 @@ export function mergeMessages(existing: UiMessage[], incoming: UiMessage[]): UiM
 
     const prev = byId.get(msg.id)
     if (prev) {
-      byId.set(msg.id, {
-        ...prev,
-        ...msg,
-        delivered_at: msg.delivered_at ?? prev.delivered_at,
-        local_status: msg.local_status,
-        local_error: msg.local_error,
-      })
+      byId.set(msg.id, mergeTwoMessages(prev, msg))
     } else {
       byId.set(msg.id, msg)
     }
@@ -430,18 +659,12 @@ export function mergeMessages(existing: UiMessage[], incoming: UiMessage[]): UiM
     }
   }
 
-  return Array.from(byId.values()).sort((a, b) => {
-    const aPending = a.seq <= 0
-    const bPending = b.seq <= 0
-    if (aPending !== bPending) return aPending ? 1 : -1
-    if (a.seq !== b.seq) return a.seq - b.seq
-    return timestampOf(a.created_at) - timestampOf(b.created_at)
-  })
+  return Array.from(byId.values()).sort(compareMessages)
 }
 
 function timestampOf(iso: string): number {
-  const ms = Date.parse(iso)
-  return Number.isNaN(ms) ? 0 : ms
+  const parsed = parseMessageTimestamp(iso)
+  return parsed.valid ? parsed.ms : 0
 }
 
 /** Returns the lowest and highest server-assigned seq in a list (ignoring optimistic `seq <= 0` entries). */
@@ -456,6 +679,37 @@ export function persistedSeqBounds(
     if (m.seq > newest) newest = m.seq
   }
   return newest > 0 ? { oldest, newest } : null
+}
+
+/**
+ * Caps persisted (`seq > 0`) messages in a sorted conversation list to the newest
+ * `maxPersisted` entries while preserving all local/optimistic (`seq <= 0`) rows.
+ * Returns the original array reference unchanged when already within the cap.
+ */
+export function capConversationMessages(
+  messages: UiMessage[],
+  maxPersisted: number,
+): { messages: UiMessage[]; trimmed: boolean } {
+  if (maxPersisted <= 0 || messages.length <= maxPersisted) {
+    return { messages, trimmed: false }
+  }
+  let persistedCount = 0
+  for (const m of messages) {
+    if (m.seq > 0) persistedCount += 1
+  }
+  if (persistedCount <= maxPersisted) {
+    return { messages, trimmed: false }
+  }
+  let toDrop = persistedCount - maxPersisted
+  const kept: UiMessage[] = []
+  for (const m of messages) {
+    if (m.seq > 0 && toDrop > 0) {
+      toDrop -= 1
+      continue
+    }
+    kept.push(m)
+  }
+  return { messages: kept, trimmed: true }
 }
 
 /**
@@ -592,26 +846,32 @@ export function describeUserAgent(userAgent: string | null | undefined): {
 
 /** Concise human-friendly timestamp for session created/last-seen metadata. */
 export function formatSessionTimestamp(iso: string, now: Date = new Date()): string {
-  const date = new Date(iso)
-  const ms = date.getTime()
-  if (Number.isNaN(ms)) return '—'
+  const parsed = parseMessageTimestamp(iso)
+  if (!parsed.valid) return '—'
 
-  const diffMs = now.getTime() - ms
+  const diffMs = now.getTime() - parsed.ms
   if (diffMs >= 0 && diffMs < 60_000) {
     return 'Just now'
   }
   if (diffMs >= 60_000 && diffMs < 60 * 60_000) {
     return `${Math.floor(diffMs / 60_000)}m ago`
   }
-  if (isSameCalendarDay(date, now)) {
-    return `Today, ${formatTimeShort(iso)}`
+  const nowYear = now.getFullYear()
+  const nowMonth = now.getMonth()
+  const nowDay = now.getDate()
+  if (parsed.year === nowYear && parsed.month === nowMonth && parsed.day === nowDay) {
+    return `Today, ${parsed.timeShort}`
   }
-  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
-  if (isSameCalendarDay(date, yesterday)) {
-    return `Yesterday, ${formatTimeShort(iso)}`
+  const yesterday = new Date(nowYear, nowMonth, nowDay - 1)
+  if (
+    parsed.year === yesterday.getFullYear() &&
+    parsed.month === yesterday.getMonth() &&
+    parsed.day === yesterday.getDate()
+  ) {
+    return `Yesterday, ${parsed.timeShort}`
   }
-  if (date.getFullYear() === now.getFullYear()) {
-    return date.toLocaleDateString([], { month: 'short', day: 'numeric' }) + `, ${formatTimeShort(iso)}`
+  if (parsed.year === nowYear) {
+    return `${MONTH_DAY_FMT.format(parsed.ms)}, ${parsed.timeShort}`
   }
-  return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
+  return MONTH_DAY_YEAR_FMT.format(parsed.ms)
 }

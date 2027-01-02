@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -27,15 +27,25 @@ const GROUP_CREATE_WINDOW: Duration = Duration::from_secs(60);
 const USER_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const USER_RATE_LIMIT_MAP_CAP: usize = 10_000;
 
+#[inline]
+fn prune_deque(deque: &mut VecDeque<Instant>, cutoff: Option<Instant>) {
+    let Some(cutoff) = cutoff else {
+        return;
+    };
+    while deque.front().is_some_and(|&t| t <= cutoff) {
+        deque.pop_front();
+    }
+}
+
 #[derive(Default)]
 struct LoginBucket {
     in_flight: usize,
-    failures: Vec<Instant>,
+    failures: VecDeque<Instant>,
 }
 
 impl LoginBucket {
-    fn prune(&mut self, cutoff: Instant) {
-        self.failures.retain(|&t| t > cutoff);
+    fn prune(&mut self, cutoff: Option<Instant>) {
+        prune_deque(&mut self.failures, cutoff);
     }
 
     fn active_count(&self) -> usize {
@@ -93,9 +103,9 @@ impl Drop for LoginAttemptGuard {
         if self.settled {
             return;
         }
-        let now = Instant::now();
-        let cutoff = now.checked_sub(LOGIN_FAILURE_WINDOW).unwrap_or(now);
         let mut guard = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(LOGIN_FAILURE_WINDOW);
         let ip_user_key = (self.client_ip, self.username.clone());
         convert_in_flight_to_failure(&mut guard.by_ip_user, ip_user_key, now, cutoff);
         convert_in_flight_to_failure(&mut guard.by_ip, self.client_ip, now, cutoff);
@@ -105,7 +115,7 @@ impl Drop for LoginAttemptGuard {
 
 #[derive(Default)]
 pub(super) struct RegistrationRateLimiter {
-    attempts_by_ip: HashMap<IpAddr, Vec<Instant>>,
+    attempts_by_ip: HashMap<IpAddr, VecDeque<Instant>>,
     invite_failures_by_ip: HashMap<IpAddr, LoginBucket>,
 }
 
@@ -134,11 +144,9 @@ impl Drop for RegistrationInviteCheckGuard {
         if self.passed {
             return;
         }
-        let now = Instant::now();
-        let cutoff = now
-            .checked_sub(REGISTER_RATE_LIMIT_WINDOW)
-            .unwrap_or(now);
         let mut guard = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(REGISTER_RATE_LIMIT_WINDOW);
         convert_in_flight_to_failure_with_cap(
             &mut guard.invite_failures_by_ip,
             self.client_ip,
@@ -149,10 +157,49 @@ impl Drop for RegistrationInviteCheckGuard {
     }
 }
 
+/// RAII reservation for a single-lock sliding-window rate-limit slot.
+///
+/// Reserves the timestamp immediately under one mutex acquisition (preventing
+/// concurrent bursts from bypassing the window cap). Calling [`Self::commit`]
+/// keeps the slot with zero additional lock acquisitions; dropping uncommitted
+/// (e.g. on pre-DB 400 validation failure) refunds the reserved slot.
+type SlidingWindowMap = Arc<Mutex<HashMap<Uuid, VecDeque<Instant>>>>;
+
+pub(super) struct SlidingWindowSlotGuard {
+    reservation: Option<(SlidingWindowMap, Uuid, Instant)>,
+}
+
+impl SlidingWindowSlotGuard {
+    fn disabled() -> Self {
+        Self { reservation: None }
+    }
+
+    pub(super) fn commit(mut self) {
+        self.reservation = None;
+    }
+}
+
+impl Drop for SlidingWindowSlotGuard {
+    fn drop(&mut self) {
+        let Some((map, user_id, timestamp)) = self.reservation.take() else {
+            return;
+        };
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&user_id) {
+            if let Some(pos) = entry.iter().rposition(|&t| t == timestamp) {
+                entry.remove(pos);
+            }
+            if entry.is_empty() {
+                guard.remove(&user_id);
+            }
+        }
+    }
+}
+
 fn check_login_bucket<K: Eq + Hash>(
     map: &mut HashMap<K, LoginBucket>,
     key: &K,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
     limit: usize,
 ) -> bool {
     if let Some(bucket) = map.get_mut(key) {
@@ -170,7 +217,7 @@ fn check_login_bucket<K: Eq + Hash>(
 fn enforce_login_map_cap_with_cap<K: Eq + Hash + Clone>(
     map: &mut HashMap<K, LoginBucket>,
     key: &K,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
     cap: usize,
 ) {
     if map.len() < cap || map.contains_key(key) {
@@ -184,7 +231,7 @@ fn enforce_login_map_cap_with_cap<K: Eq + Hash + Clone>(
     while map.len() >= cap {
         let Some(oldest_key) = map
             .iter()
-            .min_by_key(|(_, b)| (b.in_flight > 0, b.failures.last().copied().unwrap_or(cutoff)))
+            .min_by_key(|(_, b)| (b.in_flight > 0, b.failures.back().copied()))
             .map(|(k, _)| k.clone())
         else {
             break;
@@ -196,28 +243,28 @@ fn enforce_login_map_cap_with_cap<K: Eq + Hash + Clone>(
 fn enforce_login_map_cap<K: Eq + Hash + Clone>(
     map: &mut HashMap<K, LoginBucket>,
     key: &K,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
 ) {
     enforce_login_map_cap_with_cap(map, key, cutoff, LOGIN_FAILURE_MAP_CAP);
 }
 
 fn enforce_sliding_window_map_cap<K: Eq + Hash + Copy>(
-    map: &mut HashMap<K, Vec<Instant>>,
+    map: &mut HashMap<K, VecDeque<Instant>>,
     key: &K,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
     cap: usize,
 ) {
     if map.len() < cap || map.contains_key(key) {
         return;
     }
     map.retain(|_, ts| {
-        ts.retain(|&t| t > cutoff);
+        prune_deque(ts, cutoff);
         !ts.is_empty()
     });
     while map.len() >= cap {
         let Some(oldest_key) = map
             .iter()
-            .min_by_key(|(_, ts)| ts.last().copied().unwrap_or(cutoff))
+            .min_by_key(|(_, ts)| ts.back().copied())
             .map(|(&k, _)| k)
         else {
             break;
@@ -239,21 +286,21 @@ fn convert_in_flight_to_failure_with_cap<K: Eq + Hash + Clone>(
     map: &mut HashMap<K, LoginBucket>,
     key: K,
     now: Instant,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
     cap: usize,
 ) {
     enforce_login_map_cap_with_cap(map, &key, cutoff, cap);
     let bucket = map.entry(key).or_default();
     bucket.in_flight = bucket.in_flight.saturating_sub(1);
     bucket.prune(cutoff);
-    bucket.failures.push(now);
+    bucket.failures.push_back(now);
 }
 
 fn convert_in_flight_to_failure<K: Eq + Hash + Clone>(
     map: &mut HashMap<K, LoginBucket>,
     key: K,
     now: Instant,
-    cutoff: Instant,
+    cutoff: Option<Instant>,
 ) {
     convert_in_flight_to_failure_with_cap(map, key, now, cutoff, LOGIN_FAILURE_MAP_CAP);
 }
@@ -264,13 +311,13 @@ impl AppState {
         client_ip: IpAddr,
         username: &str,
     ) -> Result<LoginAttemptGuard, AppError> {
-        let now = Instant::now();
-        let cutoff = now.checked_sub(LOGIN_FAILURE_WINDOW).unwrap_or(now);
         let ip_user_key = (client_ip, username.to_string());
         let mut guard = self
             .login_limiter
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(LOGIN_FAILURE_WINDOW);
 
         let ip_user_ok = check_login_bucket(
             &mut guard.by_ip_user,
@@ -312,17 +359,15 @@ impl AppState {
         client_ip: IpAddr,
         require_invite: bool,
     ) -> Result<Option<RegistrationInviteCheckGuard>, AppError> {
-        let now = Instant::now();
-        let cutoff = now
-            .checked_sub(REGISTER_RATE_LIMIT_WINDOW)
-            .unwrap_or(now);
         let mut guard = self
             .registration_limiter
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(REGISTER_RATE_LIMIT_WINDOW);
 
         if let Some(timestamps) = guard.attempts_by_ip.get_mut(&client_ip) {
-            timestamps.retain(|&t| t > cutoff);
+            prune_deque(timestamps, cutoff);
             if timestamps.len() >= REGISTER_MAX_IP_ATTEMPTS {
                 return Err(AppError::TooManyRequests(
                     "too many registration attempts; please wait a minute and try again".into(),
@@ -352,7 +397,11 @@ impl AppState {
             cutoff,
             REGISTER_RATE_LIMIT_MAP_CAP,
         );
-        guard.attempts_by_ip.entry(client_ip).or_default().push(now);
+        guard
+            .attempts_by_ip
+            .entry(client_ip)
+            .or_default()
+            .push_back(now);
 
         let invite_guard = if require_invite {
             enforce_login_map_cap_with_cap(
@@ -379,7 +428,7 @@ impl AppState {
     }
 
     fn check_sliding_window_rate_limit(
-        map: &Mutex<HashMap<Uuid, Vec<Instant>>>,
+        map: &Mutex<HashMap<Uuid, VecDeque<Instant>>>,
         user_id: Uuid,
         max_per_window: usize,
         window: Duration,
@@ -388,11 +437,10 @@ impl AppState {
         if max_per_window == 0 {
             return Ok(());
         }
-        let now = Instant::now();
-        let cutoff = now.checked_sub(window).unwrap_or(now);
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let cutoff = Instant::now().checked_sub(window);
         if let Some(timestamps) = guard.get_mut(&user_id) {
-            timestamps.retain(|&t| t > cutoff);
+            prune_deque(timestamps, cutoff);
             if timestamps.len() >= max_per_window {
                 return Err(AppError::TooManyRequests(error_msg.into()));
             }
@@ -404,7 +452,7 @@ impl AppState {
     }
 
     fn acquire_sliding_window_rate_limit_slot(
-        map: &Mutex<HashMap<Uuid, Vec<Instant>>>,
+        map: &Mutex<HashMap<Uuid, VecDeque<Instant>>>,
         user_id: Uuid,
         max_per_window: usize,
         window: Duration,
@@ -413,17 +461,42 @@ impl AppState {
         if max_per_window == 0 {
             return Ok(());
         }
-        let now = Instant::now();
-        let cutoff = now.checked_sub(window).unwrap_or(now);
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(window);
         enforce_sliding_window_map_cap(&mut guard, &user_id, cutoff, USER_RATE_LIMIT_MAP_CAP);
         let entry = guard.entry(user_id).or_default();
-        entry.retain(|&t| t > cutoff);
+        prune_deque(entry, cutoff);
         if entry.len() >= max_per_window {
             return Err(AppError::TooManyRequests(error_msg.into()));
         }
-        entry.push(now);
+        entry.push_back(now);
         Ok(())
+    }
+
+    fn reserve_sliding_window_rate_limit_slot(
+        map: &Arc<Mutex<HashMap<Uuid, VecDeque<Instant>>>>,
+        user_id: Uuid,
+        max_per_window: usize,
+        window: Duration,
+        error_msg: &str,
+    ) -> Result<SlidingWindowSlotGuard, AppError> {
+        if max_per_window == 0 {
+            return Ok(SlidingWindowSlotGuard::disabled());
+        }
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(window);
+        enforce_sliding_window_map_cap(&mut guard, &user_id, cutoff, USER_RATE_LIMIT_MAP_CAP);
+        let entry = guard.entry(user_id).or_default();
+        prune_deque(entry, cutoff);
+        if entry.len() >= max_per_window {
+            return Err(AppError::TooManyRequests(error_msg.into()));
+        }
+        entry.push_back(now);
+        Ok(SlidingWindowSlotGuard {
+            reservation: Some((Arc::clone(map), user_id, now)),
+        })
     }
 
     pub(super) fn check_group_create_rate_limit(&self, user_id: Uuid) -> Result<(), AppError> {
@@ -449,18 +522,11 @@ impl AppState {
         )
     }
 
-    pub(super) fn check_message_rate_limit(&self, user_id: Uuid) -> Result<(), AppError> {
-        Self::check_sliding_window_rate_limit(
-            &self.message_rate_limits,
-            user_id,
-            self.max_messages_per_minute,
-            USER_RATE_LIMIT_WINDOW,
-            "message rate limit exceeded; please slow down and try again shortly",
-        )
-    }
-
-    pub(super) fn acquire_message_rate_limit_slot(&self, user_id: Uuid) -> Result<(), AppError> {
-        Self::acquire_sliding_window_rate_limit_slot(
+    pub(super) fn reserve_message_rate_limit_slot(
+        &self,
+        user_id: Uuid,
+    ) -> Result<SlidingWindowSlotGuard, AppError> {
+        Self::reserve_sliding_window_rate_limit_slot(
             &self.message_rate_limits,
             user_id,
             self.max_messages_per_minute,

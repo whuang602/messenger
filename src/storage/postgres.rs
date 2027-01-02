@@ -12,7 +12,8 @@ use crate::models::{
     utc_now_micros,
 };
 use crate::storage::{
-    DeliveryUpdate, NewMessage, PasswordRotation, ReadCursorUpdate, StorageError, StorageResult,
+    AttachmentAccess, DeliveredReceipt, DeliveryUpdate, IfNoneMatch, PasswordRotation,
+    ReadCursorUpdate, StorageError, StorageResult, ValidatedMessageInput,
 };
 
 /// Name of the UNIQUE constraint PostgreSQL generates for `users.username`.
@@ -331,6 +332,30 @@ impl PostgresStore {
         .await?;
 
         Ok(row.map(row_to_session))
+    }
+
+    /// Fetches a session and its owning user in a single joined query for the auth hot path.
+    pub async fn get_session_with_user(&self, token: &str) -> StorageResult<Option<(Session, User)>> {
+        let row = sqlx::query(
+            "SELECT s.id, s.token, s.user_id, s.user_agent, s.created_at, s.last_seen_at, s.expires_at,
+                    u.id AS u_id, u.username AS u_username, u.created_at AS u_created_at
+             FROM sessions s
+             INNER JOIN users u ON u.id = s.user_id
+             WHERE s.token = $1",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| {
+            let user = User {
+                id: r.get("u_id"),
+                username: r.get("u_username"),
+                created_at: r.get("u_created_at"),
+            };
+            let session = row_to_session(r);
+            (session, user)
+        }))
     }
 
     pub async fn delete_session(&self, token: &str) -> StorageResult<()> {
@@ -1039,9 +1064,16 @@ impl PostgresStore {
 
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
         let row = sqlx::query(
-            "SELECT id, kind, direct_key, name, creator_id, share_history_with_new_members, current_e2ee_epoch, last_seq, created_at
-             FROM conversations
-             WHERE id = $1",
+            "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id,
+                    c.share_history_with_new_members, c.current_e2ee_epoch, c.last_seq, c.created_at,
+                    ARRAY(
+                        SELECT cm.user_id
+                        FROM conversation_members cm
+                        WHERE cm.conversation_id = c.id
+                        ORDER BY cm.user_id ASC
+                    ) AS members
+             FROM conversations c
+             WHERE c.id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1051,7 +1083,8 @@ impl PostgresStore {
             return Ok(None);
         };
 
-        let members = self.load_members(id).await?;
+        let mut members: Vec<Uuid> = row.get("members");
+        members.sort();
         let kind_str: String = row.get("kind");
         let kind = ConversationKind::try_from(kind_str.as_str())
             .map_err(StorageError::InvalidInput)?;
@@ -1082,133 +1115,268 @@ impl PostgresStore {
         self.rows_to_conversations(rows).await
     }
 
-    /// Persists a new message inside a `FOR UPDATE` conversation transaction, verifying
-    /// that `sender_id` is currently a member of the conversation and returning both the
-    /// committed [`Message`] and the authoritative post-lock sorted member list.
-    pub async fn create_message(&self, new_msg: &NewMessage) -> StorageResult<(Message, Vec<Uuid>)> {
+    /// Validates conversation existence, membership, direct/group recipient rules, E2EE
+    /// epoch enforcement, and optional attachment ownership under a `FOR UPDATE` conversation
+    /// lock, then bumps `last_seq` and inserts the message in a single post-lock CTE statement.
+    ///
+    /// Eliminates redundant pre-flight `get_conversation` and `get_attachment_meta` queries
+    /// while preserving strict post-lock `READ COMMITTED` member snapshot visibility.
+    pub async fn create_message(
+        &self,
+        input: &ValidatedMessageInput,
+    ) -> StorageResult<(ConversationKind, Message, Vec<Uuid>)> {
         let mut tx = self.pool.begin().await?;
 
         let conv_row = sqlx::query(
-            "SELECT id, current_e2ee_epoch FROM conversations WHERE id = $1 FOR UPDATE",
+            "SELECT c.kind, c.current_e2ee_epoch
+             FROM conversations c
+             INNER JOIN conversation_members cm
+                 ON cm.conversation_id = c.id AND cm.user_id = $2
+             WHERE c.id = $1
+             FOR UPDATE OF c",
         )
-        .bind(new_msg.conversation_id)
+        .bind(input.conversation_id)
+        .bind(input.sender_id)
         .fetch_optional(&mut *tx)
         .await?;
 
         let Some(conv_row) = conv_row else {
             tx.rollback().await?;
-            return Err(StorageError::NotFound(format!(
-                "conversation '{}' not found",
-                new_msg.conversation_id
-            )));
-        };
-        let current_e2ee_epoch: i32 = conv_row.get("current_e2ee_epoch");
-
-        let member_rows = sqlx::query(
-            "SELECT user_id FROM conversation_members
-             WHERE conversation_id = $1
-             ORDER BY user_id ASC",
-        )
-        .bind(new_msg.conversation_id)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut members: Vec<Uuid> = member_rows.into_iter().map(|r| r.get("user_id")).collect();
-        members.sort();
-
-        if !members.contains(&new_msg.sender_id) {
-            tx.rollback().await?;
+            // Distinguish 404 vs 403 read-only without taking any row locks.
+            let exists: Option<i32> =
+                sqlx::query_scalar("SELECT 1 FROM conversations WHERE id = $1")
+                    .bind(input.conversation_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            if exists.is_none() {
+                return Err(StorageError::NotFound("conversation not found".into()));
+            }
             return Err(StorageError::Forbidden(
                 "you are not a member of this conversation".into(),
             ));
-        }
-
-        if current_e2ee_epoch > 0
-            && !crate::models::is_e2ee_message_content_type(&new_msg.content_type)
-        {
-            tx.rollback().await?;
-            return Err(StorageError::E2eeRequired(
-                "this conversation has end-to-end encryption enabled; plaintext messages are not permitted".into(),
-            ));
-        }
-        if current_e2ee_epoch == 0
-            && crate::models::is_e2ee_message_content_type(&new_msg.content_type)
-        {
-            tx.rollback().await?;
-            return Err(StorageError::InvalidInput(
-                "cannot send an encrypted message before an E2EE epoch has been created for this conversation".into(),
-            ));
-        }
-
-        let attachment_meta = if let Some(att_id) = new_msg.attachment_id {
-            let row = sqlx::query(
-                "SELECT id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, created_at
-                 FROM attachments
-                 WHERE id = $1",
-            )
-            .bind(att_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let Some(row) = row else {
-                tx.rollback().await?;
-                return Err(StorageError::NotFound(format!(
-                    "attachment '{att_id}' not found"
-                )));
-            };
-            let meta = row_to_attachment_meta(&row);
-            if current_e2ee_epoch > 0 && meta.content_type != "application/octet-stream" {
-                tx.rollback().await?;
-                return Err(StorageError::E2eeRequired(
-                    "this conversation has end-to-end encryption enabled; plaintext image attachments are not permitted".into(),
-                ));
-            }
-            Some(meta)
-        } else {
-            None
         };
+        let kind_str: String = conv_row.get("kind");
+        let kind = ConversationKind::try_from(kind_str.as_str())
+            .map_err(StorageError::InvalidInput)?;
+        let current_e2ee_epoch: i32 = conv_row.get("current_e2ee_epoch");
+        let e2ee_active = current_e2ee_epoch > 0;
+        let is_e2ee_msg = input
+            .explicit_content_type
+            .as_deref()
+            .is_some_and(crate::models::is_e2ee_message_content_type);
+        let e2ee_msg_ok = e2ee_active == is_e2ee_msg;
+        let is_direct = kind == ConversationKind::Direct;
 
-        let seq_row = sqlx::query(
-            "UPDATE conversations
-             SET last_seq = last_seq + 1
-             WHERE id = $1
-             RETURNING last_seq",
+        let row = sqlx::query(
+            "WITH conv_members AS (
+                SELECT ARRAY(
+                    SELECT user_id
+                    FROM conversation_members
+                    WHERE conversation_id = $1
+                    ORDER BY user_id ASC
+                ) AS members
+             ),
+             att AS (
+                SELECT id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, created_at
+                FROM attachments
+                WHERE id = $8
+             ),
+             resolved AS (
+                SELECT
+                    cm.members,
+                    ($3 = ANY(cm.members)) AS is_member,
+                    CASE
+                        WHEN $9 AND cardinality(cm.members) = 2 THEN
+                            CASE WHEN cm.members[1] = $3 THEN cm.members[2] ELSE cm.members[1] END
+                        ELSE NULL
+                    END AS direct_peer_id,
+                    a.id AS att_id,
+                    a.conversation_id AS att_conversation_id,
+                    a.uploader_id AS att_uploader_id,
+                    a.content_type AS att_content_type,
+                    a.filename AS att_filename,
+                    a.byte_size AS att_byte_size,
+                    a.sha256 AS att_sha256,
+                    a.created_at AS att_created_at
+                FROM conv_members cm
+                LEFT JOIN att a ON TRUE
+             ),
+             checked AS (
+                SELECT
+                    r.*,
+                    (
+                        r.is_member
+                        AND (
+                            ($9 AND r.direct_peer_id IS NOT NULL AND ($4::UUID IS NULL OR $4 = r.direct_peer_id))
+                            OR ((NOT $9) AND $4::UUID IS NULL)
+                        )
+                        AND $10
+                        AND (
+                            $8::UUID IS NULL
+                            OR (
+                                r.att_id IS NOT NULL
+                                AND r.att_conversation_id = $1
+                                AND r.att_uploader_id = $3
+                                AND ((NOT $11) OR r.att_content_type = 'application/octet-stream')
+                            )
+                        )
+                    ) AS ok
+                FROM resolved r
+             ),
+             bumped AS (
+                UPDATE conversations
+                SET last_seq = last_seq + 1
+                WHERE id = $1 AND (SELECT ok FROM checked)
+                RETURNING last_seq
+             ),
+             inserted AS (
+                INSERT INTO messages (
+                    id, conversation_id, seq, sender_id, recipient_id, content_type, body, attachment_id, created_at, delivered_at
+                )
+                SELECT
+                    $2,
+                    $1,
+                    b.last_seq,
+                    $3,
+                    CASE WHEN $9 THEN ch.direct_peer_id ELSE NULL END,
+                    COALESCE($5, ch.att_content_type, 'text/plain'),
+                    $6,
+                    $8,
+                    $7,
+                    NULL
+                FROM checked ch
+                CROSS JOIN bumped b
+                WHERE ch.ok
+                RETURNING seq, recipient_id, content_type
+             )
+             SELECT
+                ch.members,
+                ch.is_member,
+                ch.direct_peer_id,
+                ch.ok,
+                i.seq,
+                i.recipient_id,
+                i.content_type,
+                ch.att_id,
+                ch.att_conversation_id,
+                ch.att_uploader_id,
+                ch.att_content_type,
+                ch.att_filename,
+                ch.att_byte_size,
+                ch.att_sha256,
+                ch.att_created_at
+             FROM checked ch
+             LEFT JOIN inserted i ON TRUE",
         )
-        .bind(new_msg.conversation_id)
+        .bind(input.conversation_id)
+        .bind(input.id)
+        .bind(input.sender_id)
+        .bind(input.explicit_recipient_id)
+        .bind(input.explicit_content_type.as_deref())
+        .bind(&input.body)
+        .bind(input.created_at)
+        .bind(input.attachment_id)
+        .bind(is_direct)
+        .bind(e2ee_msg_ok)
+        .bind(e2ee_active)
         .fetch_one(&mut *tx)
         .await?;
 
-        let seq: i64 = seq_row.get("last_seq");
+        let ok: bool = row.get("ok");
+        if !ok {
+            let is_member: bool = row.get("is_member");
+            let direct_peer_id: Option<Uuid> = row.get("direct_peer_id");
+            let att_id: Option<Uuid> = row.get("att_id");
+            let att_conv_id: Option<Uuid> = row.get("att_conversation_id");
+            let att_uploader_id: Option<Uuid> = row.get("att_uploader_id");
+            let att_content_type: Option<String> = row.get("att_content_type");
+            tx.rollback().await?;
 
-        sqlx::query(
-            "INSERT INTO messages (
-                id, conversation_id, seq, sender_id, recipient_id, content_type, body, attachment_id, created_at, delivered_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)",
-        )
-        .bind(new_msg.id)
-        .bind(new_msg.conversation_id)
-        .bind(seq)
-        .bind(new_msg.sender_id)
-        .bind(new_msg.recipient_id)
-        .bind(&new_msg.content_type)
-        .bind(&new_msg.body)
-        .bind(new_msg.attachment_id)
-        .bind(new_msg.created_at)
-        .execute(&mut *tx)
-        .await?;
+            if !is_member {
+                return Err(StorageError::Forbidden(
+                    "you are not a member of this conversation".into(),
+                ));
+            }
+            if is_direct {
+                let Some(peer_id) = direct_peer_id else {
+                    return Err(StorageError::InvalidInput(
+                        "invalid direct conversation".into(),
+                    ));
+                };
+                if input.explicit_recipient_id.is_some_and(|r| r != peer_id) {
+                    return Err(StorageError::InvalidInput(
+                        "recipient_id does not match the conversation peer".into(),
+                    ));
+                }
+            } else if input.explicit_recipient_id.is_some() {
+                return Err(StorageError::InvalidInput(
+                    "recipient_id cannot be set on group messages".into(),
+                ));
+            }
+            if e2ee_active && !is_e2ee_msg {
+                return Err(StorageError::E2eeRequired(
+                    "this conversation has end-to-end encryption enabled; plaintext messages are not permitted".into(),
+                ));
+            }
+            if !e2ee_active && is_e2ee_msg {
+                return Err(StorageError::InvalidInput(
+                    "cannot send an encrypted message before an E2EE epoch has been created for this conversation".into(),
+                ));
+            }
+            if input.attachment_id.is_some() {
+                if att_id.is_none() {
+                    return Err(StorageError::NotFound("attachment not found".into()));
+                }
+                if att_conv_id != Some(input.conversation_id)
+                    || att_uploader_id != Some(input.sender_id)
+                {
+                    return Err(StorageError::Forbidden(
+                        "you do not have permission to attach this image to this conversation"
+                            .into(),
+                    ));
+                }
+                if e2ee_active && att_content_type.as_deref() != Some("application/octet-stream") {
+                    return Err(StorageError::E2eeRequired(
+                        "this conversation has end-to-end encryption enabled; plaintext image attachments are not permitted".into(),
+                    ));
+                }
+            }
+            return Err(StorageError::InvalidInput(
+                "message validation failed".into(),
+            ));
+        }
+
+        let seq: i64 = row.get("seq");
+        let recipient_id: Option<Uuid> = row.get("recipient_id");
+        let content_type: String = row.get("content_type");
+        let mut members: Vec<Uuid> = row.get("members");
+        members.sort();
+        let att_id: Option<Uuid> = row.get("att_id");
+        let attachment_meta = att_id.map(|id| AttachmentMeta {
+            id,
+            conversation_id: row.get("att_conversation_id"),
+            uploader_id: row.get("att_uploader_id"),
+            content_type: row.get("att_content_type"),
+            filename: row.get("att_filename"),
+            byte_size: row.get("att_byte_size"),
+            sha256: row.get("att_sha256"),
+            created_at: row.get("att_created_at"),
+        });
 
         tx.commit().await?;
 
         Ok((
+            kind,
             Message {
-                id: new_msg.id,
-                conversation_id: new_msg.conversation_id,
+                id: input.id,
+                conversation_id: input.conversation_id,
                 seq,
-                sender_id: new_msg.sender_id,
-                recipient_id: new_msg.recipient_id,
-                content_type: new_msg.content_type.clone(),
-                body: new_msg.body.clone(),
+                sender_id: input.sender_id,
+                recipient_id,
+                content_type,
+                body: input.body.clone(),
                 attachment: attachment_meta,
-                created_at: new_msg.created_at,
+                created_at: input.created_at,
                 delivered_at: None,
             },
             members,
@@ -1350,118 +1518,188 @@ impl PostgresStore {
         Ok(rows.into_iter().map(row_to_message).collect())
     }
 
-    /// Idempotently marks a message delivered.
+    /// Marks a message delivered in a single round-trip on the hot path without
+    /// re-fetching `body` or `attachments`. Returns `None` if the message does not
+    /// exist. `newly_delivered` is `true` only for the single call that transitions
+    /// `delivered_at` from `NULL`.
     ///
-    /// Returns `None` if the message does not exist. `newly_delivered` is `true` only
-    /// for the single call that actually transitions `delivered_at` from `NULL`; the
-    /// conditional `UPDATE ... WHERE delivered_at IS NULL` re-checks the predicate
-    /// after acquiring the row lock, so concurrent callers can never both observe
-    /// `newly_delivered = true`.
+    /// On a concurrent race where another transaction commits `delivered_at` first,
+    /// the losing `UPDATE` updates 0 rows and falls back to a fresh `SELECT` (taking a
+    /// new `READ COMMITTED` snapshot) so the authoritative committed timestamp is always
+    /// returned rather than a stale pre-race `NULL`.
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
         delivered_at: OffsetDateTime,
     ) -> StorageResult<Option<DeliveryUpdate>> {
-        let updated = sqlx::query(
-            "WITH updated AS (
-                UPDATE messages
-                SET delivered_at = $2
-                WHERE id = $1 AND delivered_at IS NULL
-                RETURNING id, conversation_id, seq, sender_id, recipient_id, content_type, body, attachment_id, created_at, delivered_at
-             )
-             SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
-                    m.content_type, m.body, m.created_at, m.delivered_at,
-                    a.id AS att_id, a.conversation_id AS att_conversation_id,
-                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
-                    a.filename AS att_filename, a.byte_size AS att_byte_size,
-                    a.sha256 AS att_sha256, a.created_at AS att_created_at
-             FROM updated m
-             LEFT JOIN attachments a ON a.id = m.attachment_id",
+        if let Some(row) = sqlx::query(
+            "UPDATE messages
+             SET delivered_at = $2
+             WHERE id = $1 AND delivered_at IS NULL
+             RETURNING conversation_id, delivered_at",
         )
         .bind(message_id)
         .bind(delivered_at)
         .fetch_optional(&self.pool)
-        .await?;
-
-        if let Some(row) = updated {
+        .await?
+        {
             return Ok(Some(DeliveryUpdate {
-                message: row_to_message(row),
+                conversation_id: row.get("conversation_id"),
+                delivered_at: row.get("delivered_at"),
                 newly_delivered: true,
             }));
         }
 
-        Ok(self.get_message(message_id).await?.map(|message| DeliveryUpdate {
-            message,
+        let row = sqlx::query(
+            "SELECT conversation_id, delivered_at
+             FROM messages
+             WHERE id = $1",
+        )
+        .bind(message_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| DeliveryUpdate {
+            conversation_id: r.get("conversation_id"),
+            delivered_at: r.get("delivered_at"),
             newly_delivered: false,
         }))
+    }
+
+    /// Atomically marks a batch of undelivered messages for `recipient_id` delivered
+    /// in deterministic `ORDER BY id ASC FOR UPDATE` order (preventing lock-order
+    /// deadlocks across overlapping catch-up batches), returning receipts only for
+    /// messages that actually transitioned from `NULL`.
+    pub async fn mark_messages_delivered_batch(
+        &self,
+        recipient_id: Uuid,
+        message_ids: &[Uuid],
+        delivered_at: OffsetDateTime,
+    ) -> StorageResult<Vec<DeliveredReceipt>> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "WITH locked AS (
+                SELECT id
+                FROM messages
+                WHERE id = ANY($1)
+                  AND recipient_id = $2
+                  AND delivered_at IS NULL
+                ORDER BY id ASC
+                FOR UPDATE
+             )
+             UPDATE messages m
+             SET delivered_at = $3
+             FROM locked l
+             WHERE m.id = l.id AND m.delivered_at IS NULL
+             RETURNING m.id, m.conversation_id, m.sender_id, m.delivered_at",
+        )
+        .bind(message_ids)
+        .bind(recipient_id)
+        .bind(delivered_at)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut by_id: HashMap<Uuid, DeliveredReceipt> = HashMap::with_capacity(rows.len());
+        for r in rows {
+            let receipt = DeliveredReceipt {
+                message_id: r.get("id"),
+                conversation_id: r.get("conversation_id"),
+                sender_id: r.get("sender_id"),
+                delivered_at: r.get("delivered_at"),
+            };
+            by_id.insert(receipt.message_id, receipt);
+        }
+
+        Ok(message_ids
+            .iter()
+            .filter_map(|id| by_id.remove(id))
+            .collect())
     }
 
     /// Lists all conversations for `user_id` enriched with the user's `last_read_seq`,
     /// server-computed `unread_count` (excluding messages sent by `user_id`), and the
     /// latest message preview, ordered by newest activity first.
     ///
-    /// Executes inside a single `REPEATABLE READ READ ONLY` transaction so
-    /// conversations, members, unread counts, and latest messages reflect one
-    /// consistent snapshot.
+    /// Executes as a single SQL statement so conversations, members, unread counts, and
+    /// latest messages reflect one consistent PostgreSQL MVCC snapshot in 1 round-trip.
     pub async fn list_user_conversation_summaries(
         &self,
         user_id: Uuid,
     ) -> StorageResult<Vec<ConversationSummary>> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *tx)
-            .await?;
-
         let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.direct_key, c.name, c.creator_id, c.share_history_with_new_members,
-                    c.current_e2ee_epoch, c.last_seq, c.created_at, cm.last_read_seq, cm.visible_from_seq
-             FROM conversations c
-             INNER JOIN conversation_members cm ON cm.conversation_id = c.id
-             WHERE cm.user_id = $1
-             ORDER BY c.created_at ASC, c.id ASC",
+            "SELECT
+                c.id,
+                c.kind,
+                c.direct_key,
+                c.name,
+                c.creator_id,
+                c.share_history_with_new_members,
+                c.current_e2ee_epoch,
+                c.last_seq,
+                c.created_at,
+                cm.last_read_seq,
+                ARRAY(
+                    SELECT cm2.user_id
+                    FROM conversation_members cm2
+                    WHERE cm2.conversation_id = c.id
+                    ORDER BY cm2.user_id ASC
+                ) AS members,
+                CASE
+                    WHEN c.last_seq <= GREATEST(cm.last_read_seq, cm.visible_from_seq) THEN 0::BIGINT
+                    ELSE (
+                        SELECT COUNT(*)::BIGINT
+                        FROM messages um
+                        WHERE um.conversation_id = c.id
+                          AND um.seq > GREATEST(cm.last_read_seq, cm.visible_from_seq)
+                          AND um.sender_id <> $1
+                    )
+                END AS unread_count,
+                lm.id AS msg_id,
+                lm.seq AS msg_seq,
+                lm.sender_id AS msg_sender_id,
+                lm.recipient_id AS msg_recipient_id,
+                lm.content_type AS msg_content_type,
+                lm.body AS msg_body,
+                lm.created_at AS msg_created_at,
+                lm.delivered_at AS msg_delivered_at,
+                a.id AS att_id,
+                a.conversation_id AS att_conversation_id,
+                a.uploader_id AS att_uploader_id,
+                a.content_type AS att_content_type,
+                a.filename AS att_filename,
+                a.byte_size AS att_byte_size,
+                a.sha256 AS att_sha256,
+                a.created_at AS att_created_at
+             FROM conversation_members cm
+             INNER JOIN conversations c ON c.id = cm.conversation_id
+             LEFT JOIN LATERAL (
+                 SELECT m.id, m.seq, m.sender_id, m.recipient_id, m.content_type, m.body,
+                        m.attachment_id, m.created_at, m.delivered_at
+                 FROM messages m
+                 WHERE m.conversation_id = c.id
+                   AND m.seq > cm.visible_from_seq
+                 ORDER BY m.seq DESC
+                 LIMIT 1
+             ) lm ON TRUE
+             LEFT JOIN attachments a ON a.id = lm.attachment_id
+             WHERE cm.user_id = $1",
         )
         .bind(user_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await?;
 
-        if rows.is_empty() {
-            tx.commit().await?;
-            return Ok(Vec::new());
-        }
-
-        let read_seq_by_conv: HashMap<Uuid, i64> = rows
-            .iter()
-            .map(|r| (r.get::<Uuid, _>("id"), r.get::<i64, _>("last_read_seq")))
-            .collect();
-        let ids: Vec<Uuid> = rows.iter().map(|r| r.get("id")).collect();
-
-        let member_rows = sqlx::query(
-            "SELECT conversation_id, user_id FROM conversation_members
-             WHERE conversation_id = ANY($1)
-             ORDER BY conversation_id ASC, user_id ASC",
-        )
-        .bind(&ids)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut members_by_conv: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(ids.len());
-        for r in member_rows {
-            members_by_conv
-                .entry(r.get("conversation_id"))
-                .or_default()
-                .push(r.get("user_id"));
-        }
-
-        let mut conversations = Vec::with_capacity(rows.len());
+        let mut summaries = Vec::with_capacity(rows.len());
         for row in rows {
-            let id: Uuid = row.get("id");
+            let conv_id: Uuid = row.get("id");
             let kind_str: String = row.get("kind");
             let kind = ConversationKind::try_from(kind_str.as_str())
                 .map_err(StorageError::InvalidInput)?;
-            let mut members = members_by_conv.remove(&id).unwrap_or_default();
+            let mut members: Vec<Uuid> = row.get("members");
             members.sort();
-            conversations.push(Conversation {
-                id,
+            let conversation = Conversation {
+                id: conv_id,
                 kind,
                 direct_key: row.get("direct_key"),
                 name: row.get("name"),
@@ -1471,82 +1709,42 @@ impl PostgresStore {
                 members,
                 last_seq: row.get("last_seq"),
                 created_at: row.get("created_at"),
+            };
+            let last_read_seq: i64 = row.get("last_read_seq");
+            let unread_count: i64 = row.get("unread_count");
+            let msg_id: Option<Uuid> = row.get("msg_id");
+            let last_message = msg_id.map(|id| {
+                let att_id: Option<Uuid> = row.get("att_id");
+                let attachment = att_id.map(|aid| AttachmentMeta {
+                    id: aid,
+                    conversation_id: row.get("att_conversation_id"),
+                    uploader_id: row.get("att_uploader_id"),
+                    content_type: row.get("att_content_type"),
+                    filename: row.get("att_filename"),
+                    byte_size: row.get("att_byte_size"),
+                    sha256: row.get("att_sha256"),
+                    created_at: row.get("att_created_at"),
+                });
+                Message {
+                    id,
+                    conversation_id: conv_id,
+                    seq: row.get("msg_seq"),
+                    sender_id: row.get("msg_sender_id"),
+                    recipient_id: row.get("msg_recipient_id"),
+                    content_type: row.get("msg_content_type"),
+                    body: row.get("msg_body"),
+                    attachment,
+                    created_at: row.get("msg_created_at"),
+                    delivered_at: row.get("msg_delivered_at"),
+                }
+            });
+            summaries.push(ConversationSummary {
+                conversation,
+                last_read_seq,
+                unread_count,
+                last_message,
             });
         }
-
-        let unread_rows = sqlx::query(
-            "SELECT cm.conversation_id, COUNT(*)::BIGINT AS unread_count
-             FROM conversation_members cm
-             INNER JOIN messages m
-                 ON m.conversation_id = cm.conversation_id
-                AND m.seq > GREATEST(cm.last_read_seq, cm.visible_from_seq)
-                AND m.sender_id <> $2
-             WHERE cm.conversation_id = ANY($1)
-               AND cm.user_id = $2
-             GROUP BY cm.conversation_id",
-        )
-        .bind(&ids)
-        .bind(user_id)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut unread_by_conv: HashMap<Uuid, i64> = HashMap::with_capacity(unread_rows.len());
-        for row in unread_rows {
-            unread_by_conv.insert(row.get("conversation_id"), row.get("unread_count"));
-        }
-
-        // Index-backed LATERAL lookup fetches at most 1 row per conversation, strictly
-        // respecting each member's pre-join visibility cutoff (`seq > visible_from_seq`).
-        let last_msg_rows = sqlx::query(
-            "SELECT m.id, m.conversation_id, m.seq, m.sender_id, m.recipient_id,
-                    m.content_type, m.body, m.created_at, m.delivered_at,
-                    a.id AS att_id, a.conversation_id AS att_conversation_id,
-                    a.uploader_id AS att_uploader_id, a.content_type AS att_content_type,
-                    a.filename AS att_filename, a.byte_size AS att_byte_size,
-                    a.sha256 AS att_sha256, a.created_at AS att_created_at
-             FROM conversation_members cm
-             JOIN LATERAL (
-                 SELECT id, conversation_id, seq, sender_id, recipient_id,
-                        content_type, body, attachment_id, created_at, delivered_at
-                 FROM messages
-                 WHERE conversation_id = cm.conversation_id
-                   AND seq > cm.visible_from_seq
-                 ORDER BY seq DESC
-                 LIMIT 1
-             ) m ON TRUE
-             LEFT JOIN attachments a ON a.id = m.attachment_id
-             WHERE cm.conversation_id = ANY($1)
-               AND cm.user_id = $2",
-        )
-        .bind(&ids)
-        .bind(user_id)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-
-        let mut last_msg_by_conv: HashMap<Uuid, Message> =
-            HashMap::with_capacity(last_msg_rows.len());
-        for row in last_msg_rows {
-            let msg = row_to_message(row);
-            last_msg_by_conv.insert(msg.conversation_id, msg);
-        }
-
-        let mut summaries: Vec<ConversationSummary> = conversations
-            .into_iter()
-            .map(|conversation| {
-                let id = conversation.id;
-                let last_read_seq = read_seq_by_conv.get(&id).copied().unwrap_or(0);
-                let unread_count = unread_by_conv.remove(&id).unwrap_or(0);
-                let last_message = last_msg_by_conv.remove(&id);
-                ConversationSummary {
-                    conversation,
-                    last_read_seq,
-                    unread_count,
-                    last_message,
-                }
-            })
-            .collect();
 
         summaries.sort_by(|a, b| {
             let a_ts = a
@@ -1566,52 +1764,54 @@ impl PostgresStore {
     }
 
     /// Monotonically advances `user_id`'s read cursor in `conversation_id`, clamped to
-    /// `conversation.last_seq`. Returns `None` if `user_id` is not a member.
+    /// `conversation.last_seq`, in a single atomic SQL statement. Returns `None` if
+    /// `user_id` is not a member.
     pub async fn mark_conversation_read(
         &self,
         conversation_id: Uuid,
         user_id: Uuid,
         seq: i64,
     ) -> StorageResult<Option<ReadCursorUpdate>> {
-        let mut tx = self.pool.begin().await?;
-
         let row = sqlx::query(
-            "SELECT cm.last_read_seq, c.last_seq
-             FROM conversation_members cm
-             INNER JOIN conversations c ON c.id = cm.conversation_id
-             WHERE cm.conversation_id = $1 AND cm.user_id = $2
-             FOR UPDATE OF cm",
+            "WITH target AS (
+                SELECT
+                    cm.conversation_id,
+                    cm.user_id,
+                    cm.last_read_seq AS old_seq,
+                    GREATEST(
+                        cm.last_read_seq,
+                        LEAST(GREATEST($3::BIGINT, 0), GREATEST(c.last_seq, 0))
+                    ) AS new_seq
+                FROM conversation_members cm
+                INNER JOIN conversations c ON c.id = cm.conversation_id
+                WHERE cm.conversation_id = $1 AND cm.user_id = $2
+                FOR UPDATE OF cm
+             ),
+             updated AS (
+                UPDATE conversation_members cm
+                SET last_read_seq = t.new_seq
+                FROM target t
+                WHERE cm.conversation_id = t.conversation_id
+                  AND cm.user_id = t.user_id
+                  AND t.new_seq > t.old_seq
+                RETURNING cm.last_read_seq
+             )
+             SELECT t.new_seq, (t.new_seq > t.old_seq) AS advanced
+             FROM target t
+             LEFT JOIN updated u ON TRUE",
         )
         .bind(conversation_id)
         .bind(user_id)
-        .fetch_optional(&mut *tx)
+        .bind(seq)
+        .fetch_optional(&self.pool)
         .await?;
 
         let Some(row) = row else {
-            tx.rollback().await?;
             return Ok(None);
         };
 
-        let old_seq: i64 = row.get("last_read_seq");
-        let max_seq: i64 = row.get("last_seq");
-        let target = seq.clamp(0, max_seq.max(0));
-        let new_seq = old_seq.max(target);
-        let advanced = new_seq > old_seq;
-
-        if advanced {
-            sqlx::query(
-                "UPDATE conversation_members
-                 SET last_read_seq = $3
-                 WHERE conversation_id = $1 AND user_id = $2",
-            )
-            .bind(conversation_id)
-            .bind(user_id)
-            .bind(new_seq)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        tx.commit().await?;
+        let new_seq: i64 = row.get("new_seq");
+        let advanced: bool = row.get("advanced");
 
         Ok(Some(ReadCursorUpdate {
             cursor: ReadCursor {
@@ -1908,6 +2108,86 @@ impl PostgresStore {
         }))
     }
 
+    /// Authorizes `user_id` to download `attachment_id` (checking conversation membership,
+    /// pre-join group history visibility, and unlinked-uploader ownership) and conditionally
+    /// fetches the binary payload in a single PostgreSQL round-trip.
+    ///
+    /// When `if_none_match` matches the authorized attachment's SHA-256 (or `*`), `a.data`
+    /// is never de-toasted or transferred over the wire. Authorization always runs first.
+    pub async fn get_attachment_for_user(
+        &self,
+        attachment_id: Uuid,
+        user_id: Uuid,
+        if_none_match: Option<&IfNoneMatch>,
+    ) -> StorageResult<AttachmentAccess> {
+        let match_any = matches!(if_none_match, Some(IfNoneMatch::Any));
+        let match_tags: Option<&[String]> = match if_none_match {
+            Some(IfNoneMatch::Tags(tags)) => Some(tags.as_slice()),
+            _ => None,
+        };
+
+        let row = sqlx::query(
+            "SELECT
+                a.id, a.conversation_id, a.uploader_id, a.content_type,
+                a.filename, a.byte_size, a.sha256, a.created_at,
+                (cm.user_id IS NOT NULL) AS is_member,
+                cm.visible_from_seq,
+                msg_link.max_seq,
+                CASE
+                    WHEN cm.user_id IS NOT NULL
+                     AND (
+                         (msg_link.max_seq IS NOT NULL AND msg_link.max_seq > cm.visible_from_seq)
+                         OR (msg_link.max_seq IS NULL AND a.uploader_id = $2)
+                     )
+                     AND NOT ($3::BOOL OR ($4::TEXT[] IS NOT NULL AND a.sha256 = ANY($4)))
+                    THEN a.data
+                    ELSE NULL
+                END AS data
+             FROM attachments a
+             LEFT JOIN conversation_members cm
+                 ON cm.conversation_id = a.conversation_id AND cm.user_id = $2
+             LEFT JOIN LATERAL (
+                 SELECT MAX(m.seq) AS max_seq
+                 FROM messages m
+                 WHERE m.conversation_id = a.conversation_id
+                   AND m.attachment_id = a.id
+             ) msg_link ON TRUE
+             WHERE a.id = $1",
+        )
+        .bind(attachment_id)
+        .bind(user_id)
+        .bind(match_any)
+        .bind(match_tags)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(AttachmentAccess::NotFound);
+        };
+
+        let is_member: bool = row.get("is_member");
+        if !is_member {
+            return Ok(AttachmentAccess::NotMember);
+        }
+
+        let visible_from_seq: i64 = row.get("visible_from_seq");
+        let max_seq: Option<i64> = row.get("max_seq");
+        let meta = row_to_attachment_meta(&row);
+
+        match max_seq {
+            Some(msg_seq) if msg_seq <= visible_from_seq => return Ok(AttachmentAccess::BeforeJoin),
+            None if meta.uploader_id != user_id => return Ok(AttachmentAccess::UnlinkedForbidden),
+            _ => {}
+        }
+
+        if if_none_match.is_some_and(|m| m.matches(&meta.sha256)) {
+            return Ok(AttachmentAccess::NotModified(meta));
+        }
+
+        let data: Vec<u8> = row.get("data");
+        Ok(AttachmentAccess::Authorized(Attachment { meta, data }))
+    }
+
     pub async fn get_attachment_meta(&self, id: Uuid) -> StorageResult<Option<AttachmentMeta>> {
         let row = sqlx::query(
             "SELECT id, conversation_id, uploader_id, content_type, filename, byte_size, sha256, created_at
@@ -2176,19 +2456,6 @@ impl PostgresStore {
             .into_iter()
             .map(|r| (r.get("id"), r.get("body")))
             .collect())
-    }
-
-    async fn load_members(&self, conversation_id: Uuid) -> StorageResult<Vec<Uuid>> {
-        let rows = sqlx::query(
-            "SELECT user_id FROM conversation_members
-             WHERE conversation_id = $1
-             ORDER BY user_id ASC",
-        )
-        .bind(conversation_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows.into_iter().map(|r| r.get("user_id")).collect())
     }
 }
 

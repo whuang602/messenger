@@ -2,10 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::models::sha256_hex;
+use crate::models::{sha256_bytes, sha256_hex};
 use crate::storage::custom_db::MirrorWrite;
 use crate::storage::{ReencryptReport, StorageError, StorageResult};
 
@@ -282,7 +281,7 @@ impl MirroredStore {
                     let expected_plain_sha = att.meta.sha256;
                     let old_data = att.data;
                     let crypto_res = tokio::task::spawn_blocking(move || {
-                        let old_sha: [u8; 32] = Sha256::digest(&old_data).into();
+                        let old_sha = sha256_bytes(&old_data);
                         let plaintext = Zeroizing::new(
                             ring_clone
                                 .decrypt_attachment_bytes(meta_id, conv_id, &old_data)

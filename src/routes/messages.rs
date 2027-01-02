@@ -10,7 +10,7 @@ use crate::models::{
     ConversationKind, E2EE_MESSAGE_CONTENT_TYPE, MAX_E2EE_MESSAGE_BYTES, Message, ServerWsMessage,
     has_visible_message_content, utc_now_micros,
 };
-use crate::storage::NewMessage;
+use crate::storage::ValidatedMessageInput;
 
 use super::state::{AppState, AuthContext};
 
@@ -36,6 +36,17 @@ fn validate_client_msg_id(client_msg_id: Option<&str>) -> Result<(), AppError> {
     Ok(())
 }
 
+fn validate_content_type(ct: &str) -> Result<String, AppError> {
+    let trimmed = ct.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CONTENT_TYPE_LEN
+        || !trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b))
+    {
+        return Err(AppError::BadRequest("invalid content_type".into()));
+    }
+    Ok(trimmed.to_string())
+}
+
 impl AppState {
     /// Core 1-1 and group message pipeline shared by HTTP `POST /api/v1/messages` and
     /// WebSocket `send_message` frames.
@@ -57,7 +68,11 @@ impl AppState {
         origin_conn_id: Option<ConnId>,
         input: SendMessageInput,
     ) -> Result<Message, AppError> {
-        self.check_message_rate_limit(sender_id)?;
+        // Reserve one rate-limit slot up front in a single lock acquisition;
+        // cheap pre-DB 400 validation errors refund on drop, whereas 403/404
+        // authorization or missing-target probes consume the slot so non-members
+        // cannot flood unlimited lock-contention attempts.
+        let rate_slot = self.reserve_message_rate_limit_slot(sender_id)?;
         validate_client_msg_id(input.client_msg_id.as_deref())?;
 
         if input.body.contains('\0') {
@@ -93,129 +108,85 @@ impl AppState {
             )));
         }
 
-        let (conversation, recipient_id) = match (input.conversation_id, input.recipient_id) {
-            (Some(conv_id), maybe_recipient) => {
-                let conv = self.require_conversation_member(conv_id, sender_id).await?;
-                match conv.kind {
-                    ConversationKind::Direct => {
-                        let recipient = conv.other_direct_member(sender_id).ok_or_else(|| {
-                            AppError::BadRequest("invalid direct conversation".into())
-                        })?;
-                        if let Some(explicit) = maybe_recipient
-                            && explicit != recipient
-                        {
-                            return Err(AppError::BadRequest(
-                                "recipient_id does not match the conversation peer".into(),
-                            ));
-                        }
-                        (conv, Some(recipient))
-                    }
-                    ConversationKind::Group => {
-                        if maybe_recipient.is_some() {
-                            return Err(AppError::BadRequest(
-                                "recipient_id cannot be set on group messages".into(),
-                            ));
-                        }
-                        (conv, None)
-                    }
-                }
-            }
-            (None, Some(recipient_id)) => {
-                if recipient_id == sender_id {
-                    return Err(AppError::BadRequest(
-                        "cannot send a direct message to yourself".into(),
-                    ));
-                }
-                if self.store.get_user_by_id(recipient_id).await?.is_none() {
-                    return Err(AppError::NotFound("recipient user not found".into()));
-                }
-                let conv = self
-                    .get_or_create_direct_conversation(sender_id, recipient_id)
-                    .await?;
-                (conv, Some(recipient_id))
-            }
-            (None, None) => {
-                return Err(AppError::BadRequest(
-                    "either recipient_id or conversation_id is required".into(),
-                ));
-            }
-        };
-
-        if conversation.current_e2ee_epoch > 0 && !is_e2ee {
-            return Err(AppError::E2eeRequired(
-                "this conversation has end-to-end encryption enabled; plaintext messages are not permitted".into(),
-            ));
-        }
-        if conversation.current_e2ee_epoch == 0 && is_e2ee {
-            return Err(AppError::BadRequest(
-                "cannot send an encrypted message before an E2EE epoch has been created for this conversation".into(),
-            ));
-        }
-
-        let attachment_meta = if let Some(att_id) = input.attachment_id {
-            let meta = self
-                .store
-                .get_attachment_meta(att_id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("attachment not found".into()))?;
-            if meta.conversation_id != conversation.id || meta.uploader_id != sender_id {
-                return Err(AppError::Forbidden(
-                    "you do not have permission to attach this image to this conversation".into(),
-                ));
-            }
-            if conversation.current_e2ee_epoch > 0 && meta.content_type != "application/octet-stream"
-            {
-                return Err(AppError::E2eeRequired(
-                    "this conversation has end-to-end encryption enabled; plaintext image attachments are not permitted".into(),
-                ));
-            }
-            Some(meta)
-        } else {
-            None
-        };
-
-        let default_ct = attachment_meta
-            .as_ref()
-            .map(|a| a.content_type.as_str())
-            .unwrap_or("text/plain");
-        let content_type = if is_e2ee {
-            E2EE_MESSAGE_CONTENT_TYPE.to_string()
+        let explicit_content_type = if is_e2ee {
+            Some(E2EE_MESSAGE_CONTENT_TYPE.to_string())
         } else {
             input
                 .content_type
                 .as_deref()
-                .unwrap_or(default_ct)
-                .trim()
-                .to_string()
+                .map(validate_content_type)
+                .transpose()?
         };
-        if content_type.is_empty()
-            || content_type.len() > MAX_CONTENT_TYPE_LEN
-            || !content_type
-                .bytes()
-                .all(|b| (0x20..=0x7E).contains(&b))
-        {
-            return Err(AppError::BadRequest("invalid content_type".into()));
-        }
 
-        self.acquire_message_rate_limit_slot(sender_id)?;
+        let create_res: Result<(ConversationKind, Message, Vec<Uuid>), AppError> =
+            match (input.conversation_id, input.recipient_id) {
+                (Some(conv_id), maybe_recipient) => {
+                    // Validate conversation existence, membership, direct/group peer rules,
+                    // and attachment ownership inside PostgreSQL without pre-flight reads.
+                    self.store
+                        .create_message(ValidatedMessageInput {
+                            id: Uuid::new_v4(),
+                            conversation_id: conv_id,
+                            sender_id,
+                            explicit_recipient_id: maybe_recipient,
+                            explicit_content_type,
+                            body: input.body,
+                            attachment_id: input.attachment_id,
+                            created_at: utc_now_micros(),
+                        })
+                        .await
+                        .map_err(AppError::from)
+                }
+                (None, Some(recipient_id)) => {
+                    if recipient_id == sender_id {
+                        return Err(AppError::BadRequest(
+                            "cannot send a direct message to yourself".into(),
+                        ));
+                    }
+                    if self.store.get_user_by_id(recipient_id).await?.is_none() {
+                        rate_slot.commit();
+                        return Err(AppError::NotFound("recipient user not found".into()));
+                    }
+                    let conversation = self
+                        .get_or_create_direct_conversation(sender_id, recipient_id)
+                        .await?;
+                    self.store
+                        .create_message(ValidatedMessageInput {
+                            id: Uuid::new_v4(),
+                            conversation_id: conversation.id,
+                            sender_id,
+                            explicit_recipient_id: Some(recipient_id),
+                            explicit_content_type,
+                            body: input.body,
+                            attachment_id: input.attachment_id,
+                            created_at: utc_now_micros(),
+                        })
+                        .await
+                        .map_err(AppError::from)
+                }
+                (None, None) => {
+                    return Err(AppError::BadRequest(
+                        "either recipient_id or conversation_id is required".into(),
+                    ));
+                }
+            };
 
-        let (mut msg, committed_members) = self
-            .store
-            .create_message(&NewMessage {
-                id: Uuid::new_v4(),
-                conversation_id: conversation.id,
-                sender_id,
-                recipient_id,
-                content_type,
-                body: input.body,
-                attachment_id: input.attachment_id,
-                created_at: utc_now_micros(),
-            })
-            .await?;
+        let (conv_kind, mut msg, committed_members) = match create_res {
+            Ok(ok) => {
+                rate_slot.commit();
+                ok
+            }
+            Err(err) => {
+                if matches!(err, AppError::Forbidden(_) | AppError::NotFound(_)) {
+                    rate_slot.commit();
+                }
+                return Err(err);
+            }
+        };
 
-        match conversation.kind {
+        match conv_kind {
             ConversationKind::Direct => {
-                if let Some(recipient_id) = recipient_id {
+                if let Some(recipient_id) = msg.recipient_id {
                     // Attempt immediate real-time delivery over WebSocket if the recipient is online.
                     // Only recipient connections count toward `delivered_at`.
                     let delivered_conns = self.hub.send_to_user(
@@ -233,7 +204,7 @@ impl AppState {
                             .await
                         {
                             Ok(Some(update)) => {
-                                msg = update.message;
+                                msg.delivered_at = update.delivered_at;
                                 if update.newly_delivered
                                     && let Some(ts) = msg.delivered_at
                                 {
@@ -258,32 +229,25 @@ impl AppState {
                         }
                     }
                 }
+                // Fan out the sender's own message to their other connected sessions/surfaces
+                // (e.g., CLI -> Web or Mobile -> Desktop) so every surface stays live in sync.
+                self.hub.send_to_user_except(
+                    sender_id,
+                    origin_conn_id,
+                    ServerWsMessage::Message {
+                        message: msg.clone(),
+                    },
+                );
             }
             ConversationKind::Group => {
-                // Fan out using the exact post-lock committed member list so a
-                // concurrently removed member never receives post-removal pushes.
-                for &member_id in &committed_members {
-                    if member_id != sender_id {
-                        self.hub.send_to_user(
-                            member_id,
-                            ServerWsMessage::Message {
-                                message: msg.clone(),
-                            },
-                        );
-                    }
-                }
+                // Serialize once and fan out under a single hub read lock to the exact
+                // post-lock committed member list (including sender's other tabs while
+                // skipping `origin_conn_id`), so concurrently removed members never receive
+                // post-removal pushes.
+                self.hub
+                    .broadcast_message(&committed_members, sender_id, origin_conn_id, &msg);
             }
         }
-
-        // Fan out the sender's own message to their other connected sessions/surfaces
-        // (e.g., CLI -> Web or Mobile -> Desktop) so every surface stays live in sync.
-        self.hub.send_to_user_except(
-            sender_id,
-            origin_conn_id,
-            ServerWsMessage::Message {
-                message: msg.clone(),
-            },
-        );
 
         Ok(msg)
     }
@@ -335,20 +299,23 @@ pub(super) async fn list_conversation_messages(
         return Err(AppError::BadRequest("limit must be at least 1".into()));
     }
 
-    state
-        .require_conversation_member(conversation_id, auth.user.id)
-        .await?;
-
     let limit = query
         .limit
         .unwrap_or(DEFAULT_HISTORY_LIMIT)
         .min(MAX_HISTORY_LIMIT);
 
+    // Both `list_messages*_for_user` queries inner-join `conversation_members`, so a
+    // non-empty result already proves membership. Only verify 404 vs 403 when empty.
     let (mut messages, has_more) = if let Some(before_seq) = query.before_seq {
         let mut fetched = state
             .store
             .list_messages_before_for_user(conversation_id, auth.user.id, before_seq, limit + 1)
             .await?;
+        if fetched.is_empty() {
+            state
+                .require_conversation_member(conversation_id, auth.user.id)
+                .await?;
+        }
         let more = fetched.len() > limit;
         if more {
             let excess = fetched.len() - limit;
@@ -361,6 +328,11 @@ pub(super) async fn list_conversation_messages(
             .store
             .list_messages_for_user(conversation_id, auth.user.id, after_seq, limit + 1)
             .await?;
+        if fetched.is_empty() {
+            state
+                .require_conversation_member(conversation_id, auth.user.id)
+                .await?;
+        }
         let more = fetched.len() > limit;
         if more {
             fetched.truncate(limit);

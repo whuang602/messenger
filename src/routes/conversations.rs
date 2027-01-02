@@ -30,16 +30,18 @@ impl AppState {
             return Err(AppError::BadRequest("seq must be non-negative".into()));
         }
 
-        self.require_conversation_member(conversation_id, user_id)
-            .await?;
-
-        let update = self
+        let Some(update) = self
             .store
             .mark_conversation_read(conversation_id, user_id, seq)
             .await?
-            .ok_or_else(|| {
-                AppError::Forbidden("you are not a member of this conversation".into())
-            })?;
+        else {
+            if self.store.get_conversation(conversation_id).await?.is_none() {
+                return Err(AppError::NotFound("conversation not found".into()));
+            }
+            return Err(AppError::Forbidden(
+                "you are not a member of this conversation".into(),
+            ));
+        };
 
         if update.advanced {
             self.hub.send_to_user(

@@ -452,3 +452,106 @@ async fn attachment_download_sets_private_no_store_cache_control() {
     );
 }
 
+#[tokio::test]
+async fn attachment_if_none_match_supports_multitag_wildcard_and_preserves_authz() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let carol = server.register("carol").await;
+    let conv = server.direct_conversation(&alice.token, "bob").await;
+
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE,
+    ];
+    let upload = server
+        .client
+        .post(server.url(&format!("/api/v1/conversations/{}/images", conv.id)))
+        .bearer_auth(&alice.token)
+        .header("content-type", "image/png")
+        .header("x-filename", "etag.png")
+        .body(png_bytes.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), StatusCode::CREATED);
+    let meta: Value = upload.json().await.unwrap();
+    let att_id = meta["id"].as_str().unwrap();
+    let sha256 = meta["sha256"].as_str().unwrap();
+
+    // Link attachment to a message so Bob is authorized.
+    let link = server
+        .client
+        .post(server.url("/api/v1/messages"))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "conversation_id": conv.id,
+            "body": "",
+            "attachment_id": att_id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(link.status(), StatusCode::CREATED);
+
+    let url = server.url(&format!("/api/v1/attachments/{att_id}"));
+
+    // 1. Comma-separated multi-tag list where the second tag matches -> 304.
+    let stale_tag = "0".repeat(64);
+    let multi_tag = server
+        .client
+        .get(&url)
+        .bearer_auth(&bob.token)
+        .header("if-none-match", format!("\"{stale_tag}\", W/\"{sha256}\""))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi_tag.status(), StatusCode::NOT_MODIFIED);
+    assert!(multi_tag.bytes().await.unwrap().is_empty());
+
+    // 2. Multiple If-None-Match header lines where second header matches -> 304.
+    let multi_hdr = server
+        .client
+        .get(&url)
+        .bearer_auth(&bob.token)
+        .header("if-none-match", format!("\"{stale_tag}\""))
+        .header("if-none-match", format!("\"{sha256}\""))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi_hdr.status(), StatusCode::NOT_MODIFIED);
+
+    // 3. Wildcard If-None-Match: * for authorized member -> 304.
+    let wildcard = server
+        .client
+        .get(&url)
+        .bearer_auth(&bob.token)
+        .header("if-none-match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wildcard.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        wildcard.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    // 4. Unauthorized non-member sending If-None-Match: * or matching hash MUST still receive 403.
+    for hdr in ["*", &format!("\"{sha256}\"")] {
+        let forbidden = server
+            .client
+            .get(&url)
+            .bearer_auth(&carol.token)
+            .header("if-none-match", hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            forbidden.status(),
+            StatusCode::FORBIDDEN,
+            "non-member must receive 403 for If-None-Match: {hdr}"
+        );
+    }
+}
+

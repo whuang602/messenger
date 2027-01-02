@@ -62,6 +62,7 @@ export interface MobileNavigationController {
   handleCloseParity: () => void
   handleOpenSecurity: () => void
   handleCloseSecurity: () => void
+  handleCloseActiveOverlay: () => void
   resetNavigation: () => void
 }
 
@@ -80,6 +81,8 @@ export function useMobileNavigation({
   const pushedChatHistoryRef = useRef(false)
   const pushedOverlayHistoryRef = useRef<Record<OverlayKey, boolean>>(emptyOverlayFlags())
   const ignoringProgrammaticPopRef = useRef(0)
+  const overlayOpenerRef = useRef<HTMLElement | null>(null)
+  const prevAnyOverlayOpenRef = useRef(false)
 
   useEffect(() => {
     sidebarCollapsedRef.current = sidebarCollapsed
@@ -131,6 +134,15 @@ export function useMobileNavigation({
 
   const openOverlay = useCallback(
     (key: OverlayKey) => {
+      if (!hasAnyOpenOverlayRef()) {
+        const active = document.activeElement
+        overlayOpenerRef.current =
+          active instanceof HTMLElement &&
+          active !== document.body &&
+          active !== document.documentElement
+            ? active
+            : null
+      }
       if (!overlaysRef.current[key] && !pushedOverlayHistoryRef.current[key]) {
         try {
           window.history.pushState({ messengerView: key }, '')
@@ -141,7 +153,7 @@ export function useMobileNavigation({
       }
       setOverlayOpenState(key, true)
     },
-    [setOverlayOpenState],
+    [hasAnyOpenOverlayRef, setOverlayOpenState],
   )
 
   const closeOverlay = useCallback(
@@ -155,6 +167,15 @@ export function useMobileNavigation({
     },
     [callbacksRef, popHistoryEntries, setOverlayOpenState],
   )
+
+  const handleCloseActiveOverlay = useCallback(() => {
+    for (const key of OVERLAY_POP_ORDER) {
+      if (overlaysRef.current[key]) {
+        closeOverlay(key)
+        return
+      }
+    }
+  }, [closeOverlay])
 
   const focusConversationInSidebar = useCallback((convId: string | null) => {
     requestAnimationFrame(() => {
@@ -263,6 +284,7 @@ export function useMobileNavigation({
     pushedChatHistoryRef.current = false
     pushedOverlayHistoryRef.current = emptyOverlayFlags()
     ignoringProgrammaticPopRef.current = 0
+    overlayOpenerRef.current = null
     try {
       window.history.replaceState(null, '')
     } catch {
@@ -375,6 +397,25 @@ export function useMobileNavigation({
   const securityModalOpen = overlays.security
   const groupModalOpen = overlays['group-modal']
   const groupInfoOpen = overlays['group-info']
+  const anyOverlayOpen = parityOpen || securityModalOpen || groupModalOpen || groupInfoOpen
+
+  // Restore focus to the element that triggered the overlay once `inert` is removed.
+  useEffect(() => {
+    const wasOpen = prevAnyOverlayOpenRef.current
+    prevAnyOverlayOpenRef.current = anyOverlayOpen
+    if (wasOpen && !anyOverlayOpen) {
+      const opener = overlayOpenerRef.current
+      overlayOpenerRef.current = null
+      const active = document.activeElement
+      if (
+        opener &&
+        opener.isConnected &&
+        (active === null || active === document.body || active === document.documentElement)
+      ) {
+        opener.focus()
+      }
+    }
+  }, [anyOverlayOpen])
 
   return {
     mobileChatOpen,
@@ -383,7 +424,7 @@ export function useMobileNavigation({
     securityModalOpen,
     groupModalOpen,
     groupInfoOpen,
-    anyOverlayOpen: parityOpen || securityModalOpen || groupModalOpen || groupInfoOpen,
+    anyOverlayOpen,
     sidebarSearchRef,
     isChatPaneVisible,
     toggleSidebarCollapsed,
@@ -399,6 +440,7 @@ export function useMobileNavigation({
     handleCloseParity,
     handleOpenSecurity,
     handleCloseSecurity,
+    handleCloseActiveOverlay,
     resetNavigation,
   }
 }

@@ -126,19 +126,13 @@ impl MirroredStore {
     }
 
     pub async fn get_user_identity(&self, user_id: Uuid) -> StorageResult<Option<UserIdentity>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.get_user_identity(user_id).await?;
-        let pg_elapsed = t0.elapsed();
-
-        self.shadow_read(
+        self.mirrored_read(
             "get_user_identity",
             || user_id.to_string(),
-            pg_elapsed,
-            &pg_val,
+            self.postgres.get_user_identity(user_id),
             move |engine| ops::get_user_identity(engine, user_id),
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     /// Lightweight co-member lookup for E2EE peer lifecycle broadcasts (avoids
@@ -185,19 +179,13 @@ impl MirroredStore {
     }
 
     pub async fn get_user_device(&self, device_id: Uuid) -> StorageResult<Option<UserDevice>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.get_user_device(device_id).await?;
-        let pg_elapsed = t0.elapsed();
-
-        self.shadow_read(
+        self.mirrored_read(
             "get_user_device",
             || device_id.to_string(),
-            pg_elapsed,
-            &pg_val,
+            self.postgres.get_user_device(device_id),
             move |engine| ops::get_user_device(engine, device_id),
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     pub async fn list_user_devices(
@@ -205,42 +193,28 @@ impl MirroredStore {
         user_id: Uuid,
         include_revoked: bool,
     ) -> StorageResult<Vec<UserDevice>> {
-        let t0 = Instant::now();
-        let pg_val = self
-            .postgres
-            .list_user_devices(user_id, include_revoked)
-            .await?;
-        let pg_elapsed = t0.elapsed();
-
-        self.shadow_read(
+        self.mirrored_read(
             "list_user_devices",
             || user_id.to_string(),
-            pg_elapsed,
-            &pg_val,
+            self.postgres.list_user_devices(user_id, include_revoked),
             move |engine| ops::list_user_devices(engine, user_id, include_revoked),
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     pub async fn list_users_e2ee_bundles(
         &self,
         user_ids: Vec<Uuid>,
     ) -> StorageResult<Vec<UserE2eeBundle>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.list_users_e2ee_bundles(&user_ids).await?;
-        let pg_elapsed = t0.elapsed();
-
         let count = user_ids.len();
-        self.shadow_read(
+        let pg_ids = user_ids.clone();
+        self.mirrored_read(
             "list_users_e2ee_bundles",
             || format!("batch:{count}"),
-            pg_elapsed,
-            &pg_val,
+            async move { self.postgres.list_users_e2ee_bundles(&pg_ids).await },
             move |engine| ops::list_users_e2ee_bundles(engine, &user_ids),
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     pub async fn revoke_user_device(
@@ -444,24 +418,16 @@ impl MirroredStore {
         after_epoch: i32,
         limit: usize,
     ) -> StorageResult<Vec<ConversationKeyEnvelope>> {
-        let t0 = Instant::now();
-        let pg_val = self
-            .postgres
-            .list_conversation_e2ee_envelopes_for_device(
+        self.mirrored_read(
+            "list_conversation_e2ee_envelopes_for_device",
+            || format!("{conversation_id}:{target_device_id}"),
+            self.postgres.list_conversation_e2ee_envelopes_for_device(
                 conversation_id,
                 actor_id,
                 target_device_id,
                 after_epoch,
                 limit,
-            )
-            .await?;
-        let pg_elapsed = t0.elapsed();
-
-        self.shadow_read(
-            "list_conversation_e2ee_envelopes_for_device",
-            || format!("{conversation_id}:{target_device_id}"),
-            pg_elapsed,
-            &pg_val,
+            ),
             move |engine| {
                 ops::list_conversation_e2ee_envelopes_for_device(
                     engine,
@@ -473,8 +439,7 @@ impl MirroredStore {
                 )
             },
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     // ---- Recovery Key Backups ----

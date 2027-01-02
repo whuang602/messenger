@@ -1,5 +1,5 @@
+use ring::digest::{SHA256, digest as ring_digest};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -12,15 +12,25 @@ pub const MAX_GROUP_MEMBERS: usize = 64;
 /// Maximum number of Unicode scalar values allowed in a group conversation name.
 pub const MAX_GROUP_NAME_CHARS: usize = 64;
 
+/// Computes the raw 32-byte SHA-256 digest of `bytes` using hardware-accelerated `ring`.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let d = ring_digest(&SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
 /// Computes the lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = sha256_bytes(bytes);
+    let mut buf = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
     }
-    out
+    // SAFETY: `buf` contains exclusively ASCII hex digits from `HEX`.
+    String::from_utf8(buf.to_vec()).expect("valid ASCII hex")
 }
 
 /// Detects a supported raster image format strictly from magic bytes (never

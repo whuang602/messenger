@@ -269,7 +269,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(addr = %local_addr, "listening for HTTPS and WSS connections");
         tls::serve_tls(listener, app, tls_config, wait_shutdown).await?;
     } else {
+        use axum::serve::ListenerExt as _;
+
         tracing::info!(addr = %local_addr, "listening for HTTP and WebSocket connections");
+        let listener = listener.tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        });
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

@@ -249,17 +249,14 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 96px 22px 16px;
-  display: flex;
-  flex-direction: column;
+  display: block;
 }
 
 .messages-inner {
   width: 100%;
   max-width: 820px;
   margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+  display: block;
 }
 
 .load-older-wrap {
@@ -286,39 +283,50 @@
   user-select: none;
 }
 
-.date-divider:first-child {
+.messages-inner > .date-divider:first-child,
+.msg-vitem[data-vidx='0'] > .date-divider:first-child {
   margin-top: 0;
+}
+
+.msg-vitem {
+  display: flow-root;
+  width: 100%;
 }
 
 .msg-row {
   display: flex;
   flex-direction: column;
-  max-width: min(72%, 540px);
-  animation: msg-in 150ms ease-out;
+  width: 100%;
+  margin-top: 3px;
+  contain: layout style;
+}
+
+.messages-inner > .msg-row:first-child,
+.msg-vitem[data-vidx='0'] > .msg-row:first-child {
+  margin-top: 0;
 }
 
 .msg-row.outgoing {
-  align-self: flex-end;
   align-items: flex-end;
 }
 
 .msg-row.incoming {
-  align-self: flex-start;
   align-items: flex-start;
 }
 
 .msg-row.group-gap {
-  margin-top: 11px;
+  margin-top: 14px;
 }
 
 .msg-row.grouped {
-  margin-top: 0;
+  margin-top: 3px;
 }
 
 .msg-sender-header {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: min(72%, 540px);
   margin-bottom: 4px;
   padding-left: 4px;
 }
@@ -330,6 +338,7 @@
 }
 
 .msg-bubble {
+  max-width: min(72%, 540px);
   padding: 9px 14px;
   border-radius: var(--radius-bubble);
   font-size: 14.5px;

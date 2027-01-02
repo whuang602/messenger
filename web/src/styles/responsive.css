@@ -246,7 +246,8 @@ html.keyboard-open .composer-wrap {
     padding: 92px 14px 12px;
   }
 
-  .msg-row {
+  .msg-bubble,
+  .msg-sender-header {
     max-width: 84%;
   }
 

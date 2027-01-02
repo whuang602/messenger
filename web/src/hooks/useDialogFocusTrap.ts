@@ -48,7 +48,13 @@ export function useDialogFocusTrap({
 
   useEffect(() => {
     if (!open) return
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const active = document.activeElement
+    const opener =
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+        ? active
+        : null
     const focusTarget = initialFocusRef?.current
     if (focusTarget) {
       focusTarget.focus()
@@ -76,18 +82,18 @@ export function useDialogFocusTrap({
       const first = items[0]
       const last = items[items.length - 1]
       if (!first || !last) return
-      const active = document.activeElement
+      const currentActive = document.activeElement
       const onNonTabbableInitial =
         Boolean(initialFocusRef?.current) &&
-        active === initialFocusRef?.current &&
-        !items.includes(active as HTMLElement)
-      if (e.shiftKey && (active === first || onNonTabbableInitial)) {
+        currentActive === initialFocusRef?.current &&
+        !items.includes(currentActive as HTMLElement)
+      if (e.shiftKey && (currentActive === first || onNonTabbableInitial)) {
         e.preventDefault()
         last.focus()
-      } else if (!e.shiftKey && active === last) {
+      } else if (!e.shiftKey && currentActive === last) {
         e.preventDefault()
         first.focus()
-      } else if (!root.contains(active)) {
+      } else if (!root.contains(currentActive)) {
         e.preventDefault()
         first.focus()
       }

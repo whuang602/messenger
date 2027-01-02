@@ -112,9 +112,9 @@ async fn handle_socket(
     let user_id = user.id;
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
-    let (conn_id, mut rx, hub_shutdown_rx) = match state
+    let (conn_id, mut rx, mut hub_shutdown_rx) = match state
         .hub
-        .try_register_with_session(user_id, session_token_hash.clone())
+        .try_register_ws_session(user_id, session_token_hash.clone())
     {
         Ok(reg) => reg,
         Err(reason) => {
@@ -196,7 +196,9 @@ async fn handle_socket(
     }
 
     // 2. Deliver any pending undelivered messages stored while the user was offline.
-    // Only mark delivered AFTER the frame has been successfully written to the socket.
+    // Feed & flush frames to the socket in chunks before batch-marking delivered so
+    // delivery is only persisted AFTER the bytes are written to the socket, while
+    // turning N serial PG updates + N fsyncs into 1 batch UPDATE + 1 WriteBatch.
     let mut already_delivered = HashSet::<Uuid>::new();
     if *hub_shutdown_rx.borrow() || effective_expires <= utc_now_micros() {
         close_ws_sink(&mut ws_sender).await;
@@ -204,47 +206,79 @@ async fn handle_socket(
     }
     match state.store.list_undelivered_messages(user_id).await {
         Ok(pending) => {
-            for msg in pending {
-                if *hub_shutdown_rx.borrow() || effective_expires <= utc_now_micros() {
+            const OFFLINE_BATCH_SIZE: usize = 64;
+            for chunk in pending.chunks(OFFLINE_BATCH_SIZE) {
+                let now = utc_now_micros();
+                if *hub_shutdown_rx.borrow() || effective_expires <= now {
                     close_ws_sink(&mut ws_sender).await;
                     return;
                 }
-                if send_frame(&mut ws_sender, &ServerWsMessage::Message { message: msg.clone() })
-                    .await
-                    .is_err()
-                {
+                let remaining_ttl =
+                    Duration::try_from(effective_expires - now).unwrap_or(Duration::ZERO);
+                let batch_deadline =
+                    tokio::time::Instant::now() + WS_WRITE_TIMEOUT.min(remaining_ttl);
+
+                let mut serialized = Vec::with_capacity(chunk.len());
+                let mut sent_ids = Vec::with_capacity(chunk.len());
+                for msg in chunk {
+                    let json = match serde_json::to_string(&ServerWsMessage::Message {
+                        message: msg.clone(),
+                    }) {
+                        Ok(j) => j,
+                        Err(err) => {
+                            tracing::error!(error = %err, "failed to serialize offline websocket frame");
+                            return;
+                        }
+                    };
+                    serialized.push(json);
+                    sent_ids.push(msg.id);
+                }
+
+                let write_chunk = async {
+                    for json in serialized {
+                        ws_sender.feed(WsMessage::Text(json.into())).await?;
+                    }
+                    ws_sender.flush().await
+                };
+                let write_ok = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut hub_shutdown_rx) => false,
+                    res = tokio::time::timeout_at(batch_deadline, write_chunk) => {
+                        matches!(res, Ok(Ok(())))
+                    }
+                };
+                if !write_ok {
+                    close_ws_sink(&mut ws_sender).await;
                     return;
                 }
 
-                already_delivered.insert(msg.id);
-
+                for &id in &sent_ids {
+                    already_delivered.insert(id);
+                }
                 let delivered_at = utc_now_micros();
                 match state
                     .store
-                    .mark_message_delivered(msg.id, delivered_at)
+                    .mark_messages_delivered_batch(user_id, &sent_ids, delivered_at)
                     .await
                 {
-                    Ok(Some(update)) => {
-                        if update.newly_delivered
-                            && let Some(ts) = update.message.delivered_at
-                        {
+                    Ok(receipts) => {
+                        for receipt in receipts {
                             state.hub.send_to_user(
-                                update.message.sender_id,
+                                receipt.sender_id,
                                 ServerWsMessage::Delivered {
-                                    message_id: update.message.id,
-                                    conversation_id: update.message.conversation_id,
-                                    delivered_at: ts,
+                                    message_id: receipt.message_id,
+                                    conversation_id: receipt.conversation_id,
+                                    delivered_at: receipt.delivered_at,
                                 },
                             );
                         }
                     }
-                    Ok(None) => {}
                     Err(err) => {
                         tracing::error!(
                             user_id = %user_id,
-                            message_id = %msg.id,
+                            count = sent_ids.len(),
                             error = %err,
-                            "failed to persist delivered_at after offline catch-up send"
+                            "failed to persist batch delivered_at after offline catch-up send"
                         );
                     }
                 }
@@ -380,17 +414,97 @@ async fn handle_socket(
         heartbeat.tick().await; // consume immediate first tick
         let mut cleared_dedup = false;
 
+        const MAX_COALESCED_FRAMES: usize = 32;
+        let mut batch: Vec<crate::hub::EncodedWsFrame> = Vec::with_capacity(MAX_COALESCED_FRAMES);
+
         loop {
             tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut writer_hub_shutdown) => {
+                    break;
+                }
+                _ = wait_shutdown(&mut writer_local_shutdown) => {
+                    // Drain already-queued frames (e.g. acks/errors) under one shared deadline,
+                    // aborting immediately if the session is revoked or the server shuts down.
+                    let drain_deadline = tokio::time::Instant::now() + WS_WRITE_TIMEOUT;
+                    batch.clear();
+                    while !*writer_hub_shutdown.borrow()
+                        && *writer_expires_rx.borrow() > utc_now_micros()
+                    {
+                        let Ok(frame) = rx.try_recv() else {
+                            break;
+                        };
+                        if frame.message_id.is_some_and(|id| already_delivered.remove(&id)) {
+                            continue;
+                        }
+                        batch.push(frame);
+                        if batch.len() >= MAX_COALESCED_FRAMES
+                            && send_encoded_batch_until(
+                                &mut ws_sender,
+                                &mut batch,
+                                &mut writer_hub_shutdown,
+                                drain_deadline,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            batch.clear();
+                            break;
+                        }
+                    }
+                    if !batch.is_empty()
+                        && !*writer_hub_shutdown.borrow()
+                        && *writer_expires_rx.borrow() > utc_now_micros()
+                    {
+                        let _ = send_encoded_batch_until(
+                            &mut ws_sender,
+                            &mut batch,
+                            &mut writer_hub_shutdown,
+                            drain_deadline,
+                        )
+                        .await;
+                    }
+                    break;
+                }
                 maybe_frame = rx.recv() => {
                     match maybe_frame {
-                        Some(frame) => {
-                            if let ServerWsMessage::Message { ref message } = frame
-                                && already_delivered.remove(&message.id)
-                            {
+                        Some(first) => {
+                            let now = utc_now_micros();
+                            let exp = *writer_expires_rx.borrow();
+                            if exp <= now {
+                                tracing::info!(user_id = %user_id, conn_id, "closing websocket after session expiry");
+                                break;
+                            }
+                            let remaining_ttl =
+                                Duration::try_from(exp - now).unwrap_or(Duration::ZERO);
+                            let deadline =
+                                tokio::time::Instant::now() + WS_WRITE_TIMEOUT.min(remaining_ttl);
+                            batch.clear();
+                            if !first.message_id.is_some_and(|id| already_delivered.remove(&id)) {
+                                batch.push(first);
+                            }
+                            while batch.len() < MAX_COALESCED_FRAMES {
+                                match rx.try_recv() {
+                                    Ok(next) => {
+                                        if !next.message_id.is_some_and(|id| already_delivered.remove(&id)) {
+                                            batch.push(next);
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if batch.is_empty() {
                                 continue;
                             }
-                            if send_frame(&mut ws_sender, &frame).await.is_err() {
+                            if send_encoded_batch_until(
+                                &mut ws_sender,
+                                &mut batch,
+                                &mut writer_hub_shutdown,
+                                deadline,
+                            )
+                            .await
+                            .is_err()
+                            {
                                 break;
                             }
                         }
@@ -402,7 +516,9 @@ async fn handle_socket(
                         already_delivered.clear();
                         cleared_dedup = true;
                     }
-                    if *writer_expires_rx.borrow() <= utc_now_micros() {
+                    let now = utc_now_micros();
+                    let exp = *writer_expires_rx.borrow();
+                    if exp <= now {
                         tracing::info!(user_id = %user_id, conn_id, "closing websocket after session expiry");
                         break;
                     }
@@ -412,33 +528,21 @@ async fn handle_socket(
                         tracing::warn!(user_id = %user_id, conn_id, "websocket heartbeat timeout");
                         break;
                     }
-                    if !matches!(
-                        tokio::time::timeout(
-                            WS_WRITE_TIMEOUT,
+                    let remaining_ttl =
+                        Duration::try_from(exp - now).unwrap_or(Duration::ZERO);
+                    let ping_deadline =
+                        tokio::time::Instant::now() + WS_WRITE_TIMEOUT.min(remaining_ttl);
+                    let ping_ok = tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut writer_hub_shutdown) => false,
+                        res = tokio::time::timeout_at(
+                            ping_deadline,
                             ws_sender.send(WsMessage::Ping(Vec::new().into())),
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    ) {
+                        ) => matches!(res, Ok(Ok(()))),
+                    };
+                    if !ping_ok {
                         break;
                     }
-                }
-                _ = wait_shutdown(&mut writer_local_shutdown) => {
-                    // Drain any already-queued frames (e.g. acks/errors) before closing.
-                    while let Ok(frame) = rx.try_recv() {
-                        if let ServerWsMessage::Message { ref message } = frame
-                            && already_delivered.remove(&message.id)
-                        {
-                            continue;
-                        }
-                        if send_frame(&mut ws_sender, &frame).await.is_err() {
-                            break;
-                        }
-                    }
-                    break;
-                }
-                _ = wait_shutdown(&mut writer_hub_shutdown) => {
-                    break;
                 }
             }
         }
@@ -457,12 +561,13 @@ async fn handle_socket(
     let reader_task = tokio::spawn(async move {
         loop {
             let next_msg = tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut reader_hub_shutdown) => break,
+                _ = wait_shutdown(&mut reader_local_shutdown) => break,
                 msg = ws_receiver.next() => match msg {
                     Some(m) => m,
                     None => break,
                 },
-                _ = wait_shutdown(&mut reader_local_shutdown) => break,
-                _ = wait_shutdown(&mut reader_hub_shutdown) => break,
             };
 
             if *reader_expires_rx.borrow() <= utc_now_micros() {
@@ -596,5 +701,42 @@ async fn send_frame(
             tracing::debug!("timed out writing websocket frame");
             Err(())
         }
+    }
+}
+
+async fn send_encoded_batch_until(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,
+    batch: &mut Vec<crate::hub::EncodedWsFrame>,
+    hub_shutdown: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> Result<(), ()> {
+    if *hub_shutdown.borrow() {
+        return Err(());
+    }
+    let write_fut = async {
+        if batch.len() == 1 {
+            let frame = batch.pop().expect("len == 1");
+            sender.send(WsMessage::Text(frame.text)).await
+        } else {
+            for frame in batch.drain(..) {
+                sender.feed(WsMessage::Text(frame.text)).await?;
+            }
+            sender.flush().await
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(hub_shutdown) => Err(()),
+        res = tokio::time::timeout_at(deadline, write_fut) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "failed to write websocket batch");
+                Err(())
+            }
+            Err(_) => {
+                tracing::debug!("timed out writing websocket batch");
+                Err(())
+            }
+        },
     }
 }

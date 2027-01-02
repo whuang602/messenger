@@ -18,8 +18,8 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG,
-    HeaderName, REFERRER_POLICY, STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS,
-    X_FRAME_OPTIONS,
+    HeaderName, IF_NONE_MATCH, REFERRER_POLICY, STRICT_TRANSPORT_SECURITY, VARY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -303,18 +303,103 @@ async fn serve_static_request(canonical_root: Option<Arc<PathBuf>>, req: Request
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let target = match resolve_safe_static_target(&root, req.uri().path()) {
-        Ok(path) => path,
-        Err(status) => return status.into_response(),
+    let raw_path = req.uri().path().to_string();
+    let is_hashed_asset_req = raw_path.starts_with("/assets/");
+    let root_for_resolve = Arc::clone(&root);
+    let (target, has_br, has_gz) = match tokio::task::spawn_blocking(move || {
+        let target = resolve_safe_static_target(&root_for_resolve, &raw_path)?;
+        let has_br = has_safe_precompressed_sibling(&root_for_resolve, &target, "br");
+        let has_gz = has_safe_precompressed_sibling(&root_for_resolve, &target, "gz");
+        Ok::<_, StatusCode>((target, has_br, has_gz))
+    })
+    .await
+    {
+        Ok(Ok(resolved)) => resolved,
+        Ok(Err(status)) => return status.into_response(),
+        Err(err) => {
+            tracing::warn!(error = %err, "static path resolution task panicked");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
 
-    match ServeFile::new(target).try_call(req).await {
-        Ok(resp) => resp.into_response(),
+    let is_immutable_asset = is_hashed_asset_req
+        && target
+            .strip_prefix(&*root)
+            .ok()
+            .is_some_and(|rel| rel.starts_with("assets"));
+
+    let mut svc = ServeFile::new(target);
+    if has_br {
+        svc = svc.precompressed_br();
+    }
+    if has_gz {
+        svc = svc.precompressed_gzip();
+    }
+
+    match svc.try_call(req).await {
+        Ok(resp) => {
+            let mut resp = resp.into_response();
+            if has_br || has_gz {
+                insert_header_if_absent(
+                    resp.headers_mut(),
+                    VARY,
+                    HeaderValue::from_static("Accept-Encoding"),
+                );
+            }
+            if is_immutable_asset
+                && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED)
+            {
+                resp.headers_mut().insert(
+                    CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+            }
+            resp
+        }
         Err(err) => {
             tracing::warn!(error = %err, "failed to serve static file");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// Returns true iff `<canonical_target>.<ext>` exists as a regular file whose
+/// canonical path stays strictly inside `canonical_root` (blocking escaped symlinks),
+/// whose mtime is at least as new as `canonical_target`, and `canonical_target` has
+/// a compressible web asset extension.
+fn has_safe_precompressed_sibling(
+    canonical_root: &FsPath,
+    canonical_target: &FsPath,
+    ext: &str,
+) -> bool {
+    let Some(target_ext) = canonical_target.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if !matches!(
+        target_ext.to_ascii_lowercase().as_str(),
+        "js" | "mjs" | "css" | "html" | "svg" | "json" | "txt" | "wasm"
+    ) {
+        return false;
+    }
+    let Ok(target_mtime) = std::fs::metadata(canonical_target).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let mut os = canonical_target.as_os_str().to_os_string();
+    os.push(".");
+    os.push(ext);
+    let candidate = PathBuf::from(os);
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return false;
+    }
+    let Ok(resolved) = std::fs::canonicalize(&candidate) else {
+        return false;
+    };
+    if !resolved.starts_with(canonical_root) || !resolved.is_file() {
+        return false;
+    }
+    std::fs::metadata(&resolved)
+        .and_then(|m| m.modified())
+        .is_ok_and(|sibling_mtime| sibling_mtime >= target_mtime)
 }
 
 fn resolve_safe_static_target(
@@ -445,6 +530,7 @@ fn build_cors_layer(allowed_origins: Option<&[String]>) -> CorsLayer {
         .allow_headers([
             AUTHORIZATION,
             CONTENT_TYPE,
+            IF_NONE_MATCH,
             HEADER_X_FILENAME,
             HEADER_X_AUTH_MODE,
         ])
@@ -532,5 +618,140 @@ mod tests {
         let query_dbg = format!("{query:?}");
         assert!(!query_dbg.contains("raw-query-ticket-secret"));
         assert!(query_dbg.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn static_precompressed_serving_and_symlink_escape_rejection() {
+        use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("static");
+        let assets = root.join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets");
+        let js_path = assets.join("app.js");
+        std::fs::write(&js_path, b"console.log('raw');").expect("write raw js");
+        std::fs::write(assets.join("app.js.br"), b"fake-br-payload").expect("write br");
+        std::fs::write(assets.join("app.js.gz"), b"fake-gz-payload").expect("write gz");
+
+        // Plant an outside secret file and a symlinked `.br` sidecar inside static root.
+        let outside_secret = dir.path().join("outside_secret.txt");
+        std::fs::write(&outside_secret, b"TOP_SECRET_OUTSIDE").expect("write outside");
+        let css_path = assets.join("style.css");
+        std::fs::write(&css_path, b"body { color: red; }").expect("write css");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, assets.join("style.css.br"))
+            .expect("create escaped symlink");
+
+        let canonical_root = Arc::new(std::fs::canonicalize(&root).expect("canonicalize"));
+
+        // 1. Client accepting br + gzip receives .br with original Content-Type + Vary + immutable cache.
+        let req_br = Request::builder()
+            .uri("/assets/app.js")
+            .header(ACCEPT_ENCODING, "gzip, br")
+            .body(Body::empty())
+            .unwrap();
+        let resp_br = serve_static_request(Some(Arc::clone(&canonical_root)), req_br).await;
+        assert_eq!(resp_br.status(), StatusCode::OK);
+        assert_eq!(
+            resp_br.headers().get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+        assert_eq!(
+            resp_br.headers().get(VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        assert_eq!(
+            resp_br.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        let br_bytes = axum::body::to_bytes(resp_br.into_body(), 1024).await.unwrap();
+        assert_eq!(&br_bytes[..], b"fake-br-payload");
+
+        // 2. Client accepting only gzip receives .gz.
+        let req_gz = Request::builder()
+            .uri("/assets/app.js")
+            .header(ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let resp_gz = serve_static_request(Some(Arc::clone(&canonical_root)), req_gz).await;
+        assert_eq!(resp_gz.status(), StatusCode::OK);
+        assert_eq!(
+            resp_gz.headers().get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let gz_bytes = axum::body::to_bytes(resp_gz.into_body(), 1024).await.unwrap();
+        assert_eq!(&gz_bytes[..], b"fake-gz-payload");
+
+        // 3. Client sending no Accept-Encoding receives raw uncompressed file.
+        let req_raw = Request::builder()
+            .uri("/assets/app.js")
+            .body(Body::empty())
+            .unwrap();
+        let resp_raw = serve_static_request(Some(Arc::clone(&canonical_root)), req_raw).await;
+        assert_eq!(resp_raw.status(), StatusCode::OK);
+        assert!(resp_raw.headers().get(CONTENT_ENCODING).is_none());
+        let raw_bytes = axum::body::to_bytes(resp_raw.into_body(), 1024).await.unwrap();
+        assert_eq!(&raw_bytes[..], b"console.log('raw');");
+
+        // 4. Escaped `.br` symlink must be rejected and fall back safely to uncompressed file.
+        #[cfg(unix)]
+        {
+            let req_esc = Request::builder()
+                .uri("/assets/style.css")
+                .header(ACCEPT_ENCODING, "br")
+                .body(Body::empty())
+                .unwrap();
+            let resp_esc = serve_static_request(Some(Arc::clone(&canonical_root)), req_esc).await;
+            assert_eq!(resp_esc.status(), StatusCode::OK);
+            assert!(resp_esc.headers().get(CONTENT_ENCODING).is_none());
+            let esc_bytes = axum::body::to_bytes(resp_esc.into_body(), 1024).await.unwrap();
+            assert_eq!(&esc_bytes[..], b"body { color: red; }");
+        }
+
+        // 5. Conditional GET returning 304 Not Modified on /assets/* must preserve immutable Cache-Control.
+        let req_initial = Request::builder()
+            .uri("/assets/app.js")
+            .header(ACCEPT_ENCODING, "br")
+            .body(Body::empty())
+            .unwrap();
+        let resp_initial =
+            serve_static_request(Some(Arc::clone(&canonical_root)), req_initial).await;
+        let last_modified = resp_initial
+            .headers()
+            .get(axum::http::header::LAST_MODIFIED)
+            .cloned()
+            .expect("Last-Modified header on static asset");
+        let req_304 = Request::builder()
+            .uri("/assets/app.js")
+            .header(ACCEPT_ENCODING, "br")
+            .header(axum::http::header::IF_MODIFIED_SINCE, last_modified)
+            .body(Body::empty())
+            .unwrap();
+        let resp_304 = serve_static_request(Some(Arc::clone(&canonical_root)), req_304).await;
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_304.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // 6. Stale `.br` sibling older than the source asset must be ignored in favor of raw bytes.
+        let stale_js = assets.join("stale.js");
+        let stale_br = assets.join("stale.js.br");
+        std::fs::write(&stale_br, b"outdated-br-bytes").expect("write stale br");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&stale_js, b"console.log('fresh');").expect("write newer raw js");
+        let req_stale = Request::builder()
+            .uri("/assets/stale.js")
+            .header(ACCEPT_ENCODING, "br")
+            .body(Body::empty())
+            .unwrap();
+        let resp_stale = serve_static_request(Some(Arc::clone(&canonical_root)), req_stale).await;
+        assert_eq!(resp_stale.status(), StatusCode::OK);
+        assert!(
+            resp_stale.headers().get(CONTENT_ENCODING).is_none(),
+            "stale .br older than source asset must not be served"
+        );
+        let stale_bytes = axum::body::to_bytes(resp_stale.into_body(), 1024).await.unwrap();
+        assert_eq!(&stale_bytes[..], b"console.log('fresh');");
     }
 }

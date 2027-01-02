@@ -7,7 +7,7 @@ mod telemetry;
 pub use backfill::BackfillSummary;
 pub use telemetry::{MAX_AUDIT_DISCREPANCIES, MAX_SNAPSHOT_BYTES, redact_token, sanitize_value};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -19,17 +19,19 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::crypto::{
-    DataCipher, DataKeyRing, decrypt_attachment_bytes_opt, decrypt_message_body_opt,
+    DataCipher, DataKeyRing, decrypt_attachment_bytes_opt, decrypt_attachment_bytes_opt_owned,
+    decrypt_message_body_opt,
 };
 use crate::models::{
-    Attachment, AttachmentMeta, Conversation, ConversationSummary, Message, Session, User,
-    UserCredentials, truncate_to_utc_micros, utc_now_micros,
+    Attachment, AttachmentMeta, Conversation, ConversationKind, ConversationSummary, Message,
+    Session, User, UserCredentials, truncate_to_utc_micros, utc_now_micros,
 };
 use crate::storage::custom_db::{CustomDbStore, MirrorWrite, PendingWrite, ops};
 use crate::storage::postgres::PostgresStore;
 use crate::storage::{
-    DeliveryUpdate, DiscrepancyEvent, DiscrepancyKind, MirrorMode, NewMessage, PasswordRotation,
-    ReadCursorUpdate, StorageError, StorageResult, ValidationStats,
+    AttachmentAccess, DeliveredReceipt, DeliveryUpdate, DiscrepancyEvent, DiscrepancyKind,
+    IfNoneMatch, MirrorMode, PasswordRotation, ReadCursorUpdate, StorageError, StorageResult,
+    ValidatedMessageInput, ValidationStats,
 };
 
 use telemetry::{
@@ -269,61 +271,48 @@ impl MirroredStore {
     }
 
     pub async fn get_user_by_id(&self, id: Uuid) -> StorageResult<Option<User>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.get_user_by_id(id).await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read("get_user_by_id", || id.to_string(), pg_elapsed, &pg_val, move |e| {
-            ops::get_user_by_id(e, id)
-        })
-        .await;
-        Ok(pg_val)
+        self.mirrored_read(
+            "get_user_by_id",
+            || id.to_string(),
+            self.postgres.get_user_by_id(id),
+            move |e| ops::get_user_by_id(e, id),
+        )
+        .await
     }
 
     pub async fn get_user_by_username(&self, username: &str) -> StorageResult<Option<User>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.get_user_by_username(username).await?;
-        let pg_elapsed = t0.elapsed();
         let name = username.to_string();
-        self.shadow_read(
+        self.mirrored_read(
             "get_user_by_username",
             || username.to_string(),
-            pg_elapsed,
-            &pg_val,
+            self.postgres.get_user_by_username(username),
             move |e| ops::get_user_by_username(e, &name),
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     pub async fn get_user_credentials_by_username(
         &self,
         username: &str,
     ) -> StorageResult<Option<UserCredentials>> {
-        let t0 = Instant::now();
-        let pg_val = self
-            .postgres
-            .get_user_credentials_by_username(username)
-            .await?;
-        let pg_elapsed = t0.elapsed();
         let name = username.to_string();
-        self.shadow_read(
+        self.mirrored_read(
             "get_user_credentials_by_username",
             || username.to_string(),
-            pg_elapsed,
-            &pg_val,
+            self.postgres.get_user_credentials_by_username(username),
             move |e| ops::get_user_credentials_by_username(e, &name),
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     pub async fn list_users(&self) -> StorageResult<Vec<User>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.list_users().await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read("list_users", || "all".into(), pg_elapsed, &pg_val, ops::list_users)
-            .await;
-        Ok(pg_val)
+        self.mirrored_read(
+            "list_users",
+            || "all".into(),
+            self.postgres.list_users(),
+            ops::list_users,
+        )
+        .await
     }
 
     pub async fn update_user_password(
@@ -495,34 +484,35 @@ impl MirroredStore {
     }
 
     pub async fn get_session(&self, token: &str) -> StorageResult<Option<Session>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.get_session(token).await?;
-        let pg_elapsed = t0.elapsed();
         let owned = token.to_string();
-        self.shadow_read(
+        self.mirrored_read(
             "get_session",
             || redact_token(token),
-            pg_elapsed,
-            &pg_val,
+            self.postgres.get_session(token),
             move |e| ops::get_session(e, &owned),
         )
-        .await;
-        Ok(pg_val)
+        .await
+    }
+
+    pub async fn get_session_with_user(&self, token: &str) -> StorageResult<Option<(Session, User)>> {
+        let owned = token.to_string();
+        self.mirrored_read(
+            "get_session_with_user",
+            || redact_token(token),
+            self.postgres.get_session_with_user(token),
+            move |e| ops::get_session_with_user(e, &owned),
+        )
+        .await
     }
 
     pub async fn list_user_sessions(&self, user_id: Uuid) -> StorageResult<Vec<Session>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.list_user_sessions(user_id).await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read(
+        self.mirrored_read(
             "list_user_sessions",
             || user_id.to_string(),
-            pg_elapsed,
-            &pg_val,
+            self.postgres.list_user_sessions(user_id),
             move |e| ops::list_user_sessions(e, user_id),
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     pub async fn delete_session(&self, user_id: Uuid, token: &str) -> StorageResult<()> {
@@ -838,39 +828,33 @@ impl MirroredStore {
     }
 
     pub async fn get_conversation(&self, id: Uuid) -> StorageResult<Option<Conversation>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.get_conversation(id).await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read("get_conversation", || id.to_string(), pg_elapsed, &pg_val, move |e| {
-            ops::get_conversation(e, id)
-        })
-        .await;
-        Ok(pg_val)
+        self.mirrored_read(
+            "get_conversation",
+            || id.to_string(),
+            self.postgres.get_conversation(id),
+            move |e| ops::get_conversation(e, id),
+        )
+        .await
     }
 
     pub async fn list_user_conversation_summaries(
         &self,
         user_id: Uuid,
     ) -> StorageResult<Vec<ConversationSummary>> {
-        let t0 = Instant::now();
         let pg_val = self
-            .postgres
-            .list_user_conversation_summaries(user_id)
+            .mirrored_read(
+                "list_user_conversation_summaries",
+                || user_id.to_string(),
+                self.postgres.list_user_conversation_summaries(user_id),
+                move |e| ops::list_user_conversation_summaries(e, user_id),
+            )
             .await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read(
-            "list_user_conversation_summaries",
-            || user_id.to_string(),
-            pg_elapsed,
-            &pg_val,
-            move |e| ops::list_user_conversation_summaries(e, user_id),
-        )
-        .await;
         self.decrypt_summaries(pg_val)
     }
 
     /// Monotonically advances `user_id`'s read cursor in `conversation_id` (clamped to
-    /// `conversation.last_seq`). Only strictly advancing updates are mirrored into `db-engine`.
+    /// `conversation.last_seq`). Only strictly advancing updates acquire the conversation
+    /// mirror lock and mirror into `db-engine`, so non-members and no-ops contend on zero locks.
     pub async fn mark_conversation_read(
         &self,
         conversation_id: Uuid,
@@ -879,7 +863,6 @@ impl MirroredStore {
     ) -> StorageResult<Option<ReadCursorUpdate>> {
         let this = self.clone();
         detached(async move {
-            let conv_guard = this.lock_conversation(conversation_id).await;
             let t0 = Instant::now();
             let update = this
                 .postgres
@@ -889,12 +872,15 @@ impl MirroredStore {
 
             let pending = match update.as_ref() {
                 Some(u) if u.advanced => {
-                    this.enqueue_mirror_write(MirrorWrite::PutReadCursor(u.cursor.clone()))
-                        .await
+                    let conv_guard = this.lock_conversation(conversation_id).await;
+                    let pending = this
+                        .enqueue_mirror_write(MirrorWrite::PutReadCursor(u.cursor.clone()))
+                        .await;
+                    drop(conv_guard);
+                    pending
                 }
                 _ => None,
             };
-            drop(conv_guard);
 
             if let Some(pending) = pending {
                 this.finish_mirror_write(
@@ -912,23 +898,44 @@ impl MirroredStore {
 
     // ---- Messages ----
 
+    fn encode_message_body_for_storage(
+        &self,
+        message_id: Uuid,
+        conversation_id: Uuid,
+        plaintext: &str,
+    ) -> StorageResult<String> {
+        if let Some(ref key_ring) = self.key_ring {
+            key_ring
+                .encrypt_message_body(message_id, conversation_id, plaintext)
+                .map_err(StorageError::Encryption)
+        } else {
+            Ok(crate::crypto::encode_plaintext_body_for_storage(plaintext))
+        }
+    }
+
+    /// Validates conversation membership, direct/group recipient rules, and optional
+    /// attachment ownership inside the PostgreSQL `FOR UPDATE` lock and mirrors the
+    /// committed message into `db-engine` without redundant pre-flight reads or self-decryption.
     pub async fn create_message(
         &self,
-        new_msg: &NewMessage,
-    ) -> StorageResult<(Message, Vec<Uuid>)> {
+        input: ValidatedMessageInput,
+    ) -> StorageResult<(ConversationKind, Message, Vec<Uuid>)> {
         let this = self.clone();
-        let mut stored_msg = new_msg.clone();
-        if let Some(ref key_ring) = this.key_ring {
-            stored_msg.body = key_ring
-                .encrypt_message_body(stored_msg.id, stored_msg.conversation_id, &stored_msg.body)
-                .map_err(StorageError::Encryption)?;
-        } else {
-            stored_msg.body = crate::crypto::encode_plaintext_body_for_storage(&stored_msg.body);
-        }
+        let plaintext_body = input.body;
+        let stored_body = this.encode_message_body_for_storage(
+            input.id,
+            input.conversation_id,
+            &plaintext_body,
+        )?;
+        let stored_input = ValidatedMessageInput {
+            body: stored_body,
+            ..input
+        };
         detached(async move {
-            let conv_guard = this.lock_conversation(stored_msg.conversation_id).await;
+            let conv_guard = this.lock_conversation(stored_input.conversation_id).await;
             let t0 = Instant::now();
-            let (canonical, members) = this.postgres.create_message(&stored_msg).await?;
+            let (kind, mut canonical, members) =
+                this.postgres.create_message(&stored_input).await?;
             let pg_elapsed = t0.elapsed();
             let pending = this
                 .enqueue_mirror_write(MirrorWrite::PutMessage(canonical.clone()))
@@ -943,19 +950,21 @@ impl MirroredStore {
                 )
                 .await;
             }
-            Ok((this.decrypt_message(canonical)?, members))
+            canonical.body = plaintext_body;
+            Ok((kind, canonical, members))
         })
         .await
     }
 
     pub async fn get_message(&self, id: Uuid) -> StorageResult<Option<Message>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.get_message(id).await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read("get_message", || id.to_string(), pg_elapsed, &pg_val, move |e| {
-            ops::get_message(e, id)
-        })
-        .await;
+        let pg_val = self
+            .mirrored_read(
+                "get_message",
+                || id.to_string(),
+                self.postgres.get_message(id),
+                move |e| ops::get_message(e, id),
+            )
+            .await?;
         pg_val.map(|m| self.decrypt_message(m)).transpose()
     }
 
@@ -968,20 +977,15 @@ impl MirroredStore {
         after_seq: i64,
         limit: usize,
     ) -> StorageResult<Vec<Message>> {
-        let t0 = Instant::now();
         let pg_val = self
-            .postgres
-            .list_messages_for_user(conversation_id, viewer_id, after_seq, limit)
+            .mirrored_read(
+                "list_messages",
+                || format!("{conversation_id}:viewer={viewer_id}:after={after_seq}:limit={limit}"),
+                self.postgres
+                    .list_messages_for_user(conversation_id, viewer_id, after_seq, limit),
+                move |e| ops::list_messages_for_user(e, conversation_id, viewer_id, after_seq, limit),
+            )
             .await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read(
-            "list_messages",
-            || format!("{conversation_id}:viewer={viewer_id}:after={after_seq}:limit={limit}"),
-            pg_elapsed,
-            &pg_val,
-            move |e| ops::list_messages_for_user(e, conversation_id, viewer_id, after_seq, limit),
-        )
-        .await;
         self.decrypt_messages(pg_val)
     }
 
@@ -994,22 +998,27 @@ impl MirroredStore {
         before_seq: i64,
         limit: usize,
     ) -> StorageResult<Vec<Message>> {
-        let t0 = Instant::now();
         let pg_val = self
-            .postgres
-            .list_messages_before_for_user(conversation_id, viewer_id, before_seq, limit)
+            .mirrored_read(
+                "list_messages_before",
+                || format!("{conversation_id}:viewer={viewer_id}:before={before_seq}:limit={limit}"),
+                self.postgres.list_messages_before_for_user(
+                    conversation_id,
+                    viewer_id,
+                    before_seq,
+                    limit,
+                ),
+                move |e| {
+                    ops::list_messages_before_for_user(
+                        e,
+                        conversation_id,
+                        viewer_id,
+                        before_seq,
+                        limit,
+                    )
+                },
+            )
             .await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read(
-            "list_messages_before",
-            || format!("{conversation_id}:viewer={viewer_id}:before={before_seq}:limit={limit}"),
-            pg_elapsed,
-            &pg_val,
-            move |e| {
-                ops::list_messages_before_for_user(e, conversation_id, viewer_id, before_seq, limit)
-            },
-        )
-        .await;
         self.decrypt_messages(pg_val)
     }
 
@@ -1018,21 +1027,14 @@ impl MirroredStore {
         conversation_id: Uuid,
         user_id: Uuid,
     ) -> StorageResult<Option<i64>> {
-        let t0 = Instant::now();
-        let pg_val = self
-            .postgres
-            .get_member_visible_from_seq(conversation_id, user_id)
-            .await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read(
+        self.mirrored_read(
             "get_member_visible_from_seq",
             || format!("{conversation_id}:{user_id}"),
-            pg_elapsed,
-            &pg_val,
+            self.postgres
+                .get_member_visible_from_seq(conversation_id, user_id),
             move |e| ops::get_member_visible_from_seq(e, conversation_id, user_id),
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     pub async fn get_attachment_max_message_seq(
@@ -1040,41 +1042,33 @@ impl MirroredStore {
         conversation_id: Uuid,
         attachment_id: Uuid,
     ) -> StorageResult<Option<i64>> {
-        let t0 = Instant::now();
-        let pg_val = self
-            .postgres
-            .get_attachment_max_message_seq(conversation_id, attachment_id)
-            .await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read(
+        self.mirrored_read(
             "get_attachment_max_message_seq",
             || format!("{conversation_id}:{attachment_id}"),
-            pg_elapsed,
-            &pg_val,
+            self.postgres
+                .get_attachment_max_message_seq(conversation_id, attachment_id),
             move |e| ops::get_attachment_max_message_seq(e, conversation_id, attachment_id),
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     pub async fn list_undelivered_messages(&self, recipient_id: Uuid) -> StorageResult<Vec<Message>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.list_undelivered_messages(recipient_id).await?;
-        let pg_elapsed = t0.elapsed();
-        self.shadow_read(
-            "list_undelivered_messages",
-            || recipient_id.to_string(),
-            pg_elapsed,
-            &pg_val,
-            move |e| ops::list_undelivered_messages(e, recipient_id),
-        )
-        .await;
+        let pg_val = self
+            .mirrored_read(
+                "list_undelivered_messages",
+                || recipient_id.to_string(),
+                self.postgres.list_undelivered_messages(recipient_id),
+                move |e| ops::list_undelivered_messages(e, recipient_id),
+            )
+            .await?;
         self.decrypt_messages(pg_val)
     }
 
     /// Marks a message delivered. `newly_delivered` is `true` only for the call that
     /// actually transitioned `delivered_at` from `NULL`; only that transition is
-    /// mirrored into `db-engine` (repeat calls are no-ops on both sides).
+    /// mirrored into `db-engine` (repeat calls are no-ops on both sides). Acquires
+    /// the conversation lock around mirror enqueue so `MarkDelivered` can never
+    /// overtake an in-flight `PutMessage` from `create_message`.
     pub async fn mark_message_delivered(
         &self,
         message_id: Uuid,
@@ -1089,47 +1083,188 @@ impl MirroredStore {
                 .await?;
             let pg_elapsed = t0.elapsed();
 
-            if let Some(ref update) = update
-                && update.newly_delivered
+            if let Some(u) = update
+                && u.newly_delivered
             {
-                let msg = &update.message;
-                this.mirror_write(
-                    "mark_message_delivered",
-                    msg.id.to_string(),
-                    pg_elapsed,
-                    MirrorWrite::MarkDelivered {
-                        message_id: msg.id,
-                        delivered_at: msg.delivered_at.unwrap_or(delivered_at),
-                    },
-                )
-                .await;
-            }
-            match update {
-                Some(mut u) => {
-                    u.message = this.decrypt_message(u.message)?;
-                    Ok(Some(u))
+                let conv_guard = this.lock_conversation(u.conversation_id).await;
+                let pending = this
+                    .enqueue_mirror_write(MirrorWrite::MarkDelivered {
+                        message_id,
+                        delivered_at: u.delivered_at.unwrap_or(delivered_at),
+                    })
+                    .await;
+                drop(conv_guard);
+                if let Some(pending) = pending {
+                    this.finish_mirror_write(
+                        "mark_message_delivered",
+                        message_id.to_string(),
+                        pg_elapsed,
+                        pending,
+                    )
+                    .await;
                 }
-                None => Ok(None),
             }
+            Ok(update)
+        })
+        .await
+    }
+
+    /// Atomically marks a batch of undelivered messages for `recipient_id` delivered in
+    /// PostgreSQL (1 RTT) and mirrors all newly transitioned messages into `db-engine`
+    /// in 1 single `WriteBatch`, acquiring sorted per-conversation locks around mirror
+    /// enqueue so `MarkDeliveredBatch` can never overtake an in-flight `PutMessage`.
+    pub async fn mark_messages_delivered_batch(
+        &self,
+        recipient_id: Uuid,
+        message_ids: &[Uuid],
+        delivered_at: OffsetDateTime,
+    ) -> StorageResult<Vec<DeliveredReceipt>> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let this = self.clone();
+        let ids = message_ids.to_vec();
+        detached(async move {
+            let t0 = Instant::now();
+            let receipts = this
+                .postgres
+                .mark_messages_delivered_batch(recipient_id, &ids, delivered_at)
+                .await?;
+            let pg_elapsed = t0.elapsed();
+
+            if !receipts.is_empty() {
+                let updates: Vec<(Uuid, OffsetDateTime)> = receipts
+                    .iter()
+                    .map(|r| (r.message_id, r.delivered_at))
+                    .collect();
+                let key = format!("batch:{}", updates.len());
+                let conv_ids: BTreeSet<Uuid> =
+                    receipts.iter().map(|r| r.conversation_id).collect();
+                let mut conv_guards = Vec::with_capacity(conv_ids.len());
+                for conv_id in conv_ids {
+                    conv_guards.push(this.lock_conversation(conv_id).await);
+                }
+                let pending = this
+                    .enqueue_mirror_write(MirrorWrite::MarkDeliveredBatch(updates))
+                    .await;
+                drop(conv_guards);
+                if let Some(pending) = pending {
+                    this.finish_mirror_write(
+                        "mark_messages_delivered_batch",
+                        key,
+                        pg_elapsed,
+                        pending,
+                    )
+                    .await;
+                }
+            }
+            Ok(receipts)
         })
         .await
     }
 
     // ---- Attachments ----
 
+    /// Offload attachment hashing/encryption/decryption to Tokio's blocking pool at or above
+    /// 64 KiB so multi-MiB image uploads/downloads never stall the async runtime workers.
+    const ATTACHMENT_CRYPTO_OFFLOAD_BYTES: usize = 64 * 1024;
+
+    /// Computes SHA-256 and optional AES-256-GCM encryption directly from incoming `Bytes`
+    /// (avoiding an extra multi-MiB `body.to_vec()` copy when encryption is enabled, and
+    /// keeping the payload hot in L2/L3 cache across SHA-256 -> AES-GCM inside one
+    /// `spawn_blocking` task for payloads >= 64 KiB), then atomically persists the attachment
+    /// in PostgreSQL and mirrors it 1-for-1 into `db-engine`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_attachment_from_bytes_with_quota(
+        &self,
+        id: Uuid,
+        conversation_id: Uuid,
+        uploader_id: Uuid,
+        content_type: String,
+        filename: String,
+        created_at: OffsetDateTime,
+        body: axum::body::Bytes,
+        max_total_bytes: u64,
+    ) -> StorageResult<AttachmentMeta> {
+        let byte_size = i64::try_from(body.len())
+            .map_err(|_| StorageError::InvalidInput("image size overflow".into()))?;
+        let key_ring = self.key_ring.clone();
+        const PARALLEL_CRYPTO_BYTES: usize = 256 * 1024;
+        let (sha256, data) = if byte_size as usize >= PARALLEL_CRYPTO_BYTES
+            && let Some(ring) = key_ring
+        {
+            let body_for_hash = body.clone();
+            let hash_fut = tokio::task::spawn_blocking(move || crate::models::sha256_hex(&body_for_hash));
+            let enc_fut = tokio::task::spawn_blocking(move || {
+                ring.encrypt_attachment_bytes(id, conversation_id, &body)
+                    .map_err(StorageError::Encryption)
+            });
+            let (hash_res, enc_res) = tokio::join!(hash_fut, enc_fut);
+            let sha256 = hash_res
+                .map_err(|e| StorageError::Join(format!("attachment hash task panicked: {e}")))?;
+            let data = enc_res
+                .map_err(|e| StorageError::Join(format!("attachment encrypt task panicked: {e}")))??;
+            (sha256, data)
+        } else {
+            let prepare = move || -> StorageResult<(String, Vec<u8>)> {
+                let sha256 = crate::models::sha256_hex(&body);
+                let data = if let Some(ref ring) = key_ring {
+                    ring.encrypt_attachment_bytes(id, conversation_id, &body)
+                        .map_err(StorageError::Encryption)?
+                } else {
+                    crate::crypto::escape_plaintext_attachment_bytes(&body)
+                };
+                Ok((sha256, data))
+            };
+            if byte_size as usize >= Self::ATTACHMENT_CRYPTO_OFFLOAD_BYTES {
+                tokio::task::spawn_blocking(prepare)
+                    .await
+                    .map_err(|e| StorageError::Join(format!("attachment crypto task panicked: {e}")))??
+            } else {
+                prepare()?
+            }
+        };
+
+        let att = Attachment {
+            meta: AttachmentMeta {
+                id,
+                conversation_id,
+                uploader_id,
+                content_type,
+                filename,
+                byte_size,
+                sha256,
+                created_at,
+            },
+            data,
+        };
+        self.persist_prepared_attachment_with_quota(att, max_total_bytes)
+            .await
+    }
+
+    /// Encrypts (or `MRAW\x01`-escapes) a pre-built attachment and persists it under quota.
     pub async fn create_attachment_with_quota(
         &self,
         mut att: Attachment,
         max_total_bytes: u64,
     ) -> StorageResult<AttachmentMeta> {
-        let this = self.clone();
-        if let Some(ref key_ring) = this.key_ring {
+        if let Some(ref key_ring) = self.key_ring {
             att.data = key_ring
                 .encrypt_attachment_bytes(att.meta.id, att.meta.conversation_id, &att.data)
                 .map_err(StorageError::Encryption)?;
         } else {
             att.data = crate::crypto::escape_plaintext_attachment_bytes(&att.data);
         }
+        self.persist_prepared_attachment_with_quota(att, max_total_bytes)
+            .await
+    }
+
+    async fn persist_prepared_attachment_with_quota(
+        &self,
+        att: Attachment,
+        max_total_bytes: u64,
+    ) -> StorageResult<AttachmentMeta> {
+        let this = self.clone();
         detached(async move {
             let t0 = Instant::now();
             let meta = this
@@ -1151,40 +1286,36 @@ impl MirroredStore {
     }
 
     pub async fn get_attachment_meta(&self, id: Uuid) -> StorageResult<Option<AttachmentMeta>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.get_attachment_meta(id).await?;
-        let pg_elapsed = t0.elapsed();
-
-        self.shadow_read(
+        self.mirrored_read(
             "get_attachment_meta",
             || id.to_string(),
-            pg_elapsed,
-            &pg_val,
+            self.postgres.get_attachment_meta(id),
             move |engine| ops::get_attachment_meta(engine, id),
         )
-        .await;
-        Ok(pg_val)
+        .await
     }
 
     /// Reads an attachment from PostgreSQL and shadow-verifies both metadata and
-    /// exact byte-for-byte stored payload equality against `db-engine` before
-    /// decrypting for the caller. Raw bytes are always redacted in discrepancy telemetry.
+    /// exact byte-for-byte stored payload equality against `db-engine` concurrently
+    /// before decrypting for the caller. Raw bytes are always redacted in discrepancy telemetry.
     pub async fn get_attachment(&self, id: Uuid) -> StorageResult<Option<Attachment>> {
-        let t0 = Instant::now();
-        let pg_val = self.postgres.get_attachment(id).await?;
-        let pg_elapsed = t0.elapsed();
-
-        if self.mode.verifies_reads() {
-            let (mut custom_res, mut custom_elapsed) = self
+        let pg_val = if !self.mode.verifies_reads() {
+            self.postgres.get_attachment(id).await?
+        } else {
+            let pg_fut = async {
+                let t0 = Instant::now();
+                let res = self.postgres.get_attachment(id).await;
+                (res, t0.elapsed())
+            };
+            let custom_fut = self
                 .custom_db
-                .read_timed(move |engine| ops::get_attachment(engine, id))
-                .await;
+                .read_timed(move |engine| ops::get_attachment(engine, id));
+            let ((pg_res, pg_elapsed), (mut custom_res, mut custom_elapsed)) =
+                tokio::join!(pg_fut, custom_fut);
+            let pg_val = pg_res?;
             if let Ok(ref custom_val) = custom_res
                 && *custom_val != pg_val
             {
-                // Fast-path lock-free reads can briefly observe pre-write state in
-                // Async mode or during concurrent Sync writes; flush and retry once
-                // before recording a discrepancy.
                 let _ = self.custom_db.flush().await;
                 let (retry_res, retry_elapsed) = self
                     .custom_db
@@ -1193,14 +1324,11 @@ impl MirroredStore {
                 custom_res = retry_res;
                 custom_elapsed = retry_elapsed;
 
-                // During active re-encryption (`maintenance_permit` held), a row can
-                // commit in PostgreSQL moments before the mirror write is enqueued;
-                // yield briefly and retry once more to avoid transient mismatch noise.
                 if let Ok(ref retry_val) = custom_res
                     && *retry_val != pg_val
-                    && self.maintenance_permit.available_permits() == 0
                 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    // A concurrent writer may be between PG commit and `enqueue_mirror_write`.
+                    tokio::task::yield_now().await;
                     let _ = self.custom_db.flush().await;
                     let (retry2_res, retry2_elapsed) = self
                         .custom_db
@@ -1208,63 +1336,235 @@ impl MirroredStore {
                         .await;
                     custom_res = retry2_res;
                     custom_elapsed = retry2_elapsed;
-                }
-            }
-            match (custom_res, custom_elapsed) {
-                (Ok(custom_val), custom_elapsed) => {
-                    let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.reads_checked += 1;
-                    guard.total_pg_read_us += pg_elapsed.as_micros();
-                    guard.total_custom_read_us += custom_elapsed.as_micros();
-                    if custom_val == pg_val {
-                        guard.reads_matched += 1;
-                    } else {
-                        guard.read_mismatches += 1;
-                        let pg_summary = pg_val.as_ref().map(redacted_attachment_summary);
-                        let custom_summary = custom_val.as_ref().map(redacted_attachment_summary);
-                        tracing::warn!(
-                            operation = "get_attachment",
-                            key = %id,
-                            "custom db attachment differed from postgres"
-                        );
-                        guard.push_discrepancy(DiscrepancyEvent {
-                            timestamp: utc_now_micros(),
-                            operation: "get_attachment".into(),
-                            kind: DiscrepancyKind::ReadMismatch,
-                            key_or_id: id.to_string(),
-                            details: "custom db attachment metadata or raw bytes differed from postgres"
-                                .into(),
-                            postgres_value: pg_summary,
-                            custom_db_value: custom_summary,
-                        });
+
+                    if let Ok(ref retry2_val) = custom_res
+                        && *retry2_val != pg_val
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let _ = self.custom_db.flush().await;
+                        let (retry3_res, retry3_elapsed) = self
+                            .custom_db
+                            .read_timed(move |engine| ops::get_attachment(engine, id))
+                            .await;
+                        custom_res = retry3_res;
+                        custom_elapsed = retry3_elapsed;
                     }
                 }
-                (Err(err), custom_elapsed) => {
-                    let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.reads_checked += 1;
-                    guard.read_errors += 1;
-                    guard.total_pg_read_us += pg_elapsed.as_micros();
-                    guard.total_custom_read_us += custom_elapsed.as_micros();
-                    tracing::warn!(
-                        operation = "get_attachment",
-                        key = %id,
-                        error = %err,
-                        "custom db shadow read failed"
-                    );
-                    guard.push_discrepancy(DiscrepancyEvent {
-                        timestamp: utc_now_micros(),
-                        operation: "get_attachment".into(),
-                        kind: DiscrepancyKind::ReadError,
-                        key_or_id: id.to_string(),
-                        details: err.to_string(),
-                        postgres_value: pg_val.as_ref().map(redacted_attachment_summary),
-                        custom_db_value: None,
-                    });
+            }
+            self.record_redacted_read_verification(
+                "get_attachment",
+                id.to_string(),
+                pg_elapsed,
+                &pg_val,
+                custom_elapsed,
+                custom_res,
+                |v| v.as_ref().map(redacted_attachment_summary),
+                "custom db attachment metadata or raw bytes differed from postgres",
+            );
+            pg_val
+        };
+
+        match pg_val {
+            Some(att) => Ok(Some(self.decrypt_attachment_async(att, false).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Authorizes `user_id` to download `attachment_id` (checking membership, pre-join
+    /// visibility, unlinked-uploader ownership, and optional `If-None-Match` ETag) and
+    /// shadow-verifies both authorization outcome and raw stored bytes against `db-engine`
+    /// concurrently before decrypting and SHA-256-verifying the payload.
+    pub async fn get_attachment_for_user(
+        &self,
+        attachment_id: Uuid,
+        user_id: Uuid,
+        if_none_match: Option<&IfNoneMatch>,
+    ) -> StorageResult<AttachmentAccess> {
+        let access = if !self.mode.verifies_reads() {
+            self.postgres
+                .get_attachment_for_user(attachment_id, user_id, if_none_match)
+                .await?
+        } else {
+            let tag_owned = if_none_match.cloned();
+            let pg_fut = async {
+                let t0 = Instant::now();
+                let res = self
+                    .postgres
+                    .get_attachment_for_user(attachment_id, user_id, if_none_match)
+                    .await;
+                (res, t0.elapsed())
+            };
+            let tag_for_custom = tag_owned.clone();
+            let custom_fut = self.custom_db.read_timed(move |engine| {
+                ops::get_attachment_for_user(
+                    engine,
+                    attachment_id,
+                    user_id,
+                    tag_for_custom.as_ref(),
+                )
+            });
+            let ((pg_res, pg_elapsed), (mut custom_res, mut custom_elapsed)) =
+                tokio::join!(pg_fut, custom_fut);
+            let pg_val = pg_res?;
+
+            if let Ok(ref custom_val) = custom_res
+                && *custom_val != pg_val
+            {
+                let _ = self.custom_db.flush().await;
+                let tag_retry = tag_owned.clone();
+                let (retry_res, retry_elapsed) = self
+                    .custom_db
+                    .read_timed(move |engine| {
+                        ops::get_attachment_for_user(
+                            engine,
+                            attachment_id,
+                            user_id,
+                            tag_retry.as_ref(),
+                        )
+                    })
+                    .await;
+                custom_res = retry_res;
+                custom_elapsed = retry_elapsed;
+
+                if let Ok(ref retry_val) = custom_res
+                    && *retry_val != pg_val
+                {
+                    tokio::task::yield_now().await;
+                    let _ = self.custom_db.flush().await;
+                    let tag_retry2 = tag_owned.clone();
+                    let (retry2_res, retry2_elapsed) = self
+                        .custom_db
+                        .read_timed(move |engine| {
+                            ops::get_attachment_for_user(
+                                engine,
+                                attachment_id,
+                                user_id,
+                                tag_retry2.as_ref(),
+                            )
+                        })
+                        .await;
+                    custom_res = retry2_res;
+                    custom_elapsed = retry2_elapsed;
+
+                    if let Ok(ref retry2_val) = custom_res
+                        && *retry2_val != pg_val
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let _ = self.custom_db.flush().await;
+                        let (retry3_res, retry3_elapsed) = self
+                            .custom_db
+                            .read_timed(move |engine| {
+                                ops::get_attachment_for_user(
+                                    engine,
+                                    attachment_id,
+                                    user_id,
+                                    tag_owned.as_ref(),
+                                )
+                            })
+                            .await;
+                        custom_res = retry3_res;
+                        custom_elapsed = retry3_elapsed;
+                    }
                 }
             }
-        }
+            self.record_redacted_read_verification(
+                "get_attachment",
+                attachment_id.to_string(),
+                pg_elapsed,
+                &pg_val,
+                custom_elapsed,
+                custom_res,
+                redacted_attachment_access_summary,
+                "custom db attachment access, metadata, or raw bytes differed from postgres",
+            );
+            pg_val
+        };
 
-        pg_val.map(|att| self.decrypt_attachment(att)).transpose()
+        match access {
+            AttachmentAccess::Authorized(att) => Ok(AttachmentAccess::Authorized(
+                self.decrypt_attachment_async(att, true).await?,
+            )),
+            other => Ok(other),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_redacted_read_verification<T, S>(
+        &self,
+        operation: &'static str,
+        key_or_id: String,
+        pg_elapsed: Duration,
+        pg_val: &T,
+        custom_elapsed: Duration,
+        custom_res: StorageResult<T>,
+        summarize: S,
+        mismatch_details: &'static str,
+    ) where
+        T: PartialEq,
+        S: Fn(&T) -> Option<serde_json::Value>,
+    {
+        // Compute multi-MiB equality, SHA-256 summaries, and warning logs outside the telemetry mutex.
+        let event = match custom_res {
+            Ok(custom_val) if custom_val == *pg_val => None,
+            Ok(custom_val) => {
+                let pg_summary = summarize(pg_val);
+                let custom_summary = summarize(&custom_val);
+                tracing::warn!(
+                    operation,
+                    key = %key_or_id,
+                    "custom db attachment differed from postgres"
+                );
+                Some((
+                    false,
+                    DiscrepancyEvent {
+                        timestamp: utc_now_micros(),
+                        operation: operation.into(),
+                        kind: DiscrepancyKind::ReadMismatch,
+                        key_or_id,
+                        details: mismatch_details.into(),
+                        postgres_value: pg_summary,
+                        custom_db_value: custom_summary,
+                    },
+                ))
+            }
+            Err(err) => {
+                let pg_summary = summarize(pg_val);
+                tracing::warn!(
+                    operation,
+                    key = %key_or_id,
+                    error = %err,
+                    "custom db shadow read failed"
+                );
+                Some((
+                    true,
+                    DiscrepancyEvent {
+                        timestamp: utc_now_micros(),
+                        operation: operation.into(),
+                        kind: DiscrepancyKind::ReadError,
+                        key_or_id,
+                        details: err.to_string(),
+                        postgres_value: pg_summary,
+                        custom_db_value: None,
+                    },
+                ))
+            }
+        };
+
+        let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reads_checked += 1;
+        guard.total_pg_read_us += pg_elapsed.as_micros();
+        guard.total_custom_read_us += custom_elapsed.as_micros();
+        match event {
+            None => guard.reads_matched += 1,
+            Some((false, discrepancy)) => {
+                guard.read_mismatches += 1;
+                guard.push_discrepancy(discrepancy);
+            }
+            Some((true, discrepancy)) => {
+                guard.read_errors += 1;
+                guard.push_discrepancy(discrepancy);
+            }
+        }
     }
 
     fn decrypt_message(&self, mut msg: Message) -> StorageResult<Message> {
@@ -1298,15 +1598,36 @@ impl MirroredStore {
             .collect()
     }
 
-    fn decrypt_attachment(&self, mut att: Attachment) -> StorageResult<Attachment> {
-        att.data = decrypt_attachment_bytes_opt(
-            self.key_ring.as_ref(),
-            att.meta.id,
-            att.meta.conversation_id,
-            &att.data,
-        )
-        .map_err(StorageError::Encryption)?;
-        Ok(att)
+    async fn decrypt_attachment_async(
+        &self,
+        mut att: Attachment,
+        verify_sha256: bool,
+    ) -> StorageResult<Attachment> {
+        let len = att.data.len();
+        let key_ring = self.key_ring.clone();
+        let run = move || -> StorageResult<Attachment> {
+            let data = std::mem::take(&mut att.data);
+            att.data = decrypt_attachment_bytes_opt_owned(
+                key_ring.as_ref(),
+                att.meta.id,
+                att.meta.conversation_id,
+                data,
+            )
+            .map_err(StorageError::Encryption)?;
+            if verify_sha256 && crate::models::sha256_hex(&att.data) != att.meta.sha256 {
+                return Err(StorageError::Encryption(
+                    "attachment integrity check failed".into(),
+                ));
+            }
+            Ok(att)
+        };
+        if len >= Self::ATTACHMENT_CRYPTO_OFFLOAD_BYTES {
+            tokio::task::spawn_blocking(run)
+                .await
+                .map_err(|e| StorageError::Join(format!("attachment decrypt task panicked: {e}")))?
+        } else {
+            run()
+        }
     }
 
     /// Acquires the per-conversation ordering lock so PostgreSQL commit order and
@@ -1400,26 +1721,36 @@ impl MirroredStore {
             .await;
     }
 
-    /// Runs `f` concurrently against the shared custom DB `Engine` handle and
-    /// verifies its result against the PostgreSQL value (only in modes that verify reads).
-    async fn shadow_read<T, K, F>(
+    /// Executes the authoritative PostgreSQL read and `db-engine` shadow read
+    /// concurrently via `tokio::join!` so shadow verification overlaps PG network RTT
+    /// instead of adding sequential latency.
+    async fn mirrored_read<T, K, PgFut, F>(
         &self,
         operation: &'static str,
         key_or_id: K,
-        pg_elapsed: Duration,
-        pg_val: &T,
+        pg_fut: PgFut,
         f: F,
-    ) where
+    ) -> StorageResult<T>
+    where
         T: PartialEq + Serialize + Send + 'static,
         K: FnOnce() -> String,
+        PgFut: Future<Output = StorageResult<T>>,
         F: Fn(&Engine) -> StorageResult<T> + Clone + Send + 'static,
     {
         if !self.mode.verifies_reads() {
-            return;
+            return pg_fut.await;
         }
-        let (mut custom_res, mut custom_elapsed) = self.custom_db.read_timed(f.clone()).await;
+        let pg_timed = async {
+            let t0 = Instant::now();
+            let res = pg_fut.await;
+            (res, t0.elapsed())
+        };
+        let custom_timed = self.custom_db.read_timed(f.clone());
+        let ((pg_res, pg_elapsed), (mut custom_res, mut custom_elapsed)) =
+            tokio::join!(pg_timed, custom_timed);
+        let pg_val = pg_res?;
         if let Ok(ref custom_val) = custom_res
-            && custom_val != pg_val
+            && *custom_val != pg_val
         {
             // Fast-path lock-free reads can briefly observe pre-write state in
             // `MirrorMode::Async` (read-after-write before the worker applies
@@ -1432,18 +1763,27 @@ impl MirroredStore {
             custom_res = retry_res;
             custom_elapsed = retry_elapsed;
 
-            // During active re-encryption (`maintenance_permit` held), a row can
-            // commit in PostgreSQL moments before the mirror write is enqueued;
-            // yield briefly and retry once more to avoid transient mismatch noise.
+            // Concurrent writers can commit in PostgreSQL moments before
+            // `enqueue_mirror_write` submits to the worker channel; yield once
+            // and flush, then retry after a brief backoff if still mismatched.
             if let Ok(ref retry_val) = custom_res
-                && retry_val != pg_val
-                && self.maintenance_permit.available_permits() == 0
+                && *retry_val != pg_val
             {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
                 let _ = self.custom_db.flush().await;
-                let (retry2_res, retry2_elapsed) = self.custom_db.read_timed(f).await;
+                let (retry2_res, retry2_elapsed) = self.custom_db.read_timed(f.clone()).await;
                 custom_res = retry2_res;
                 custom_elapsed = retry2_elapsed;
+
+                if let Ok(ref retry2_val) = custom_res
+                    && *retry2_val != pg_val
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let _ = self.custom_db.flush().await;
+                    let (retry3_res, retry3_elapsed) = self.custom_db.read_timed(f).await;
+                    custom_res = retry3_res;
+                    custom_elapsed = retry3_elapsed;
+                }
             }
         }
         verify_read(
@@ -1451,10 +1791,28 @@ impl MirroredStore {
             operation,
             key_or_id(),
             pg_elapsed,
-            pg_val,
+            &pg_val,
             custom_elapsed,
             custom_res,
         );
+        Ok(pg_val)
+    }
+}
+
+fn redacted_attachment_access_summary(access: &AttachmentAccess) -> Option<serde_json::Value> {
+    match access {
+        AttachmentAccess::NotFound => Some(serde_json::json!({ "status": "not_found" })),
+        AttachmentAccess::NotMember => Some(serde_json::json!({ "status": "not_member" })),
+        AttachmentAccess::BeforeJoin => Some(serde_json::json!({ "status": "before_join" })),
+        AttachmentAccess::UnlinkedForbidden => {
+            Some(serde_json::json!({ "status": "unlinked_forbidden" }))
+        }
+        AttachmentAccess::NotModified(meta) => Some(serde_json::json!({
+            "status": "not_modified",
+            "id": meta.id,
+            "sha256": meta.sha256,
+        })),
+        AttachmentAccess::Authorized(att) => Some(redacted_attachment_summary(att)),
     }
 }
 

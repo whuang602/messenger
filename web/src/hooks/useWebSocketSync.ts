@@ -151,6 +151,8 @@ export function useWebSocketSync({
   } = convs
   const {
     messagesByConvRef,
+    markWsConnectedEpoch,
+    invalidateWsSyncedCache,
     mergeIntoConversation,
     markFailed,
     clearAckTimer,
@@ -205,11 +207,18 @@ export function useWebSocketSync({
   const resync = useCallback(() => {
     const current = sessionRef.current
     if (!current) return
+    invalidateWsSyncedCache()
     lastResyncAtRef.current = Date.now()
     void refreshDirectoryAndConversations(current.token)
     const convId = selectedConvRef.current
     if (convId) void syncConversation(convId, current.token)
-  }, [refreshDirectoryAndConversations, selectedConvRef, sessionRef, syncConversation])
+  }, [
+    invalidateWsSyncedCache,
+    refreshDirectoryAndConversations,
+    selectedConvRef,
+    sessionRef,
+    syncConversation,
+  ])
 
   const handleWsFrame = useCallback(
     (frame: ServerWsMessage) => {
@@ -219,6 +228,7 @@ export function useWebSocketSync({
       switch (frame.type) {
         case 'connected': {
           getProbeCoordinator().cancelDeferred()
+          markWsConnectedEpoch()
           if (!hasConnectedOnceRef.current) {
             // The mount effect already fetched everything for the first connection (unless it failed).
             hasConnectedOnceRef.current = true
@@ -234,9 +244,14 @@ export function useWebSocketSync({
         case 'message': {
           const msg = frame.message
           const convId = msg.conversation_id
+          const existingList = messagesByConvRef.current[convId]
+          const tail =
+            existingList && existingList.length > 0 ? existingList[existingList.length - 1] : null
           const alreadyKnown =
             seenMessageIdsRef.current.has(msg.id) ||
-            (messagesByConvRef.current[convId] ?? []).some((m) => m.id === msg.id)
+            (existingList !== undefined &&
+              (!tail || tail.seq <= 0 || msg.seq <= tail.seq) &&
+              existingList.some((m) => m.id === msg.id))
           if (!alreadyKnown) {
             const seen = seenMessageIdsRef.current
             seen.add(msg.id)
@@ -310,6 +325,7 @@ export function useWebSocketSync({
       getProbeCoordinator,
       handleIncomingMessageReceipt,
       markFailed,
+      markWsConnectedEpoch,
       mergeIntoConversation,
       messagesByConvRef,
       recordPersistedMessage,
@@ -329,12 +345,13 @@ export function useWebSocketSync({
     (wasManual: boolean, epoch: number) => {
       if (wasManual || epoch !== sessionEpochRef.current) return
 
+      invalidateWsSyncedCache()
       // Anything still awaiting an ack will never get one on this connection.
       failAllPendingAcks('Connection lost before the server confirmed this message.')
 
       getProbeCoordinator().handleDisconnect(epoch)
     },
-    [failAllPendingAcks, getProbeCoordinator, sessionEpochRef],
+    [failAllPendingAcks, getProbeCoordinator, invalidateWsSyncedCache, sessionEpochRef],
   )
 
   const handleSocketDisconnectRef = useRef(handleSocketDisconnect)

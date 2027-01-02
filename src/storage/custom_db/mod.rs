@@ -24,7 +24,7 @@ use crate::models::{
     MemberVisibility, Message, ReadCursor, Session, User, UserCredentials, UserDevice,
     UserE2eeBundle, UserIdentity, UserKeyBackup, UserKeyBackupMeta,
 };
-use crate::storage::{StorageError, StorageResult};
+use crate::storage::{AttachmentAccess, StorageError, StorageResult};
 
 use keys::*;
 
@@ -132,7 +132,16 @@ impl Drop for ActiveReaderGuard {
     }
 }
 
+/// Maximum number of queued `MirrorWrite` operations coalesced into a single
+/// `db-engine` `WriteBatch` (and single `sync_data()` fsync) by opportunistic group commit.
+const MAX_GROUP_COMMIT_OPS: usize = 64;
+/// Byte ceiling for coalescing queued `MirrorWrite` operations into one group commit
+/// so multi-MiB attachments commit promptly without stalling small writes.
+const MAX_GROUP_COMMIT_BYTES: usize = 1024 * 1024;
+
 enum Command {
+    /// A mirrored write eligible for opportunistic group-commit batching.
+    Write(Box<MirrorWrite>, oneshot::Sender<Timed<()>>),
     /// Run a write closure against the engine. The closure sends its own reply.
     Job(Job),
     /// Run an online compaction on the write worker and return its report.
@@ -251,6 +260,7 @@ pub enum MirrorWrite {
         message_id: Uuid,
         delivered_at: OffsetDateTime,
     },
+    MarkDeliveredBatch(Vec<(Uuid, OffsetDateTime)>),
     PutReadCursor(ReadCursor),
     PutAttachment(Attachment),
     ReencryptMessage {
@@ -359,6 +369,10 @@ impl std::fmt::Debug for MirrorWrite {
                 .field("message_id", message_id)
                 .field("delivered_at", delivered_at)
                 .finish(),
+            MirrorWrite::MarkDeliveredBatch(updates) => f
+                .debug_struct("MarkDeliveredBatch")
+                .field("count", &updates.len())
+                .finish(),
             MirrorWrite::PutReadCursor(cursor) => {
                 f.debug_tuple("PutReadCursor").field(cursor).finish()
             }
@@ -439,68 +453,129 @@ impl std::fmt::Debug for MirrorWrite {
 }
 
 impl MirrorWrite {
-    fn apply(self, engine: &Engine) -> StorageResult<()> {
+    fn is_group_eligible(&self) -> bool {
+        !matches!(
+            self,
+            MirrorWrite::DeleteOrphanMessage { .. }
+                | MirrorWrite::DeleteOrphanAttachment { .. }
+                | MirrorWrite::PutUserIdentity { .. }
+                | MirrorWrite::PutUserDevice { .. }
+                | MirrorWrite::PutConversationE2eeEpoch { .. }
+                | MirrorWrite::PutConversationE2eeEnvelopes(_)
+                | MirrorWrite::DeleteConversationE2eeEnvelopes(_)
+                | MirrorWrite::PutUserKeyBackup(_)
+                | MirrorWrite::DeleteUserKeyBackup(_)
+        )
+    }
+
+    fn estimated_bytes(&self) -> usize {
         match self {
-            MirrorWrite::PutUser(user) => ops::put_user(engine, &user),
-            MirrorWrite::PutUserCredentials(creds) => ops::put_user_credentials(engine, &creds),
+            MirrorWrite::PutAttachment(att) => att.data.len() + 256,
+            MirrorWrite::ReencryptAttachment { new_data, .. } => new_data.len() + 64,
+            MirrorWrite::PutMessage(msg) => msg.body.len() + 512,
+            MirrorWrite::ReencryptMessage { new_body, .. } => new_body.len() + 256,
+            MirrorWrite::MarkDeliveredBatch(updates) => updates.len().saturating_mul(256).max(256),
+            _ => 512,
+        }
+    }
+
+    fn apply_to_op(self, op: &mut OpBatch<'_, '_>) -> StorageResult<Option<StorageError>> {
+        match self {
+            MirrorWrite::PutUser(user) => ops::put_user(op, &user).map(|()| None),
+            MirrorWrite::PutUserCredentials(creds) => {
+                ops::put_user_credentials(op, &creds).map(|()| None)
+            }
             MirrorWrite::ChangePassword {
                 user_id,
                 password_hash,
                 deleted_tokens,
                 new_session,
             } => ops::change_password(
-                engine,
+                op,
                 user_id,
                 &password_hash,
                 &deleted_tokens,
                 new_session.as_ref(),
-            ),
-            MirrorWrite::PutSession(session) => ops::put_session(engine, &session),
-            MirrorWrite::DeleteSession(token) => ops::delete_session(engine, &token),
-            MirrorWrite::DeleteSessions(tokens) => ops::delete_sessions(engine, &tokens),
+            )
+            .map(|()| None),
+            MirrorWrite::PutSession(session) => ops::put_session(op, &session).map(|()| None),
+            MirrorWrite::DeleteSession(token) => ops::delete_session(op, &token).map(|()| None),
+            MirrorWrite::DeleteSessions(tokens) => ops::delete_sessions(op, &tokens).map(|()| None),
             MirrorWrite::TouchSession {
                 token,
                 last_seen_at,
-            } => ops::touch_session(engine, &token, last_seen_at).map(|_| ()),
-            MirrorWrite::PutConversation(conv) => ops::put_conversation(engine, conv),
+            } => ops::touch_session(op, &token, last_seen_at).map(|_| None),
+            MirrorWrite::PutConversation(conv) => ops::put_conversation(op, conv).map(|()| None),
             MirrorWrite::AddConversationMember {
                 conversation,
                 added_user_id,
                 visible_from_seq,
                 min_e2ee_epoch,
             } => ops::add_conversation_member(
-                engine,
+                op,
                 conversation,
                 added_user_id,
                 visible_from_seq,
                 min_e2ee_epoch,
-            ),
-            MirrorWrite::PutMemberVisibility(vis) => ops::put_member_visibility(engine, vis),
+            )
+            .map(|()| None),
+            MirrorWrite::PutMemberVisibility(vis) => {
+                ops::put_member_visibility(op, vis).map(|()| None)
+            }
             MirrorWrite::RemoveConversationMember {
                 conversation,
                 removed_user_id,
                 purged_envelopes,
             } => ops::remove_conversation_member(
-                engine,
+                op,
                 conversation,
                 removed_user_id,
                 &purged_envelopes,
-            ),
-            MirrorWrite::PutMessage(msg) => ops::put_message(engine, msg),
+            )
+            .map(|()| None),
+            MirrorWrite::PutMessage(msg) => ops::put_message(op, msg).map(|()| None),
             MirrorWrite::MarkDelivered {
                 message_id,
                 delivered_at,
-            } => ops::mark_message_delivered(engine, message_id, delivered_at).map(|_| ()),
-            MirrorWrite::PutReadCursor(cursor) => ops::put_read_cursor(engine, cursor),
-            MirrorWrite::PutAttachment(att) => ops::put_attachment(engine, &att),
+            } => ops::mark_message_delivered(op, message_id, delivered_at).map(|_| None),
+            MirrorWrite::MarkDeliveredBatch(updates) => {
+                let missing = ops::mark_messages_delivered_batch(op, &updates)?;
+                if missing.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(StorageError::NotFound(format!(
+                        "{} message(s) not found in custom db (first: '{}')",
+                        missing.len(),
+                        missing[0]
+                    ))))
+                }
+            }
+            MirrorWrite::PutReadCursor(cursor) => ops::put_read_cursor(op, cursor).map(|()| None),
+            MirrorWrite::PutAttachment(att) => ops::put_attachment(op, att).map(|()| None),
             MirrorWrite::ReencryptMessage {
                 message_id,
                 new_body,
-            } => ops::update_message_body(engine, message_id, &new_body),
+            } => ops::update_message_body(op, message_id, &new_body).map(|()| None),
             MirrorWrite::ReencryptAttachment {
                 attachment_id,
                 new_data,
-            } => ops::update_attachment_data(engine, attachment_id, new_data),
+            } => ops::update_attachment_data(op, attachment_id, new_data).map(|()| None),
+            MirrorWrite::DeleteOrphanMessage { .. }
+            | MirrorWrite::DeleteOrphanAttachment { .. }
+            | MirrorWrite::PutUserIdentity { .. }
+            | MirrorWrite::PutUserDevice { .. }
+            | MirrorWrite::PutConversationE2eeEpoch { .. }
+            | MirrorWrite::PutConversationE2eeEnvelopes(_)
+            | MirrorWrite::DeleteConversationE2eeEnvelopes(_)
+            | MirrorWrite::PutUserKeyBackup(_)
+            | MirrorWrite::DeleteUserKeyBackup(_) => {
+                unreachable!("non-group-eligible writes must be executed via apply_direct")
+            }
+        }
+    }
+
+    fn apply_direct(self, engine: &Engine) -> StorageResult<()> {
+        match self {
             MirrorWrite::DeleteOrphanMessage { message_id } => {
                 ops::delete_orphan_message(engine, message_id)
             }
@@ -535,6 +610,18 @@ impl MirrorWrite {
             }
             MirrorWrite::PutUserKeyBackup(backup) => ops::put_user_key_backup(engine, &backup),
             MirrorWrite::DeleteUserKeyBackup(user_id) => ops::delete_user_key_backup(engine, user_id),
+            other => {
+                let mut group = GroupCommitBatch::new(engine);
+                let mut op = group.begin_op();
+                let partial_err = other.apply_to_op(&mut op)?;
+                let local = op.into_local();
+                group.absorb(local);
+                group.commit()?;
+                match partial_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            }
         }
     }
 }
@@ -649,6 +736,7 @@ impl CustomDbStore {
         }
 
         let engine = Engine::open_with_options(&path, opts).map_err(|e| map_open_error(&path, e))?;
+        ops::migrate_legacy_unread_index_if_needed(&engine)?;
 
         let initial_stats = engine.stats();
         if initial_stats.recovered_bytes > 0 {
@@ -816,7 +904,8 @@ impl CustomDbStore {
     /// write is enqueued synchronously before this function returns, so dropping
     /// the caller's future afterwards can no longer lose it.
     pub fn submit_write(&self, write: MirrorWrite) -> PendingWrite {
-        let (cmd, rx) = make_job(move |engine| write.apply(engine));
+        let (reply_tx, rx) = oneshot::channel();
+        let cmd = Command::Write(Box::new(write), reply_tx);
         let state = match self.inner.tx.try_send(cmd) {
             Ok(()) => PendingState::Enqueued(rx),
             Err(mpsc::error::TrySendError::Full(cmd)) => PendingState::Waiting {
@@ -1148,9 +1237,11 @@ impl CustomDbStore {
         message_id: Uuid,
         delivered_at: OffsetDateTime,
     ) -> StorageResult<Option<Message>> {
-        self.exec_write(move |engine| ops::mark_message_delivered(engine, message_id, delivered_at))
-            .await
-            .map(Some)
+        self.exec_write(move |engine| {
+            ops::mark_message_delivered_direct(engine, message_id, delivered_at)
+        })
+        .await
+        .map(Some)
     }
 
     pub async fn put_read_cursor(&self, cursor: ReadCursor) -> StorageResult<()> {
@@ -1341,7 +1432,7 @@ impl CustomDbStore {
         self.read(move |engine| {
             device_ids
                 .iter()
-                .map(|&id| get_uuid(engine, &e2ee_dev_by_id_key(id)))
+                .map(|&id| get_uuid(engine, e2ee_dev_by_id_key(id).as_bytes()))
                 .collect()
         })
         .await
@@ -1597,8 +1688,129 @@ fn worker_loop(
 ) {
     let mut shutdown_reply = None;
     let mut auto_compact = AutoCompactState::default();
-    while let Some(cmd) = rx.blocking_recv() {
+    let mut pending_cmd: Option<Command> = None;
+    loop {
+        let cmd = match pending_cmd.take() {
+            Some(c) => c,
+            None => match rx.blocking_recv() {
+                Some(c) => c,
+                None => break,
+            },
+        };
         match cmd {
+            Command::Write(first_write, first_reply) => {
+                if !first_write.is_group_eligible() {
+                    let started = Instant::now();
+                    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        (*first_write).apply_direct(&engine)
+                    }));
+                    let elapsed = started.elapsed();
+                    match res {
+                        Ok(r) => {
+                            let ok = r.is_ok();
+                            let _ = first_reply.send((r, elapsed));
+                            if ok {
+                                maybe_auto_compact(&engine, &compactions, &mut auto_compact);
+                            }
+                        }
+                        Err(_) => {
+                            tracing::error!("db-engine direct write panicked; worker continues");
+                        }
+                    }
+                    continue;
+                }
+
+                // Opportunistic Group Commit: coalesce any additional queued writes
+                // already waiting in the channel (0 µs wait when empty) into ONE single
+                // atomic `WriteBatch` and ONE single `sync_data()` fsync, preserving
+                // strict FIFO order against Jobs, Compactions, Barriers, and Shutdown.
+                let mut total_bytes = first_write.estimated_bytes();
+                let mut group = Vec::with_capacity(8);
+                group.push((first_write, first_reply));
+                while group.len() < MAX_GROUP_COMMIT_OPS && total_bytes < MAX_GROUP_COMMIT_BYTES {
+                    match rx.try_recv() {
+                        Ok(Command::Write(w, r)) if w.is_group_eligible() => {
+                            let w_bytes = w.estimated_bytes();
+                            if total_bytes.saturating_add(w_bytes) > MAX_GROUP_COMMIT_BYTES {
+                                pending_cmd = Some(Command::Write(w, r));
+                                break;
+                            }
+                            total_bytes = total_bytes.saturating_add(w_bytes);
+                            group.push((w, r));
+                        }
+                        Ok(other) => {
+                            pending_cmd = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                let started = Instant::now();
+                let mut batch = GroupCommitBatch::new(&engine);
+                let mut ready_replies = Vec::with_capacity(group.len());
+                let mut deferred_err_replies = Vec::new();
+                for (write, reply) in group {
+                    let op_started = Instant::now();
+                    let mut op = batch.begin_op();
+                    let staged = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        (*write).apply_to_op(&mut op)
+                    }));
+                    match staged {
+                        Ok(Ok(partial_err)) => {
+                            let local = op.into_local();
+                            batch.absorb(local);
+                            let outcome = match partial_err {
+                                Some(err) => Err(err),
+                                None => Ok(()),
+                            };
+                            ready_replies.push((reply, outcome));
+                        }
+                        Ok(Err(err)) => {
+                            deferred_err_replies.push((reply, err, op_started.elapsed()));
+                        }
+                        Err(_) => {
+                            tracing::error!("db-engine write op panicked; worker continues");
+                        }
+                    }
+                }
+
+                if !ready_replies.is_empty() {
+                    let commit_res = if batch.is_empty() {
+                        Ok(())
+                    } else {
+                        std::panic::catch_unwind(AssertUnwindSafe(|| batch.commit()))
+                            .unwrap_or_else(|_| {
+                                tracing::error!("db-engine group commit panicked; worker continues");
+                                Err(StorageError::Join("db-engine group commit panicked".into()))
+                            })
+                    };
+                    let elapsed = started.elapsed();
+                    match commit_res {
+                        Ok(()) => {
+                            for (reply, outcome) in ready_replies {
+                                let _ = reply.send((outcome, elapsed));
+                            }
+                            maybe_auto_compact(&engine, &compactions, &mut auto_compact);
+                        }
+                        Err(err) => {
+                            for (reply, _) in ready_replies {
+                                let cloned = match &err {
+                                    StorageError::CustomDb(inner) => {
+                                        StorageError::CustomDb(inner.clone())
+                                    }
+                                    StorageError::Join(inner) => StorageError::Join(inner.clone()),
+                                    other => StorageError::CustomDb(other.to_string()),
+                                };
+                                let _ = reply.send((Err(cloned), elapsed));
+                            }
+                        }
+                    }
+                }
+                for (reply, err, op_elapsed) in deferred_err_replies {
+                    let _ = reply.send((Err(err), op_elapsed));
+                }
+            }
             Command::Job(job) => {
                 // A panicking job drops its reply sender (surfacing as a Join error
                 // to the caller) but must not take the whole mirror down.
@@ -1780,6 +1992,254 @@ mod tests {
         let reopened =
             CustomDbStore::open(&db_path).expect("reopen immediately after shutdown must succeed");
         reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_unread_index_migration_rebuilds_rle_and_removes_legacy_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_unread.db");
+
+        let alice = User {
+            id: Uuid::new_v4(),
+            username: "mig_alice".into(),
+            created_at: crate::models::utc_now_micros(),
+        };
+        let bob = User {
+            id: Uuid::new_v4(),
+            username: "mig_bob".into(),
+            created_at: crate::models::utc_now_micros(),
+        };
+        let mut members = vec![alice.id, bob.id];
+        members.sort();
+        let conv = Conversation {
+            id: Uuid::new_v4(),
+            kind: crate::models::ConversationKind::Direct,
+            direct_key: Some(crate::models::direct_conversation_key(alice.id, bob.id)),
+            name: None,
+            creator_id: None,
+            share_history_with_new_members: false,
+            current_e2ee_epoch: 0,
+            members,
+            last_seq: 3,
+            created_at: crate::models::utc_now_micros(),
+        };
+        let msgs = [
+            (1i64, alice.id, Some(bob.id)),
+            (2i64, bob.id, Some(alice.id)),
+            (3i64, alice.id, Some(bob.id)),
+        ]
+        .map(|(seq, sender_id, recipient_id)| Message {
+            id: Uuid::new_v4(),
+            conversation_id: conv.id,
+            seq,
+            sender_id,
+            recipient_id,
+            content_type: "text/plain".into(),
+            body: format!("msg {seq}"),
+            attachment: None,
+            created_at: crate::models::utc_now_micros(),
+            delivered_at: None,
+        });
+        let bob_cursor = ReadCursor {
+            conversation_id: conv.id,
+            user_id: bob.id,
+            last_read_seq: 1,
+        };
+
+        // Write a pre-RLE database snapshot containing legacy `conv_unread_seqs:` keys
+        // and NO `conv_seq_runs:` or `conv_sender_seqs:` entries.
+        {
+            let engine = Engine::open(&db_path).expect("open raw engine");
+            let mut batch = WriteBatch::new();
+            batch.set(
+                keys::user_key(alice.id).as_bytes(),
+                serde_json::to_vec(&alice).unwrap(),
+            );
+            batch.set(
+                keys::user_key(bob.id).as_bytes(),
+                serde_json::to_vec(&bob).unwrap(),
+            );
+            batch.set(
+                keys::conv_key(conv.id).as_bytes(),
+                serde_json::to_vec(&conv).unwrap(),
+            );
+            batch.set(
+                keys::user_convs_key(alice.id).as_bytes(),
+                serde_json::to_vec(&vec![conv.id]).unwrap(),
+            );
+            batch.set(
+                keys::user_convs_key(bob.id).as_bytes(),
+                serde_json::to_vec(&vec![conv.id]).unwrap(),
+            );
+            for m in &msgs {
+                batch.set(
+                    keys::msg_key(m.id).as_bytes(),
+                    serde_json::to_vec(m).unwrap(),
+                );
+                batch.set(
+                    keys::conv_msg_key(conv.id, m.seq).as_bytes(),
+                    m.id.to_string().as_bytes(),
+                );
+            }
+            batch.set(
+                keys::read_cursor_key(conv.id, bob.id).as_bytes(),
+                serde_json::to_vec(&bob_cursor).unwrap(),
+            );
+            batch.set(
+                format!("conv_unread_seqs:{}:{}", conv.id, bob.id).as_bytes(),
+                b"[1,3]",
+            );
+            batch.set(
+                format!("conv_unread_seqs:{}:{}", conv.id, alice.id).as_bytes(),
+                b"[2]",
+            );
+            engine.write_batch(&batch).expect("seed legacy db");
+        }
+
+        // Opening via CustomDbStore triggers one-time streaming migration.
+        let store = CustomDbStore::open(&db_path).expect("open migrated store");
+        let (legacy_left, seq_runs_present) = store
+            .read_timed(|engine| {
+                let legacy_left = engine.keys_with_prefix(b"conv_unread_seqs:").len();
+                let seq_runs_present = !engine.keys_with_prefix(b"conv_seq_runs:").is_empty();
+                Ok((legacy_left, seq_runs_present))
+            })
+            .await
+            .0
+            .unwrap();
+        assert_eq!(legacy_left, 0, "legacy conv_unread_seqs keys must be removed");
+        assert!(seq_runs_present, "conv_seq_runs must be populated");
+
+        // Bob read seq 1, sent seq 2, and has seq 3 unread from Alice -> unread_count == 1.
+        let bob_summaries = store
+            .list_user_conversation_summaries(bob.id)
+            .await
+            .unwrap();
+        assert_eq!(bob_summaries.len(), 1);
+        assert_eq!(bob_summaries[0].unread_count, 1);
+
+        // Alice read 0, sent seq 1 & 3, and has seq 2 unread from Bob -> unread_count == 1.
+        let alice_summaries = store
+            .list_user_conversation_summaries(alice.id)
+            .await
+            .unwrap();
+        assert_eq!(alice_summaries.len(), 1);
+        assert_eq!(alice_summaries[0].unread_count, 1);
+
+        store.shutdown().await;
+    }
+
+    #[test]
+    fn group_commit_batch_rmw_visibility_and_error_isolation() {
+        use keys::KvReader;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("group_rmw.db");
+        let engine = Engine::open(&db_path).expect("open raw engine");
+
+        let mut group = GroupCommitBatch::new(&engine);
+
+        // Op 1 writes k1 = "v1" and k2 = "v2".
+        let mut op1 = group.begin_op();
+        op1.set(b"k1".to_vec(), b"v1".to_vec());
+        op1.set(b"k2".to_vec(), b"v2".to_vec());
+        let local1 = op1.into_local();
+        group.absorb(local1);
+
+        // Op 2 reads uncommitted k1 from Op 1, updates k1 -> "v1-updated", and deletes k2.
+        let mut op2 = group.begin_op();
+        assert_eq!(op2.get_raw(b"k1").unwrap(), Some(b"v1".to_vec()));
+        op2.set(b"k1".to_vec(), b"v1-updated".to_vec());
+        op2.delete(b"k2".to_vec());
+        assert_eq!(op2.get_raw(b"k2").unwrap(), None);
+        let local2 = op2.into_local();
+        group.absorb(local2);
+
+        // Op 3 mutates k1 and writes k3, then aborts without calling `group.absorb`.
+        let mut op3 = group.begin_op();
+        op3.set(b"k1".to_vec(), b"corrupted".to_vec());
+        op3.set(b"k3".to_vec(), b"leaked".to_vec());
+        assert_eq!(op3.get_raw(b"k1").unwrap(), Some(b"corrupted".to_vec()));
+        drop(op3);
+
+        group.commit().expect("commit group batch");
+
+        assert_eq!(engine.get(b"k1").unwrap(), Some(b"v1-updated".to_vec()));
+        assert_eq!(engine.get(b"k2").unwrap(), None);
+        assert_eq!(engine.get(b"k3").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn mark_delivered_batch_partial_missing_commits_healthy_and_preserves_seq_runs_last_seq() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("partial_batch.db");
+        let store = CustomDbStore::open(&db_path).expect("open custom db");
+
+        let alice_id = Uuid::new_v4();
+        let bob_id = Uuid::new_v4();
+        let conv_id = Uuid::new_v4();
+        let msg = Message {
+            id: Uuid::new_v4(),
+            conversation_id: conv_id,
+            seq: 5,
+            sender_id: alice_id,
+            recipient_id: Some(bob_id),
+            content_type: "text/plain".into(),
+            body: "hello".into(),
+            attachment: None,
+            created_at: crate::models::utc_now_micros(),
+            delivered_at: None,
+        };
+
+        // Put message before conversation exists -> creates `conv_seq_runs` with max_seq = 5.
+        store.put_message(msg.clone()).await.unwrap();
+
+        // Putting conversation with `last_seq = 0` when `conv:{id}` is absent must preserve
+        // `last_seq = 5` from `conv_seq_runs`.
+        let mut members = vec![alice_id, bob_id];
+        members.sort();
+        let conv = Conversation {
+            id: conv_id,
+            kind: crate::models::ConversationKind::Direct,
+            direct_key: Some(crate::models::direct_conversation_key(alice_id, bob_id)),
+            name: None,
+            creator_id: None,
+            share_history_with_new_members: false,
+            current_e2ee_epoch: 0,
+            members,
+            last_seq: 0,
+            created_at: crate::models::utc_now_micros(),
+        };
+        store.put_conversation(conv).await.unwrap();
+        let stored_conv = store.get_conversation(conv_id).await.unwrap().unwrap();
+        assert_eq!(stored_conv.last_seq, 5);
+
+        // Partial missing IDs in MarkDeliveredBatch: healthy message commits AND NotFound is reported.
+        let missing_id = Uuid::new_v4();
+        let delivered_at = crate::models::utc_now_micros();
+        let res = store
+            .write(MirrorWrite::MarkDeliveredBatch(vec![
+                (msg.id, delivered_at),
+                (missing_id, delivered_at),
+            ]))
+            .await;
+        assert!(
+            matches!(res, Err(StorageError::NotFound(_))),
+            "expected NotFound for missing message id, got {res:?}"
+        );
+
+        let updated = store.get_message(msg.id).await.unwrap().unwrap();
+        assert_eq!(
+            updated.delivered_at,
+            Some(delivered_at),
+            "healthy message in partial-missing batch must still be committed"
+        );
+        assert!(
+            store.list_undelivered_messages(bob_id).await.unwrap().is_empty(),
+            "undelivered queue entry for healthy message must be removed"
+        );
+
+        store.shutdown().await;
     }
 
     #[tokio::test]
